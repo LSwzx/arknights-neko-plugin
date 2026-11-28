@@ -863,10 +863,17 @@ class MaaRuntime:
             try:
                 current = asyncio.current_task()
             except RuntimeError:
-                # 循环已经关了（宿主收尾时取消任务会走到这里）：没有"更新的任务"可比，
-                # 按老规矩清理即可 —— 删不掉的会被 suppress，留给下一次 bootstrap。
+                # 循环已经关了（宿主收尾时取消任务会走到这里）。此时**不能**假定
+                # "没有更新的任务"：新循环里可能已经起了新下载并写出 `.part`，
+                # 无条件清理会把新半包删掉。跳过删除，留给下一次 bootstrap 的
+                # 前置清理（`atomic_download` 开跑前会删陈旧 `.part`）。
                 current = None
-            if current is None or self._download_task is None or self._download_task is current:
+            if current is None:
+                logger.debug(
+                    "event loop already closed while finalizing provision; "
+                    "deferring partial cleanup to the next bootstrap"
+                )
+            elif self._download_task is None or self._download_task is current:
                 self._cleanup_partials(archive, staging)
             else:
                 logger.debug(
