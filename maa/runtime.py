@@ -373,6 +373,11 @@ class MaaRuntime:
         self._executor: ThreadPoolExecutor | None = None
         # 跨循环取消降级是否发生过（>0 表示"取消没能 await 收尾"）。只可观测，不参与判断。
         self._cancel_unawaited = False
+        # "这次取消是为了**重启**，不是终止"——由 `cancel_download(to_absent=False)` 置位。
+        # 只压 `cancel_download` 自己的落态是不够的：被取消的 `_run_provision` 在
+        # `except CancelledError` 里还会独立把状态推成 `ABSENT`，于是 repair 的
+        # cancel→restart 窗口里驱动协程看到 `absent` 就按"结束"退出，修完引擎也不连接。
+        self._suppress_terminal_on_cancel = False
 
         self._wrapper: MaaCoreWrapper | None = None
         self._adapter: MaaAdapter | None = None
@@ -650,6 +655,8 @@ class MaaRuntime:
         比在关停路径上抛异常好得多 —— 后者会让宿主直接 terminate 整个进程。
         """
         task, self._download_task = self._download_task, None
+        # 告诉"被取消的那个任务"：这次取消是重启的前半段，别把状态推成终态。
+        self._suppress_terminal_on_cancel = not to_absent
         cancel = self._cancel_event
         self._cancel_event = None
         if cancel is not None:
@@ -775,6 +782,8 @@ class MaaRuntime:
     # ------------------------------------------------------------------
     def _start_download(self) -> None:
         self._cancel_event = threading.Event()
+        # 新任务接手：重启意图到此结束，之后任何取消都按调用方给的 `to_absent` 走。
+        self._suppress_terminal_on_cancel = False
         self._progress = 0
         self._set_state(EngineState.DOWNLOADING)
         self._emit(0, "准备下载引擎")
@@ -834,7 +843,15 @@ class MaaRuntime:
             # 取消可能落在**解压阶段**（此时 state=VERIFIED，engine_root 还不存在）。
             # 只降级 DOWNLOADING 会留下 "verified + cancelled" 的自相矛盾快照，
             # 窗口内 ensure_ready() 会按 VERIFIED 报 engine_unpacked，而磁盘上什么都没有。
-            if self._state in (EngineState.DOWNLOADING, EngineState.VERIFIED):
+            #
+            # 两个例外（都属于"这次取消是重启的一部分"）：
+            #   * `_suppress_terminal_on_cancel`：调用方明确说"别落终态"；
+            #   * `_download_task` 已指向**新任务**：迟到的取消不能把新任务的进度抹掉。
+            if (
+                not self._suppress_terminal_on_cancel
+                and self._download_task is None
+                and self._state in (EngineState.DOWNLOADING, EngineState.VERIFIED)
+            ):
                 self._set_state(EngineState.ABSENT)
             raise
         except EngineError as exc:

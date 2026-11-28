@@ -1201,6 +1201,13 @@ async def _l08_phase(plugin: Any, factory: _RuntimeFactory, seen: dict[str, Any]
     drivers = [task for task in spawned if task is not seen["first_task"]]
     seen["drivers"] = drivers
 
+    # ★ 本条用例的另一半价值：把 repair 推到**驱动启动 2.2s 之后**。
+    #   真实场景里 repair 总是在下载跑了几十秒/几分钟之后才被点；若实现把「宽限预算」
+    #   算在协程开头（`restart_deadline = start + 2.0`），那之后的 None 窗口全部漏兜 →
+    #   驱动 break → 引擎修好了却永不自动连接。窗口落在 2s 内的用例（repair 紧接着 hook）
+    #   在那种实现上也是绿的，区分不了新旧 —— 所以这 2.2s 不是「等下载」，是「越过预算」。
+    await asyncio.sleep(2.2)
+
     # 下载途中用户点了"修复引擎"：`bootstrap(force=True)` 会 cancel 旧任务再起新任务
     seen["repair"] = await plugin.arknights_engine_repair(clean=False)
     seen["second_task"] = runtime.download_task
@@ -1239,7 +1246,9 @@ def test_l08_repair_does_not_cancel_driver_coroutine():
     断言：
       ① repair 确实换掉了下载任务（否则这条用例没测到取消路径）；
       ② 钩子起的驱动协程**没有一个是 cancelled**、且都没有抛异常；
-      ③ `connect` 至多 1 次（repair 语义是"修引擎"，不允许它顺手多连一次设备）；
+      ③ `connect` **恰 1 次**（不是"至多 1 次"）：repair 之后"新下载完成 → 自动连接"
+         已是本轮裁决的契约（设计 §2 协议 ④ 收窄后）。上界断言对"到底连没连"没有
+         区分力 —— `0 <= 1` 恒真，正是这条用例原来的盲区；
       ④ 最终状态是 `loaded`（没有事件注入，连接超时留在 LOADED —— 这是"可重试"的正常态）。
 
     **本用例不覆盖的一条**（写清楚，别让绿显得比它实际更强）：设计 §2 协议 ① 说驱动协程
@@ -1273,9 +1282,14 @@ def test_l08_repair_does_not_cancel_driver_coroutine():
             assert all(item is None for item in seen.get("exceptions", [])), (
                 f"驱动协程抛异常了：{[_fail_text(e) for e in seen.get('exceptions', []) if e]}"
             )
-            assert len(factory.connect_calls) <= 1, (
-                f"repair 之后 connect 被调了 {len(factory.connect_calls)} 次（至多 1 次）："
-                "repair 只修引擎，连设备属于用户显式点的 arknights_reconnect"
+            assert len(factory.connect_calls) == 1, (
+                f"repair 之后 connect 应为 1 次，实际 {len(factory.connect_calls)}："
+                "0 = 驱动协程没跟随新下载（宽限预算算在协程开头的典型症状）；"
+                ">1 = repair 顺手多连了一次设备（它只该修引擎）"
+            )
+            # 交叉校验：观测层（spy）说连了一次，C 层真的发了一次吗
+            assert factory.fake.calls_of("AsstAsyncConnect") == 1, (
+                f"fake lib 的 AsstAsyncConnect 是 {factory.fake.calls_of('AsstAsyncConnect')} 次（应 1）"
             )
             assert seen.get("state") == "loaded", (
                 f"最终状态应是 'loaded'（连接失败留在 LOADED 可重试），实际 {seen.get('state')!r}"
