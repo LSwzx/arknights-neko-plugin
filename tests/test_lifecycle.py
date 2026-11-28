@@ -60,6 +60,11 @@ to a different loop`（R5 设计 §1 F8/F9/F10/F11 的本机实测）。
 * L12 只锁"两种段形态都读得到 + 未知键被过滤"。设计稿里"`plugin.<id>` 嵌套读不到"
   刻意**没有**写成断言：那是宿主侧的既成事实，不是本插件的义务（写死会禁止将来
   有人做防御性兼容）。
+* **Y01/Y02（manifest 的 `auto_start is True` / `config.example.toml` 不得出现
+  `[plugin_runtime]`）刻意没写**：team-lead 已裁决本轮 `plugin.toml` /
+  `config.example.toml` 零改动（运行时自启只读 manifest，打包 profile 是 legacy
+  死资产）。把一条被否掉的设计固化成测试，比没有测试更糟 —— 将来谁重启这个话头，
+  先回来读这一行。
 """
 
 from __future__ import annotations
