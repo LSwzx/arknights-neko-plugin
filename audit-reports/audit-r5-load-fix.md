@@ -105,10 +105,18 @@ Ruff（CI 同参 --isolated --ignore-noqa，双 cwd）→ All checks passed!
 2. **`on_shutdown` 超时路径不落状态**：0.9s 闸触发时 `_shutdown_inner` 被取消，`state` 可能停在 `downloading`，只能返回 `Ok`。进程即将退出，影响仅限最后一条状态快照。
 3. **`_on_command_loop_start` 是宿主内部约定**（`getattr` 取，SDK 未公开）。宿主改名则退化为「首个入口才懒引导」——仍可用，只是不会预下载。L15 锁死了「钩子不得等待装载」。
 4. **daemon 化的固有代价**：`_commit`/`_purge` 在进程退出时可能被拦腰掐断，留下半棵树；`engine.json` 只在换入前写，下次 `bootstrap` 会发现并重走，不会产出"坏引擎"。
-5. **下载执行器仍是 `ThreadPoolExecutor`**：卡在 socket 上的下载线程可能被解释器 atexit join；`cancel_grace=0.3` 已压缩窗口，但未结构消除。
+5. **repair 窗口目前只有探针验证、没有自动化用例**：`8b8af68` 把 2 s 预算算在协程开头，实测"repair 发生在 2 s 之后"仍会让驱动退出；`a70c12f` 改成按每次 None 窗口计时，审查用 A/B 双窗口探针确认都已兜住。**这条还没有测试守**（L18 待补）。
+6. **下载执行器仍是 `ThreadPoolExecutor`**：卡在 socket 上的下载线程可能被解释器 atexit join；`cancel_grace=0.3` 已压缩窗口，但未结构消除。
 6. **打包 profile 不含业务默认值**：`config.example.toml` 的业务段叫 `[arknights]` 而非 `arknights_neko_plugin`。运行时无影响（用户配置是逐字节拷贝），仅打包产物不完整。
 
 ---
+
+### 明确未验证（不要当已覆盖）
+
+- 真机 295 MB 安装包在"取消落在解压/清理"时的 `.part` 残留：只有小文件级用例（L11/L13）覆盖；真机 + 杀软扫描下未测。
+- 真机上 `cancel_unawaited` 是否真的发生过：只有 `lifecycle_stats` 可观测点，没有真机数据。
+- 宿主侧 `terminate/join/kill` 的整机墙钟：未测，不对 1.5 s 作承诺。
+- 本机未安装 ruff：`All checks passed!` 由 0.12.4 / 0.16.9 两个版本 × 双 cwd 跑出，但不在 CI 之外的第三方环境复核。
 
 ## 5. 复验与复现
 

@@ -646,6 +646,40 @@ def _cache_root(plugin: Any) -> Path:
     return Path(plugin.cache_path("maa"))
 
 
+async def _wait_state(plugin: Any, want: str, *, timeout: float = 15.0) -> None:
+    """等 runtime 状态到 `want`（用例里既能被 `asyncio.run` 用、也能被别的 phase 复用）。"""
+    runtime = plugin._runtime
+    await _until(lambda: _state(runtime) == want, timeout=timeout, what=f"状态到 {want}")
+
+
+def _install_engine(plugin: Any) -> Path:
+    """在 hook 之前把一套「看起来已安装」的引擎摆到磁盘上（lib + `resource/` + 标记）。
+
+    为什么要这个：`bootstrap()` 看到布局齐全会直接 `UNPACKED → _load_engine() → LOADED`，
+    于是 runtime 手里有**真** wrapper + **真** handle。
+    `destroy_nowait()` 只在 `wrapper is not None and handle` 时才记
+    `destroy_nowait_calls += 1`，也只有这条路上它才会真的发 `AsstStop/AsstDestroy` ——
+    L09 要断的就是这条「有实例」的兜底（无实例时它走 `close()` 分支，计数本来就是 0）。
+    """
+    root = _engine_root(plugin)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "MaaCore.dll").write_bytes(bytes(range(256)) * 8)
+    (root / "resource").mkdir(exist_ok=True)
+    (root / "resource" / "config.json").write_bytes(b'{"name":"fake-neko-engine"}')
+    (root / "engine.json").write_text(
+        json.dumps(
+            {
+                "source": "manual",
+                "version": "unknown",
+                "sha256": None,
+                "written_at": "2026-01-01T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return root
+
+
 # --------------------------------------------------------------------------- #
 # L01 · startup 不产生后台任务
 # --------------------------------------------------------------------------- #
@@ -1272,16 +1306,27 @@ def test_l09_shutdown_fits_in_budget():
     必须真的从 `__init__.py` 传下去 —— 它们是这条预算的**唯一**实现手段，靠默认值
     （5.0s）永远装不进 1.5s。
 
-    **这条用例不覆盖的**（明确写下来，免得被当成已证）：超闸之后 `_shutdown_inner` 是被
-    `wait_for` 取消的，所以 `destroy()` 可能根本没跑完、状态也可能不落 `absent`。
-    team-lead 已裁决"超时路径只保证返回 `Ok`"，所以这里**不**断言"任何情况关停后 state
-    必为 absent"；那条边界单独记在报告里，不写成会永远红的用例。
+    **断言来源必须是隔离的**（审查用变异证实过这一条，很重要）：这里把
+    `runtime.cancel_download` 换成一个 **no-op 替身**（记录被调过、立即返回、不碰状态）。
+    否则 `state == absent` 会被 `cancel_download` 自己那条
+    `if to_absent and state is DOWNLOADING: set ABSENT` 满足 —— 于是
+    "超闸兜底"看起来有覆盖、其实没有（删掉 `destroy_nowait()` 末尾的 `_set_state`
+    仍然全绿）。隔离之后，**唯一**能把状态推到 `absent` 的只剩下超闸兜底那条路。
+    同理 `destroy()` 也换成 sleep 10s 的替身：本用例只关心"超闸之后补了什么"，
+    不关心正常路径怎么拆（那是 R 组的事）。
     """
     with _tmpdir() as tmp:
         with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, factory):
+            # 先把引擎摆到磁盘上：让 runtime 手里有真 wrapper + 真 handle，
+            # 这样超闸兜底走的是「有实例」那条路（`destroy_nowait_calls == 1`）。
+            _install_engine(plugin)
             asyncio.run(plugin._on_command_loop_start())
             runtime = plugin._runtime
             assert runtime is not None, "钩子没有构造 runtime，这条预算断言就没有对象"
+            boot_exc = _run_phase(lambda: asyncio.run(_wait_state(plugin, "loaded")))
+            assert boot_exc is None, (
+                f"前置不成立：引擎应装载到 loaded，实际 {_state(runtime)!r}（{boot_exc!r}）"
+            )
 
             destroyed: list[float] = []
             nowait_calls: list[str] = []
@@ -1291,6 +1336,15 @@ def test_l09_shutdown_fits_in_budget():
                 await asyncio.sleep(10.0)
 
             runtime.destroy = slow_destroy
+            # 把 `cancel_download` 换成 no-op：它自带
+            # `if to_absent and state is DOWNLOADING: set ABSENT`，留着它，下面那条
+            # `state == absent` 就会被**它**满足，超闸兜底反而测不到（审查的变异实证）。
+            cancel_calls: list[str] = []
+
+            async def noop_cancel_download(*_args: Any, **_kwargs: Any) -> None:
+                cancel_calls.append("cancel_download")
+
+            runtime.cancel_download = noop_cancel_download
             # 超闸兜底的**观测层**（delegate 给真方法，只记一次调用）：
             # `on_shutdown` 在 TimeoutError 分支里必须补一次"不等待的原生销毁"，
             # 否则 `AsstStop/AsstDestroy` 一条都没发，C 线程留给宿主 terminate()。
@@ -1323,9 +1377,23 @@ def test_l09_shutdown_fits_in_budget():
             # （这一条 supersede 了 team-lead 早先"超时路径不断言 abscent"的口径：
             #   dev 随后实现了 `_destroy_runtime_nowait()` 并在其 docstring 里写明
             #   "保证 handle 至少被 delete 一次、状态落 ABSENT" —— 契约已升级。）
+            assert cancel_calls, "on_shutdown 没有走 cancel_download（关停顺序变了？）"
             assert nowait_calls, (
                 "总闸超时后没有调用 `destroy_nowait()`：`destroy()` 被取消在半路，"
                 "`AsstStop/AsstDestroy` 可能一条都没发，C 线程会活到宿主 terminate()"
+            )
+            # 本场景**已装载实例**（引擎预置在磁盘上 → LOADED），所以那个计数器必须 +1：
+            # `destroy_nowait_calls` 只在 `wrapper is not None and handle` 时才加；无实例时
+            # 它走 `close()` 分支、计数保持 0 —— 那是另一条正确路径，两者别混成一个断言。
+            stats = runtime.lifecycle_stats
+            assert stats.get("destroy_nowait_calls") == 1, (
+                f"有实例场景下 destroy_nowait_calls 应为 1，实际 {stats.get('destroy_nowait_calls')!r}"
+            )
+            # 计数修复的可断言形式：超闸兜底**不许**污染 `destroy_abandoned`
+            #（那个计数器的语义是「确认存活但放弃了等待」）。
+            assert stats.get("destroy_abandoned") == 0, (
+                f"超闸兜底把 destroy_abandoned 记成了 {stats.get('destroy_abandoned')!r} —— "
+                "会给真机复盘错误信号"
             )
             assert _state(runtime) == "absent", (
                 f"超闸兜底后状态应落 'absent'，实际 {_state(runtime)!r} —— "
