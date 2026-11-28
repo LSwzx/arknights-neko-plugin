@@ -79,7 +79,7 @@ async def _bootstrap_and_connect(self):
 ```
 `wait` 而非 `await task`：repair 的 `bootstrap(force=True)` → `cancel_download()` 会 `task.cancel()`（`runtime.py:618-630`）；`await task` 会把 `CancelledError` 抛进驱动协程，表现成"插件自己取消自己"；`wait` 只观测、不传递取消。
 
-**与 `arknights_engine_repair` 不打架的四条协议**：① 驱动协程**从不 cancel、从不 force**，只观测 `download_task` 身份，变了就重等；② `force=True` 与 `purge()` **只属 repair**（`service.py:1555-1571`），"取消旧任务并 await 收尾"由 `bootstrap(force=True)` 负责；③ `clean=True` → `purge()` → `destroy()` → `state=ABSENT`，驱动协程拿到的 task 已是 `None` → `break`，不报错；④ repair 之后引擎再进 `downloading` **不再补 connect**（repair 语义是"修引擎"，连设备属用户显式点 `arknights_reconnect`）`[VALUE JUDGMENT]`。
+**与 `arknights_engine_repair` 不打架的四条协议**：① 驱动协程**从不 cancel、从不 force**，只观测 `download_task` 身份，变了就重等；② `force=True` 与 `purge()` **只属 repair**（`service.py:1555-1571`），"取消旧任务并 await 收尾"由 `bootstrap(force=True)` 负责；③ `clean=True` → `purge()` → `destroy()` → `state=ABSENT`，驱动协程拿到的 task 已是 `None` → `break`，不报错；④ 驱动协程**存活期间**的 repair 会跟随重启并在新任务装载完成后补一次 connect（`force=False`，幂等）；驱动协程已经退出之后再 repair，不再补 connect，连设备归用户显式点的 `arknights_reconnect`。`[VALUE JUDGMENT]`（R5 实施裁决：以协议 ① 为准，协议 ④ 原先"repair 后一律不 connect"的措辞与 ① 互斥，已按其本意收窄为"驱动退出后不补"。）。
 
 **状态机迁移表（各触发点）**
 

@@ -1924,15 +1924,28 @@ def test_l15_hook_never_awaits_bootstrap():
 # --------------------------------------------------------------------------- #
 # L16 · 引导构造失败必须可重试（`_boot` 的闸要"先关、失败再开"）
 # --------------------------------------------------------------------------- #
-async def _l16_phase(plugin: Any) -> list[Any]:
-    """同一个实例上连调两次 entry：第一次让 `CompanionService` 构造失败，第二次必须成功。
+async def _l16_phase(plugin: Any) -> dict[str, Any]:
+    """同一个实例上连调三次 entry，把"失败"与"重试成功"两段都取到。
 
-    **不替 `on_shutdown` / `_boot` 本身**：只把 `CompanionService` 这个名字换成一个
-    "第一次抛、之后正常"的工厂 —— 被测的仍是真 `_boot` 的闸与回退。
+    调用顺序是刻意的（故障在**前两次**构造时都还在）：
+      ① `arknights_capture` —— 业务入口，引导失败 → `Err`；
+      ② 此刻抓一次内部状态（`_booted` / `_runtime`）—— 断言闸**回退了**；
+      ③ `arknights_status` —— 故障仍在 → **降级快照**（`Ok` + `service_ready: False`
+         + `boot_error`）：status 的契约是"恒成功"，它用 data 说明为什么没起来；
+      ④ `arknights_status` —— 故障解除 → **正常快照**（服务在线、报真实引擎状态）。
+
+    **不替 `_boot` / `on_shutdown` 本身**：只把 `CompanionService` 这个名字换成
+    "前两次抛、之后正常"的工厂 —— 被测的仍是真 `_boot` 的闸与回退。
     """
-    first = await plugin.arknights_capture()     # 业务入口：服务没起来就是 Err
-    second = await plugin.arknights_status()      # 状态入口：**恒 Ok**，用 data 说明"为什么"
-    return [first, second]
+    first = await plugin.arknights_capture()
+    mid = {
+        "booted": getattr(plugin, "_booted", None),
+        "runtime": getattr(plugin, "_runtime", None),
+        "service": getattr(plugin, "_service", None),
+    }
+    degraded = await plugin.arknights_status()
+    recovered = await plugin.arknights_status()
+    return {"first": first, "mid": mid, "degraded": degraded, "recovered": recovered}
 
 
 @case("L16", "lifecycle", "boot", "retry")
@@ -1944,15 +1957,16 @@ def test_l16_failed_boot_is_retryable():
     → 若只 `return` 不回退，`_ensure_bootstrapped` 的前置判断（`_booted is True`）此后
     恒真 → 每个入口都只说"引擎还没准备好"，**连原因都不再产生**，用户只能重装插件。
 
-    断言：
-      ① 第一次**业务入口**（`arknights_capture`）返回 `Err`（服务层确实没起来，如实报告）；
-      ② 第二次**状态入口**（`arknights_status`）返回 `Ok` 且 `data.service_ready is True`
-         —— 说明真的重试了，而不是复用第一次的半成品。
-         （`arknights_status` 的契约是"恒成功"，它用 `data.service_ready` / `data.boot_error`
-         说明"为什么没起来"，所以这里断的是 data，不是 Err。）
-      ③ `MaaRuntime` 被构造了 **2** 次（第一次的半成品被清掉、第二次重新构造；不是 1 次
-         "凑合着用"，也不是 3 次"每次入口都重造"）；
-      ④ 结束后 `plugin._service` 非空。
+    断言（对应 team-lead 给的 major① 口径）：
+      ① 第一次**业务入口**返回 `Err`（服务层确实没起来，如实报告）；
+      ② 此刻 `plugin._booted is False` **且** `plugin._runtime is None` —— 闸回退了、
+         半成品也清了。这一条是整条用例的核心：闸不回退 = 一次偶发失败把插件**永久**
+         钉死在"引擎还没准备好"，连原因都不再产生；
+      ③ 故障仍在时 `arknights_status` 仍返回 `Ok`，且 `data.service_ready is False`、
+         `data.boot_error` 非空（status 恒成功，用 data 说明为什么）；
+      ④ 故障解除后再调 `arknights_status` 返回**正常快照**（无 `boot_error`、报真实引擎状态）；
+      ⑤ `CompanionService` / `MaaRuntime` 各被构造 3 次：两次失败各造一份半成品（都被清掉），
+         第三次成功 —— 不是 1 次"凑合着用"，也不是每次入口都重造。
     """
     with _tmpdir() as tmp:
         with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, factory):
@@ -1962,8 +1976,8 @@ def test_l16_failed_boot_is_retryable():
 
             def flaky_service(*args: Any, **kwargs: Any) -> Any:
                 calls["n"] += 1
-                if calls["n"] == 1:
-                    raise RuntimeError("MUT: first construction fails (宿主 API 抖动)")
+                if calls["n"] <= 2:      # 前两次构造都失败：第 2 次用来观察降级快照
+                    raise RuntimeError("MUT: construction fails (宿主 API 抖动)")
                 return real_service_cls(*args, **kwargs)
 
             plugin_module.CompanionService = flaky_service
@@ -1972,18 +1986,38 @@ def test_l16_failed_boot_is_retryable():
             finally:
                 plugin_module.CompanionService = real_service_cls
 
-            first, second = results
+            first, mid, degraded, recovered = (
+                results["first"],
+                results["mid"],
+                results["degraded"],
+                results["recovered"],
+            )
             assert isinstance(first, S.Err), (
                 f"构造失败时第一个业务入口应返回 Err（如实报告没起来），实际 {first!r}"
             )
-            assert isinstance(second, S.Ok), (
-                f"第二次入口没有重试成功（{second!r}）—— `_booted` 没有回退，插件被永久钉死在"
-                "'引擎还没准备好'，而且连原因都不再产生"
+            # ② 闸回退 + 半成品清理：这是整条用例的核心
+            assert mid["booted"] is False, (
+                "构造失败后 `_booted` 仍为 True：闸没回退，插件被永久钉死在"
+                "'引擎还没准备好'，之后每个入口都不再产生原因"
             )
-            # 重试**成功**的判据：status 走的是"服务在线"那条路，而不是"降级快照"。
-            # 降级快照带 `service_ready: False` + `boot_error`；正常快照带服务层给出的
-            # 真实引擎快照（`state` / `download_progress` / `missing_pieces` …）。
-            data = second.value if isinstance(second.value, dict) else {}
+            assert mid["runtime"] is None, (
+                f"构造失败后仍留着 `_runtime`（{mid['runtime']!r}）—— 留着半成品会让"
+                "`_ensure_bootstrapped` 的前置判断直接跳过，失败同样被固化"
+            )
+            # ③ 故障仍在：status 恒成功，但用 data 说明为什么没起来
+            assert isinstance(degraded, S.Ok), (
+                f"引导失败时 arknights_status 应仍返回 Ok（恒成功），实际 {degraded!r}"
+            )
+            degraded_data = degraded.value if isinstance(degraded.value, dict) else {}
+            assert degraded_data.get("service_ready") is False, (
+                f"降级快照应带 service_ready=False：{degraded_data!r}"
+            )
+            assert degraded_data.get("boot_error"), (
+                f"降级快照没有 boot_error：{degraded_data!r} —— 用户/我们都没有任何线索"
+            )
+            # ④ 故障解除：重试成功，status 回到正常快照
+            assert isinstance(recovered, S.Ok), f"第三次入口没有返回 Ok：{recovered!r}"
+            data = recovered.value if isinstance(recovered.value, dict) else {}
             assert data.get("service_ready") is not False, (
                 f"重试之后 status 仍报告服务没起来：{data!r}"
             )
@@ -1994,13 +2028,13 @@ def test_l16_failed_boot_is_retryable():
             assert data.get("state") == "downloading", (
                 f"重试之后 status 应报告真实引擎状态（downloading），实际 {data.get('state')!r}"
             )
-            assert calls["n"] == 2, (
-                f"`CompanionService` 被构造了 {calls['n']} 次（应 2 次）："
-                "1 次 = 没重试；>2 次 = 闸根本没起作用（每次入口都重造）"
+            assert calls["n"] == 3, (
+                f"`CompanionService` 被构造了 {calls['n']} 次（应 3 次 = 两次失败 + 一次成功）："
+                "2 次 = 没重试；>3 次 = 闸根本没起作用（每次入口都重造）"
             )
-            assert len(factory.instances) == 2, (
-                f"MaaRuntime 造了 {len(factory.instances)} 个（应 2 个）：失败的那份必须被清掉、"
-                "下一次从头构造，而不是复用半成品"
+            assert len(factory.instances) == 3, (
+                f"MaaRuntime 造了 {len(factory.instances)} 个（应 3 个）：每次失败的半成品都必须"
+                "被清掉、下一次从头构造，而不是复用"
             )
             assert plugin._service is not None, "重试成功后 `_service` 仍为空"
 

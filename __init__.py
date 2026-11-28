@@ -553,6 +553,14 @@ class ArknightsNekoCompanion(NekoPluginBase):
                     if none_since is None:
                         none_since = loop.time()
                     if loop.time() - none_since >= 2.0:
+                        # 静默 break 会让真机上的"没自动连接"和旧行为无法区分：
+                        # 记一条 warning，至少日志里能看出是窗口超限而不是正常结束。
+                        logger.warning(
+                            "download task stayed absent for %.1fs while state=%s; "
+                            "giving up following it (repair window too slow?)",
+                            loop.time() - none_since,
+                            _state_value(runtime),
+                        )
                         break
                     await asyncio.sleep(0.02)
                     continue
