@@ -122,3 +122,30 @@ python tests/test_smoke.py
 - 目录名预检：`powershell -NoProfile -File scripts/prepare-plugin-dir.ps1`
 - 运行时证据脚本与日志：`audit-reports/evidence-r5/`（需配套宿主快照，不能在插件仓库内独立运行）
 - 设计依据：`audit-reports/design-r5-load-fix.md`
+
+---
+
+## 6. 复验记录
+
+| 项 | 结果 |
+|---|---|
+| `test_contract.py` | 111 / 111 |
+| `test_service.py` | 16 / 16 |
+| `test_lifecycle.py` | 14 / 14（连跑 3 次稳定） |
+| `test_smoke.py` | ok |
+| Ruff（CI 同参，全仓） | All checks passed |
+| GitHub Actions `Verify N.E.K.O Plugin` | success（46111649965） |
+| GitHub Actions `Tests` | success（46111649668） |
+
+提交：
+
+```
+8b8af68 fix(lifecycle): follow a restarted download instead of exiting
+e18a564 fix(runtime): defer partial cleanup when the loop is already closed
+48ee2bb fix(lifecycle): bootstrap on the command loop instead of startup
+```
+
+后两条是审查阶段补的真缺陷，不是收尾美化：
+
+- `e18a564`：旧 provision 任务的 finally 会删掉**新任务**刚写的 `.part`；循环已关时更不该无条件清理。
+- `8b8af68`：repair 的 cancel→restart 之间有一个 `download_task is None` 的窗口，驱动协程读在那里就会退出，于是"引擎修好了、但永远不自动连接"。
