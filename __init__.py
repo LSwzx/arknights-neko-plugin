@@ -543,9 +543,22 @@ class ArknightsNekoCompanion(NekoPluginBase):
             if runtime is None:
                 return
             await runtime.bootstrap()                 # 起后台任务后立即返回
+            loop = asyncio.get_running_loop()
+            restart_deadline = loop.time() + 2.0
             while True:
                 task = runtime.download_task
                 if task is None:
+                    # repair 的 `cancel_download()` → `bootstrap(force=True)` 之间有一个
+                    # **None 窗口**（先清字段、再建新任务）。若正好读在这里就 break，
+                    # "修复引擎"之后永远不会自动连接 —— 而 repair 恰恰是最需要它的时候。
+                    # 只要状态还在下载/校验/解压，就认定"正在重启"再等一小会；
+                    # 2s 上限只为不让驱动协程无限挂着（正常窗口是毫秒级）。
+                    if (
+                        _state_value(runtime) in ("downloading", "verified", "unpacked")
+                        and loop.time() < restart_deadline
+                    ):
+                        await asyncio.sleep(0.02)
+                        continue
                     break
                 await asyncio.wait({task})            # 只观测，不传递取消
                 if task.done() and not task.cancelled():
