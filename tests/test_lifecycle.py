@@ -235,16 +235,22 @@ def _spec() -> Any:
 
 
 # --------------------------------------------------------------------------- #
-# 假端口：fetcher（网络层）
+# 假端口：fetcher（网络层）/ extractor（解压层）
 # --------------------------------------------------------------------------- #
-_ALL_FETCHERS: list["_GatedFetcher"] = []
+_ALL_GATES: list[Any] = []
+"""所有带门控的假端口（fetcher + extractor）。都只需 `.release()`。"""
 
 
 @atexit.register
 def _release_all_gates() -> None:
-    """兜底放行：任何用例忘了 release 都不许把测试进程挂在退出阶段。"""
-    for fetcher in _ALL_FETCHERS:
-        fetcher.release()
+    """兜底放行：任何用例忘了 release 都不许把测试进程挂在退出阶段。
+
+    线程池的 worker 不是 daemon，解释器退出时会被 `concurrent.futures` 的
+    `threading._register_atexit` 钩子 join —— 而那个钩子**早于**普通 atexit 跑，
+    所以"每个用例自己 release"必须真的执行；这里是最后一道保险。
+    """
+    for gate in _ALL_GATES:
+        gate.release()
 
 
 def _safe_progress(on_progress, done: int, total: int) -> None:
@@ -290,7 +296,7 @@ class _GatedFetcher:
         self._gate = threading.Event()
         self._started = threading.Event()
         self._lock = threading.Lock()
-        _ALL_FETCHERS.append(self)
+        _ALL_GATES.append(self)
 
     # -- 观测/控制面 ---------------------------------------------------- #
     def release(self) -> None:
@@ -352,6 +358,50 @@ def _hanging_fetcher() -> _GatedFetcher:
     return _GatedFetcher(_payload_bytes(), hang_calls=None)
 
 
+class _GatedExtractor:
+    """假解压器：**卡在解压阶段**，把 runtime 留在 `VERIFIED` 上（L13 专用）。
+
+    签名照 `ProvisionPorts.extractor`：``(archive, target_dir, release) -> Path``。
+    放行之后真的产出一套最小布局（`resource/` + 核心库），这样万一取消没赶上，
+    被测链路也能继续往下走 —— 用例不该因为"假端口不完整"而假红。
+
+    为什么要一个会挂住的 extractor：`VERIFIED` 是取消路径上**唯一**一个"磁盘上还没有
+    engine_root"的中间态。取消落在这里时若只降级 `DOWNLOADING`，就会留下
+    "verified + cancelled" 的自相矛盾快照（`ensure_ready()` 会按 VERIFIED 报
+    `engine_unpacked`，而磁盘上什么都没有）—— L13 守的就是这个分支。
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self._gate = threading.Event()
+        self._started = threading.Event()
+        self._lock = threading.Lock()
+        _ALL_GATES.append(self)
+
+    def release(self) -> None:
+        self._gate.set()
+
+    def wait_started(self, timeout: float = 10.0) -> bool:
+        return self._started.wait(timeout)
+
+    def __call__(self, archive: Any, target_dir: Any, release: Any = None) -> Path:
+        target = Path(target_dir)
+        with self._lock:
+            self.calls += 1
+        self._started.set()
+        if not self._gate.wait(_GATE_SECONDS):        # pragma: no cover - 只是不许挂死
+            self._gate.set()
+        try:
+            (target / "resource").mkdir(parents=True, exist_ok=True)
+            (target / "resource" / "config.json").write_bytes(b'{"name":"fake-neko-engine"}')
+            (target / "MaaCore.dll").write_bytes(bytes(range(256)) * 8)
+        except OSError:
+            # 取消之后 runtime 已经把暂存目录删了：这里**不抛**（没人再读这个 future，
+            # 抛了只会变成 "Future exception was never retrieved" 的噪音）。
+            return target
+        return target
+
+
 # --------------------------------------------------------------------------- #
 # 装配：真 runtime + 注入端口（唯一注入点，理由写在这里）
 # --------------------------------------------------------------------------- #
@@ -372,6 +422,7 @@ class _RuntimeFactory:
         self,
         *,
         fetcher: _GatedFetcher,
+        extractor: Any = None,
         fake: Any = None,
         overrides: dict[str, Any] | None = None,
         bootstrap_delay: float = 0.0,
@@ -381,6 +432,7 @@ class _RuntimeFactory:
         self.wrapper_cls = _W().MaaCoreWrapper
         self.fake = F.FakeMaaCore() if fake is None else fake
         self.fetcher = fetcher
+        self.extractor = extractor
         self.overrides = dict(overrides or {})
         # L15 专用：让 `bootstrap()` 故意变慢，模拟"引擎已在磁盘 → 要装载/校验几十秒"
         # 的那条路径。它只加在**观测层**（spy 的 await 前），真 bootstrap 照旧执行。
@@ -400,7 +452,7 @@ class _RuntimeFactory:
         merged.update(
             {
                 "release": _spec(),
-                "provision_ports": self.ports_cls(fetcher=self.fetcher),
+                "provision_ports": self.ports_cls(fetcher=self.fetcher, extractor=self.extractor),
                 "wrapper_factory": self.wrapper_factory,
                 "max_image_buffer_bytes": 4 << 20,
                 "max_buffer_grow": 8,
@@ -451,6 +503,7 @@ def _under_test(
     tmp: Path,
     *,
     fetcher: _GatedFetcher,
+    extractor: Any = None,
     config: Any = None,
     dump_delay: float = 0.0,
     overrides: dict[str, Any] | None = None,
@@ -461,6 +514,7 @@ def _under_test(
     plugin_module = _P()
     factory = _RuntimeFactory(
         fetcher=fetcher,
+        extractor=extractor,
         overrides=overrides,
         bootstrap_delay=bootstrap_delay,
     )
@@ -1230,12 +1284,23 @@ def test_l09_shutdown_fits_in_budget():
             assert runtime is not None, "钩子没有构造 runtime，这条预算断言就没有对象"
 
             destroyed: list[float] = []
+            nowait_calls: list[str] = []
 
             async def slow_destroy() -> None:
                 destroyed.append(time.perf_counter())
                 await asyncio.sleep(10.0)
 
             runtime.destroy = slow_destroy
+            # 超闸兜底的**观测层**（delegate 给真方法，只记一次调用）：
+            # `on_shutdown` 在 TimeoutError 分支里必须补一次"不等待的原生销毁"，
+            # 否则 `AsstStop/AsstDestroy` 一条都没发，C 线程留给宿主 terminate()。
+            real_nowait = runtime.destroy_nowait
+
+            def nowait_spy() -> None:
+                nowait_calls.append("destroy_nowait")
+                real_nowait()
+
+            runtime.destroy_nowait = nowait_spy
 
             started = time.perf_counter()
             result = asyncio.run(plugin.on_shutdown())
@@ -1252,6 +1317,19 @@ def test_l09_shutdown_fits_in_budget():
             assert cost < 1.2, (
                 f"on_shutdown 墙钟 {cost:.2f}s ≥ 1.2s：总闸没生效（闸 0.9s；宿主只给 1.5s，"
                 "超时会被 terminate/kill，下载中的半包就留下来了）"
+            )
+
+            # 超闸之后**必须**补一次不等待的销毁，并把状态从半路推到 ABSENT。
+            # （这一条 supersede 了 team-lead 早先"超时路径不断言 abscent"的口径：
+            #   dev 随后实现了 `_destroy_runtime_nowait()` 并在其 docstring 里写明
+            #   "保证 handle 至少被 delete 一次、状态落 ABSENT" —— 契约已升级。）
+            assert nowait_calls, (
+                "总闸超时后没有调用 `destroy_nowait()`：`destroy()` 被取消在半路，"
+                "`AsstStop/AsstDestroy` 可能一条都没发，C 线程会活到宿主 terminate()"
+            )
+            assert _state(runtime) == "absent", (
+                f"超闸兜底后状态应落 'absent'，实际 {_state(runtime)!r} —— "
+                "状态停在 downloading/verified 会让下一次 bootstrap 以为还有引擎在飞"
             )
 
             kwargs = factory.kwargs[0] if factory.kwargs else {}
@@ -1304,6 +1382,13 @@ def test_l10_cross_loop_cancel_degrades_instead_of_raising():
       ② `state == "absent"`、`download_task is None`；
       ③ `cancel_download` 的签名里 `grace` 默认仍是 **5.0**（新增参数不许改默认值：
          默认值一变，既有 R 组的取消语义就悄悄变了）。
+
+    **本用例的形态 vs 真机触发概率**（审稿人指出，采纳）：这里用"手工 `loop.close()` 且
+    刻意不 cancel 任务"制造 pending 任务，这是**代码真会走到**的分支（不是假绿）；但真实
+    宿主里 `asyncio.run` 收尾会 cancel + gather 所有 pending 任务并跑完它们的 finally，
+    所以 shutdown 时 `cancel_download` 多半看到 `task.done() is True`，走的是"已完成"
+    分支。也就是说：**降级分支真机触发概率低于本用例暗示的**，它防的是"循环已经被关掉
+    而我们还在里面 await"这种异常时序（崩溃/中断路径）。
     """
     with _tmpdir() as tmp:
         with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, _factory):
@@ -1522,6 +1607,80 @@ def test_l12_config_shapes_still_read():
 
 
 # --------------------------------------------------------------------------- #
+# L13 · 取消落在解压阶段（VERIFIED）
+# --------------------------------------------------------------------------- #
+async def _l13_phase(plugin: Any, factory: _RuntimeFactory) -> dict[str, Any]:
+    await plugin._on_command_loop_start()
+    runtime = plugin._runtime
+    # 下载要**成功**（不然后面到不了 VERIFIED），卡住的是解压
+    # 等**两个**条件：状态到 verified，且假解压器真的被调进来了。
+    # 只等 verified 不够：`_set_state(VERIFIED)` 发生在 `verify_archive()` **之前**，
+    # 那一刻解压还没开始，此时取消测到的是"校验阶段"，不是"解压阶段"（会假绿）。
+    await _until(
+        lambda: _state(runtime) == "verified" and getattr(factory.extractor, "calls", 0) >= 1,
+        timeout=15.0,
+        what="下载完成、进入 verified，且解压真的开始（卡在解压阶段）",
+    )
+    state_before = _state(runtime)
+    await runtime.cancel_download(grace=0.3)      # **同循环**取消：跨循环会走降级分支，测不到这里
+    return {
+        "state_before": state_before,
+        "state": _state(runtime),
+        "error": runtime.status_snapshot().get("error"),
+        "engine_root": _engine_root(plugin),
+        "extractor_calls": getattr(factory.extractor, "calls", None),
+    }
+
+
+@case("L13", "lifecycle", "cancel", "unpack")
+def test_l13_cancel_during_unpack_lands_absent():
+    """L13 · 取消落在**解压阶段**（`state == VERIFIED`）：必须落 `ABSENT`，不许留"verified+cancelled"。
+
+    `VERIFIED` 是取消路径上唯一一个"磁盘上还没有 `engine_root`"的中间态。若取消只降级
+    `DOWNLOADING`，就会留下一个自相矛盾的快照：状态说 `verified`、`ensure_ready()` 按
+    VERIFIED 报 `engine_unpacked`，而磁盘上什么都没有 —— 用户点截图会拿到一条来自
+    "不存在的引擎"的错误，`arknights_status` 也说不清到底有没有引擎。
+
+    断言：
+      ① 前置真的到了 `verified`（否则这条用例没测到那个窗口）；
+      ② 取消后 `state == "absent"`；
+      ③ `last_error` 是 `engine.download_failed` 且 `kind=cancelled`（取消不是安全事件，
+         **不得**变成 `hash_mismatch`）；
+      ④ `engine_root` 没被建出来（解压没完成就取消，不许留半个引擎目录）。
+
+    **同循环**取消是刻意的：跨循环会走 L10 的降级分支（不 await），根本测不到
+    `_run_provision` 的 `except CancelledError` 里那段状态迁移。
+    """
+    with _tmpdir() as tmp:
+        extractor = _GatedExtractor()
+        fetcher = _instant_fetcher()
+        with _under_test(tmp, fetcher=fetcher, extractor=extractor) as (plugin, factory):
+            seen = asyncio.run(_l13_phase(plugin, factory))
+
+            assert seen["state_before"] == "verified", (
+                f"前置不成立：下载后状态应为 'verified'，实际 {seen['state_before']!r}"
+            )
+            assert seen["extractor_calls"] == 1, (
+                f"假解压器被调了 {seen['extractor_calls']} 次（应 1 次）—— 前置没走到解压"
+            )
+            assert seen["state"] == "absent", (
+                f"解压阶段取消后状态应落 'absent'，实际 {seen['state']!r} —— "
+                "取消分支只降级 DOWNLOADING 的话，这里会停在 'verified'，"
+                "留下'状态说有引擎、磁盘上没有'的矛盾快照"
+            )
+            blob = json.dumps(seen["error"], default=str, ensure_ascii=False)
+            assert "engine.download_failed" in blob, f"取消后的 last_error 不是 download_failed：{blob}"
+            assert "cancelled" in blob, f"取消后的 last_error 没带 kind=cancelled：{blob}"
+            assert "hash_mismatch" not in blob, (
+                f"取消被记成哈希不符：{blob} —— 取消是正常语义，不是安全事件"
+            )
+            assert not seen["engine_root"].exists(), (
+                f"解压没完成却留下了 engine_root：{seen['engine_root']} —— "
+                "半个引擎目录会让下一次 safe_extract 的 mkdir 失败"
+            )
+
+
+# --------------------------------------------------------------------------- #
 # L14 · 取消之后必须能自愈（再 bootstrap 一次就重来）
 # --------------------------------------------------------------------------- #
 async def _l14_phase(plugin: Any, factory: _RuntimeFactory) -> dict[str, Any]:
@@ -1692,6 +1851,90 @@ def test_l15_hook_never_awaits_bootstrap():
                 "钩子返回时没有任何活任务：说明它 await 完了驱动协程（或压根没起任务）。"
                 "契约是「只 create_task 就返回」"
             )
+
+
+# --------------------------------------------------------------------------- #
+# L16 · 引导构造失败必须可重试（`_boot` 的闸要"先关、失败再开"）
+# --------------------------------------------------------------------------- #
+async def _l16_phase(plugin: Any) -> list[Any]:
+    """同一个实例上连调两次 entry：第一次让 `CompanionService` 构造失败，第二次必须成功。
+
+    **不替 `on_shutdown` / `_boot` 本身**：只把 `CompanionService` 这个名字换成一个
+    "第一次抛、之后正常"的工厂 —— 被测的仍是真 `_boot` 的闸与回退。
+    """
+    first = await plugin.arknights_capture()     # 业务入口：服务没起来就是 Err
+    second = await plugin.arknights_status()      # 状态入口：**恒 Ok**，用 data 说明"为什么"
+    return [first, second]
+
+
+@case("L16", "lifecycle", "boot", "retry")
+def test_l16_failed_boot_is_retryable():
+    """L16 · 引导中"构造失败"不许把插件**永久钉死**：闸必须回退，下一次入口能重试成功。
+
+    这是 `_boot` 那条"先关闸、失败再开"的回归守卫。冻死的形态很具体：
+    闸置位 → `CompanionService(...)` 抛（宿主 API 抖动 / 磁盘 OSError / 配置 IPC 超时）
+    → 若只 `return` 不回退，`_ensure_bootstrapped` 的前置判断（`_booted is True`）此后
+    恒真 → 每个入口都只说"引擎还没准备好"，**连原因都不再产生**，用户只能重装插件。
+
+    断言：
+      ① 第一次**业务入口**（`arknights_capture`）返回 `Err`（服务层确实没起来，如实报告）；
+      ② 第二次**状态入口**（`arknights_status`）返回 `Ok` 且 `data.service_ready is True`
+         —— 说明真的重试了，而不是复用第一次的半成品。
+         （`arknights_status` 的契约是"恒成功"，它用 `data.service_ready` / `data.boot_error`
+         说明"为什么没起来"，所以这里断的是 data，不是 Err。）
+      ③ `MaaRuntime` 被构造了 **2** 次（第一次的半成品被清掉、第二次重新构造；不是 1 次
+         "凑合着用"，也不是 3 次"每次入口都重造"）；
+      ④ 结束后 `plugin._service` 非空。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, factory):
+            plugin_module = _P()
+            real_service_cls = plugin_module.CompanionService
+            calls = {"n": 0}
+
+            def flaky_service(*args: Any, **kwargs: Any) -> Any:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("MUT: first construction fails (宿主 API 抖动)")
+                return real_service_cls(*args, **kwargs)
+
+            plugin_module.CompanionService = flaky_service
+            try:
+                results = asyncio.run(_l16_phase(plugin))
+            finally:
+                plugin_module.CompanionService = real_service_cls
+
+            first, second = results
+            assert isinstance(first, S.Err), (
+                f"构造失败时第一个业务入口应返回 Err（如实报告没起来），实际 {first!r}"
+            )
+            assert isinstance(second, S.Ok), (
+                f"第二次入口没有重试成功（{second!r}）—— `_booted` 没有回退，插件被永久钉死在"
+                "'引擎还没准备好'，而且连原因都不再产生"
+            )
+            # 重试**成功**的判据：status 走的是"服务在线"那条路，而不是"降级快照"。
+            # 降级快照带 `service_ready: False` + `boot_error`；正常快照带服务层给出的
+            # 真实引擎快照（`state` / `download_progress` / `missing_pieces` …）。
+            data = second.value if isinstance(second.value, dict) else {}
+            assert data.get("service_ready") is not False, (
+                f"重试之后 status 仍报告服务没起来：{data!r}"
+            )
+            assert "boot_error" not in data, (
+                f"重试之后 status 的 data 里仍带 boot_error：{data.get('boot_error')!r} —— "
+                "说明回退没生效，插件停在降级快照里"
+            )
+            assert data.get("state") == "downloading", (
+                f"重试之后 status 应报告真实引擎状态（downloading），实际 {data.get('state')!r}"
+            )
+            assert calls["n"] == 2, (
+                f"`CompanionService` 被构造了 {calls['n']} 次（应 2 次）："
+                "1 次 = 没重试；>2 次 = 闸根本没起作用（每次入口都重造）"
+            )
+            assert len(factory.instances) == 2, (
+                f"MaaRuntime 造了 {len(factory.instances)} 个（应 2 个）：失败的那份必须被清掉、"
+                "下一次从头构造，而不是复用半成品"
+            )
+            assert plugin._service is not None, "重试成功后 `_service` 仍为空"
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # 进度快照 · 2026-11-28 12:40
 
-> 状态：**第二轮收尾完成 —— 三套测试全绿（141 条）、CI 的 ruff 告警清零（38→0）、已推送远程。**
+> 状态：**第二轮收尾完成 —— 三套测试全绿（143 条）、CI 的 ruff 告警清零（38→0）、已推送远程。**
 > 仓库：`D:\Copilot_work\neko-plugin`，分支 `main`，远程 `LSwzx/arknights-neko-plugin`。
 
 ## 一、当前基线（实测，不是估计）
@@ -10,10 +10,10 @@ cd <仓库根>
 
 python tests/test_contract.py   →  通过 111 / 111，失败 0，未实现 0，阻塞 0   exit 0
 python tests/test_service.py    →  通过 16 / 16，失败 0，未实现 0，阻塞 0   exit 0
-python tests/test_lifecycle.py  →  通过 14 / 14，失败 0，未实现 0，阻塞 0   exit 0
+python tests/test_lifecycle.py  →  通过 16 / 16，失败 0，未实现 0，阻塞 0   exit 0
 python tests/test_smoke.py      →  smoke ok（plugin.toml 的 id/entry 自洽）       exit 0
                                 ────────────────────────────────────────
-                                     契约 + 业务 + 生命周期合计 141 条
+                                     契约 + 业务 + 生命周期合计 143 条
 ```
 
 **供应链模块已冻结**（改动前请先看这条）：
@@ -89,7 +89,7 @@ python tests/_mut_s.py M-S7 /tmp/mutS/plg   # 验牙：副本树上跑，M-S7 �
 ```
 
 设计口径以 `docs/01-architecture.md` 为权威；用例编号/总数以 `tests/test_contract.py --list` 为准（当前 **111**）。
-**总数口径 = 111 + 16 + 14 = 141**（文档里若出现 104/105/106/127 是历史中间值，已改）。
+**总数口径 = 111 + 16 + 16 = 143**（文档里若出现 104/105/106/127 是历史中间值，已改）。
 
 ## 七、CI 同参复验（ruff）
 

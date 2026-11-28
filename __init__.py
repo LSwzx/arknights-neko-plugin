@@ -493,27 +493,21 @@ class ArknightsNekoCompanion(NekoPluginBase):
             cancel_grace=CANCEL_GRACE,                # 取消下载时等 worker 收尾的宽限
         )
         self._runtime = runtime
-        try:
-            self._service = CompanionService(
-                runtime=runtime,
-                logic=CompanionLogic(),
-                push=self.push_message,                   # 同步可调用对象，service 不 await 它
-                cache_dir=cache_dir,
-                data_dir=data_dir,
-                engine_root=engine_root,
-                upload_image=self._upload_image,
-                store_get=self._store.get,
-                config_get=lambda: self._config,
-                verbose_diagnostics=bool(self._config.get("verbose_diagnostics", False)),
-                max_inline_image_bytes=_inline_limit_bytes(self._config),
-            )
-        except BaseException:
-            # 半成品必须拆掉再回退闸门：只回退 `_booted` 而留着 `_runtime`，
-            # `_ensure_bootstrapped` 的前置判断（runtime is not None）会直接返回，
-            # 于是"构造失败"依然被固化成"永不重试"。
-            self._runtime = None
-            self._booted = False
-            raise
+        # 构造失败的回退统一由 `_boot` 的 `except BaseException` 负责（清 runtime/service、
+        # 复位闸门、记 `boot_error`）。这里不再做第二份——两份回退迟早会漏改一份。
+        self._service = CompanionService(
+            runtime=runtime,
+            logic=CompanionLogic(),
+            push=self.push_message,                   # 同步可调用对象，service 不 await 它
+            cache_dir=cache_dir,
+            data_dir=data_dir,
+            engine_root=engine_root,
+            upload_image=self._upload_image,
+            store_get=self._store.get,
+            config_get=lambda: self._config,
+            verbose_diagnostics=bool(self._config.get("verbose_diagnostics", False)),
+            max_inline_image_bytes=_inline_limit_bytes(self._config),
+        )
         # 只起不 await：``bootstrap()`` 起完后台下载任务就返回，但**下载完成之后**
         # 还要 auto-connect，那是另一个可能要跑几分钟的等待，同样不能压在这里。
         asyncio.create_task(self._bootstrap_and_connect(), name="arknights-bootstrap")
@@ -544,22 +538,25 @@ class ArknightsNekoCompanion(NekoPluginBase):
                 return
             await runtime.bootstrap()                 # 起后台任务后立即返回
             loop = asyncio.get_running_loop()
-            restart_deadline = loop.time() + 2.0
+            # 计时基准挂在**每一次 None 窗口**上，不能挂在协程开头：repair 通常在下载跑了
+            # 几十秒/几分钟之后才发生，若按"启动 +2s"算，之后的窗口全部漏掉，驱动直接
+            # break，于是"引擎修好了、但永远不自动连接"。
+            none_since: float | None = None
             while True:
                 task = runtime.download_task
                 if task is None:
                     # repair 的 `cancel_download()` → `bootstrap(force=True)` 之间有一个
-                    # **None 窗口**（先清字段、再建新任务）。若正好读在这里就 break，
-                    # "修复引擎"之后永远不会自动连接 —— 而 repair 恰恰是最需要它的时候。
-                    # 只要状态还在下载/校验/解压，就认定"正在重启"再等一小会；
-                    # 2s 上限只为不让驱动协程无限挂着（正常窗口是毫秒级）。
-                    if (
-                        _state_value(runtime) in ("downloading", "verified", "unpacked")
-                        and loop.time() < restart_deadline
-                    ):
-                        await asyncio.sleep(0.02)
-                        continue
-                    break
+                    # **None 窗口**（先清字段、再建新任务）。状态还在下载/校验/解压时，
+                    # 认定"正在重启"，给这个窗口 2s 的宽限（正常是毫秒级）。
+                    if _state_value(runtime) not in ("downloading", "verified", "unpacked"):
+                        break
+                    if none_since is None:
+                        none_since = loop.time()
+                    if loop.time() - none_since >= 2.0:
+                        break
+                    await asyncio.sleep(0.02)
+                    continue
+                none_since = None                     # 新任务到了：窗口结束，计时归零
                 await asyncio.wait({task})            # 只观测，不传递取消
                 if task.done() and not task.cancelled():
                     # 消费一次结果/异常，避免后台任务的异常变成 "never retrieved"。

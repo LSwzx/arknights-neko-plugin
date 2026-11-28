@@ -19,7 +19,7 @@
 
     python tests/test_contract.py     # 110 条
     python tests/test_service.py      # 16 条
-    python tests/test_lifecycle.py    # 14 条（L 组：复刻宿主三次 asyncio.run）
+    python tests/test_lifecycle.py    # 16 条（L 组：复刻宿主三次 asyncio.run）
 
 `_mut_*.py` / `_fakelib.py` / `_fakesdk.py` / `_runner.py` / `_bootstrap.py`
 不匹配 `test_*.py`，本来就不会被收集，列在这里只是把意图写死，防止将来有人改

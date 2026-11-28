@@ -67,7 +67,7 @@ arknights_neko_plugin  -> OK（entry 归一化为 plugins.arknights_neko_plugin:
 
 ### 测试与文档
 
-- 新增 `tests/test_lifecycle.py`（L01–L15）与 `tests/_fakesdk.py`：复刻宿主「startup / 命令循环 / shutdown」三代 `asyncio.run`，锁死引导时机、跨循环不炸、下载后自动连接、关停预算、跨循环取消降级、配置读取回归。
+- 新增 `tests/test_lifecycle.py`（L01–L16）与 `tests/_fakesdk.py`：复刻宿主「startup / 命令循环 / shutdown」三代 `asyncio.run`，锁死引导时机、跨循环不炸、下载后自动连接、关停预算、跨循环取消降级、配置读取回归。
 - `README.md`：目录名硬约束、源码目录不会自启、首装需手动开自启、`on_startup` 新职责、权限需求；删掉失效的「约 2 ms 返回」承诺。
 - `scripts/prepare-plugin-dir.ps1`：只读预检（目录名 vs `plugin.toml` id），可显式 `-Rename` 改名；不删任何目录。
 - `.github/workflows/tests.yml` 接入 `python tests/test_lifecycle.py`；`docs/STATUS.md` 同步命令与条数。
@@ -79,7 +79,7 @@ arknights_neko_plugin  -> OK（entry 归一化为 plugins.arknights_neko_plugin:
 ```
 python tests/test_contract.py   → 111 / 111
 python tests/test_service.py    →  16 /  16
-python tests/test_lifecycle.py  →  14 /  14
+python tests/test_lifecycle.py  →  16 /  16
 python tests/test_smoke.py      →  ok
 Ruff（CI 同参 --isolated --ignore-noqa，双 cwd）→ All checks passed!
 ```
@@ -131,7 +131,7 @@ python tests/test_smoke.py
 |---|---|
 | `test_contract.py` | 111 / 111 |
 | `test_service.py` | 16 / 16 |
-| `test_lifecycle.py` | 14 / 14（连跑 3 次稳定） |
+| `test_lifecycle.py` | 16 / 16（连跑 3 次稳定） |
 | `test_smoke.py` | ok |
 | Ruff（CI 同参，全仓） | All checks passed |
 | GitHub Actions `Verify N.E.K.O Plugin` | success（46111649965） |
