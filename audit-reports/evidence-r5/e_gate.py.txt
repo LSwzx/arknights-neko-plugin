@@ -1,0 +1,123 @@
+"""E. 对抗性验证 1：`_booted` 闸在并发下是否只构造一次 runtime。
+
+设计说"闸写在第一个 await 之前，协程单线程，读写之间没有让出点"。
+这里用 10 个并发协程同时进 `_ensure_bootstrapped()`（模拟"钩子还没跑完，用户连着点两个入口"），
+统计 MaaRuntime 实际被构造了几次。
+另外再压一次"on_startup 与 entry 兜底同时到"的顺序。
+"""
+from __future__ import annotations
+
+import asyncio
+import shutil
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(r"D:/tmp/neko-verify")
+SRC = Path(r"D:/Copilot_work/neko-plugin")
+WORK = ROOT / "E"
+shutil.rmtree(WORK, ignore_errors=True)
+(WORK / "pkg").mkdir(parents=True)
+DST = WORK / "pkg" / "arknights_neko_plugin"
+shutil.copytree(SRC, DST, ignore=shutil.ignore_patterns(
+    "__pycache__", ".git", ".ruff_cache", ".pytest_cache", "tests", "docs",
+    "_snapshots", "audit-reports"))
+
+sys.path.insert(0, r"D:/neko-sandbox/repo")
+sys.path.insert(0, str(WORK / "pkg"))
+
+import arknights_neko_plugin as pkg_mod                      # noqa: E402
+from arknights_neko_plugin.maa.runtime import MaaRuntime      # noqa: E402
+
+CONSTRUCTED = []
+_real = MaaRuntime
+
+
+def counting_factory(**kw):
+    CONSTRUCTED.append(time.monotonic())
+    kw.setdefault("engine_root", WORK / "data" / "maa")
+    kw.setdefault("cache_dir", WORK / "cache" / "maa")
+    kw.setdefault("data_dir", WORK / "data")
+    return _real(**kw)
+
+
+pkg_mod.MaaRuntime = counting_factory
+Cls = pkg_mod.ArknightsNekoCompanion
+
+
+def make_plugin():
+    p = Cls.__new__(Cls)
+    p._runtime = None
+    p._service = None
+    p._config = {}
+    p._last_progress = None
+    p._booted = False
+    p._config_ready = False
+    p._store = pkg_mod._StoreBridge(None)
+    p.data_path = lambda *parts: (WORK / "data").joinpath(*parts) if parts else WORK / "data"
+    p.cache_path = lambda *parts: (WORK / "cache").joinpath(*parts) if parts else WORK / "cache"
+    p.push_message = lambda *a, **k: None
+    p._upload_image = lambda *a, **k: None
+
+    async def _rc():
+        await asyncio.sleep(0.01)      # 假装配置 IPC 有延迟，制造让出点
+        return {}
+    p._read_config = _rc
+    return p
+
+
+print("=" * 78)
+print("E1: 10 个并发 _ensure_bootstrapped() —— runtime 应只构造 1 次")
+print("=" * 78)
+plugin = make_plugin()
+
+
+async def e1():
+    await asyncio.gather(*[plugin._ensure_bootstrapped() for _ in range(10)])
+
+
+asyncio.run(e1())
+print(f"  MaaRuntime 构造次数 = {len(CONSTRUCTED)}   {'PASS' if len(CONSTRUCTED) == 1 else 'FAIL'}")
+print(f"  _service 唯一       = {plugin._service is not None}")
+print(f"  _booted             = {plugin._booted}")
+
+print()
+print("=" * 78)
+print("E2: on_startup 与 entry 兜底并发 —— 两个不同循环入口的竞态")
+print("=" * 78)
+CONSTRUCTED.clear()
+plugin2 = make_plugin()
+
+
+async def e2():
+    # on_startup 只读配置；entry 兜底会 _boot。两者在同一常驻循环上并发。
+    await asyncio.gather(
+        plugin2.on_startup(),
+        plugin2._ensure_bootstrapped(),
+        plugin2._ensure_bootstrapped(),
+    )
+
+
+asyncio.run(e2())
+print(f"  MaaRuntime 构造次数 = {len(CONSTRUCTED)}   {'PASS' if len(CONSTRUCTED) == 1 else 'FAIL'}")
+print(f"  _booted             = {plugin2._booted}")
+
+print()
+print("=" * 78)
+print("E3: 关停后再来一次 entry —— _booted 是否被正确复位、能否二次引导")
+print("=" * 78)
+CONSTRUCTED.clear()
+
+
+async def e3():
+    await plugin2._ensure_bootstrapped()
+    await plugin2.on_shutdown()
+    first = plugin2._runtime is None
+    await plugin2._ensure_bootstrapped()
+    return first
+
+
+first_cleared = asyncio.run(e3())
+print(f"  on_shutdown 后 _runtime 被清空 = {first_cleared}")
+print(f"  MaaRuntime 构造次数 = {len(CONSTRUCTED)}  (期望 2：关停前后各一次)")
+print(f"  _booted = {plugin2._booted}")

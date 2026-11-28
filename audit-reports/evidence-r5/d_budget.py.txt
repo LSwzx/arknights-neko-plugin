@@ -1,0 +1,281 @@
+"""D. 关停预算实测 + 常驻循环钩子阻塞实测。
+
+对应 neko-architect 的两条请求：
+
+exp=load      —— 引擎"已在磁盘"路径下 `_on_command_loop_start` 的墙钟（会把 downlink 拖多久）
+exp=shutdown  —— 下载进行到 50% 时关停：各阶段墙钟、跨循环降级标志、残留文件、重启行为
+
+只 patch 与"网络下载"和"MaaCore 装载耗时"有关的两个点，其余（状态机、清理、
+cancel_download、shutdown 钩子、_cleanup_partials、bootstrap）全部跑真实代码。
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import sys
+import time
+import traceback
+from pathlib import Path
+
+EXP = sys.argv[1]
+
+ROOT = Path(r"D:/tmp/neko-verify")
+SRC = Path(r"D:/Copilot_work/neko-plugin")
+WORK = ROOT / "D" / EXP
+shutil.rmtree(WORK, ignore_errors=True)
+(WORK / "pkg").mkdir(parents=True)
+
+# 用当前工作区（可能含 plugin-dev 半成品）做一份只读副本，结果可归属到这一份快照
+DST = WORK / "pkg" / "arknights_neko_plugin"
+shutil.copytree(SRC, DST, ignore=shutil.ignore_patterns("__pycache__", ".git", ".ruff_cache", ".pytest_cache", "tests", "docs", "_snapshots", "audit-reports"))
+
+sys.path.insert(0, r"D:/neko-sandbox/repo")
+sys.path.insert(0, str(WORK / "pkg"))
+
+import arknights_neko_plugin as pkg_mod                      # noqa: E402
+from arknights_neko_plugin.maa.runtime import (              # noqa: E402
+    EngineState, MaaRuntime,
+)
+
+ENGINE_ROOT = WORK / "data" / "maa"
+CACHE_DIR = WORK / "cache" / "maa"
+T0 = time.monotonic()
+
+
+def ts() -> str:
+    return f"+{time.monotonic() - T0:6.2f}s"
+
+
+print("=" * 78)
+print(f"EXP = {EXP}")
+print(f"插件快照 = {DST}")
+print("=" * 78)
+
+Cls = pkg_mod.ArknightsNekoCompanion
+
+
+def make_plugin() -> object:
+    p = Cls.__new__(Cls)
+    p._runtime = None
+    p._service = None
+    p._config = {}
+    p._last_progress = None
+    p._booted = False
+    p._config_ready = False
+    p._store = pkg_mod._StoreBridge(None)
+    p.data_path = lambda *parts: (WORK / "data").joinpath(*parts) if parts else (WORK / "data")
+    p.cache_path = lambda *parts: (WORK / "cache").joinpath(*parts) if parts else (WORK / "cache")
+    p.push_message = lambda *a, **k: None
+    p._upload_image = lambda *a, **k: None
+
+    async def _rc():
+        return {}
+    p._read_config = _rc
+    return p
+
+
+# MaaRuntime 用固定目录（只改路径根，不改任何行为）
+_real_runtime_cls = MaaRuntime
+
+
+def _runtime_factory(**kw):
+    kw["engine_root"] = ENGINE_ROOT
+    kw["cache_dir"] = CACHE_DIR
+    kw["data_dir"] = WORK / "data"
+    return _real_runtime_cls(**kw)
+
+
+pkg_mod.MaaRuntime = _runtime_factory
+
+
+def dump_residue(label: str) -> None:
+    print(f"\n[{label}] 磁盘残留")
+    for base in (CACHE_DIR, ENGINE_ROOT):
+        rel = base.relative_to(WORK) if base.is_relative_to(WORK) else base
+        if not base.is_dir():
+            print(f"  {rel}/               (不存在)")
+            continue
+        items = sorted(base.rglob("*"))
+        if not items:
+            print(f"  {rel}/               (空目录)")
+        for p in items:
+            kind = "dir " if p.is_dir() else "file"
+            size = "" if p.is_dir() else f" {p.stat().st_size}B"
+            print(f"  {rel}/{p.relative_to(base)}  {kind}{size}")
+
+
+# ===========================================================================
+if EXP == "load":
+    # --- 造一个"布局完整"的引擎目录：resource/ + 核心库 + engine.json ---
+    ENGINE_ROOT.mkdir(parents=True, exist_ok=True)
+    (ENGINE_ROOT / "resource").mkdir(exist_ok=True)
+    lib = ENGINE_ROOT / "MaaCore.dll"
+    lib.write_bytes(b"stub-lib")
+    (ENGINE_ROOT / "engine.json").write_text('{"source": "manual"}', encoding="utf-8")
+
+    probe = _real_runtime_cls(
+        engine_root=ENGINE_ROOT, user_dir=ENGINE_ROOT, data_dir=WORK / "data",
+        cache_dir=CACHE_DIR, release=None,
+    )
+    print("布局自检 missing_pieces() =", probe.layout.missing_pieces())
+
+    LOAD_HANG = 3.0
+    _real_load = MaaRuntime._load_engine
+
+    async def slow_load(self):
+        # 模拟"MaaCore 真的在加载但很慢"（真实上限 load_timeout=20s）
+        print(f"  {ts()} _load_engine 开始（模拟装载耗时 {LOAD_HANG}s）")
+        await asyncio.sleep(LOAD_HANG)
+        self._set_state(EngineState.UNPACKED)
+        return EngineState.UNPACKED
+
+    MaaRuntime._load_engine = slow_load
+
+    plugin = make_plugin()
+
+    async def main_loop():
+        t = time.monotonic()
+        await plugin._on_command_loop_start()          # 常驻循环钩子：await 整个 _boot
+        return time.monotonic() - t
+
+    print(f"\n{ts()} asyncio.run(命令循环) —— 钩子里 await _boot()，引擎已在磁盘")
+    t = time.monotonic()
+    elapsed = asyncio.run(main_loop())
+    total = time.monotonic() - t
+    print(f"  _on_command_loop_start() 墙钟 = {elapsed*1000:.0f} ms")
+    print(f"  asyncio.run 整体墙钟        = {total*1000:.0f} ms  <-- 这段时间 downlink 被拖住")
+    print(f"  runtime.state = {plugin._runtime.state.value}")
+    print(f"  宿主 downlink 就绪前的预算假设 1.5s → "
+          f"{'超出' if total > 1.5 else '未超出'}")
+
+# ===========================================================================
+elif EXP == "shutdown":
+    # --- 假下载器：写 .part、按 10% 步进回调进度、支持协作式取消 ---
+    COOP_DELAY = float(os.environ.get("COOP_DELAY", "0"))   # worker 收到取消后多久才退
+    SPEED = 0.12                                            # 每 10% 的耗时
+
+    def fake_fetch_default(self, release, archive, on_progress, cancel):
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        part = archive.with_name(archive.name + ".part")
+        total = max(int(release.size or 0), 10)
+        chunk = max(total // 10, 1)
+        print(f"  {ts()} [worker] 开始写 {part.name}（total={total}B，分 10 步）")
+        written = 0
+        with open(part, "wb") as f:
+            while written < total:
+                if cancel.is_set():
+                    print(f"  {ts()} [worker] 收到 cancel，在 {written*100//total}% 处退出")
+                    if COOP_DELAY:
+                        print(f"  {ts()} [worker] 模拟不响应取消：再拖 {COOP_DELAY}s")
+                        time.sleep(COOP_DELAY)
+                    raise RuntimeError("cancelled by worker")
+                f.write(b"x" * chunk)
+                f.flush()
+                written += chunk
+                on_progress(min(written, total), total)
+                time.sleep(SPEED)
+        print(f"  {ts()} [worker] 100% 写完（这一行出现就说明没被取消）")
+        return archive
+
+    MaaRuntime._fetch_default = fake_fetch_default
+
+    # 归因用：单独计时"清理半包"这一段的墙钟
+    _real_cleanup = MaaRuntime._cleanup_partials
+
+    def timed_cleanup(self, archive, staging):
+        t = time.monotonic()
+        _real_cleanup(self, archive, staging)
+        print(f"  {ts()} [_cleanup_partials] "
+              f"{archive.name if archive is not None else None} 耗时 "
+              f"{(time.monotonic() - t)*1000:.0f} ms")
+
+    MaaRuntime._cleanup_partials = timed_cleanup
+
+    plugin = make_plugin()
+    DEADLINE = 15.0
+
+    async def main_loop():
+        t0 = time.monotonic()
+        await plugin._on_command_loop_start()          # 引导在常驻循环里
+        rt = plugin._runtime
+        last = object()
+        while time.monotonic() - t0 < DEADLINE:
+            prog = rt.download_progress
+            if prog != last:
+                print(f"  {ts()} poll: state={rt.state.value} progress={prog}")
+                last = prog
+            if prog is not None and prog >= 50:
+                print(f"  {ts()} 进度到 {prog}%，模拟宿主关停：命令循环主协程返回")
+                return
+            await asyncio.sleep(0.02)
+        print(f"  {ts()} !! 轮询 {DEADLINE}s 仍未到 50%，强制返回")
+        return
+
+    print(f"\n{ts()} 阶段 1：asyncio.run(命令循环) —— 引导 + 下载跑到 50% 后返回")
+    t = time.monotonic()
+    mark = {}
+
+    async def _wrapped_main():
+        r = await main_loop()
+        mark["ret"] = time.monotonic()
+        return r
+
+    asyncio.run(_wrapped_main())
+    ret_at = mark["ret"]
+    done_at = time.monotonic()
+    teardown = done_at - t
+    rt = plugin._runtime
+    print(f"  asyncio.run 整体（含循环收尾：cancel 全部 task + shutdown_default_executor）"
+          f"= {teardown*1000:.0f} ms")
+    print(f"  其中【循环收尾】= (done_at - ret_at) = {(done_at - ret_at)*1000:.0f} ms"
+          f"   <-- 宿主 1.5s 预算在这里先被吃掉一段")
+    print(f"  state={rt.state.value}  task.cancelled()="
+          f"{rt._download_task.cancelled() if rt._download_task else None}")
+    dump_residue("阶段 1 之后")
+
+    print(f"\n{ts()} 阶段 2：asyncio.run(on_shutdown()) —— 宿主在**第三个**循环上跑关停钩子")
+    snapshot = {}
+
+    async def loop_b():
+        t = time.monotonic()
+        try:
+            await plugin.on_shutdown()
+            snapshot["exc"] = None
+        except BaseException as exc:  # noqa: BLE001
+            snapshot["exc"] = f"{type(exc).__name__}: {exc}"
+            traceback.print_exc()
+        return time.monotonic() - t
+
+    t = time.monotonic()
+    hook_elapsed = asyncio.run(loop_b())
+    hook_total = time.monotonic() - t
+    print(f"  on_shutdown() 墙钟          = {hook_elapsed*1000:.0f} ms")
+    print(f"  asyncio.run 整体墙钟        = {hook_total*1000:.0f} ms")
+    print(f"  钩子异常 = {snapshot.get('exc')}")
+    print(f"  _cancel_unawaited = {rt._cancel_unawaited}  "
+          f"(True = 跨循环降级、没 await 收尾)")
+    print(f"  state={rt.state.value}  last_error="
+          f"{type(rt._last_error).__name__ if rt._last_error else None}"
+          f"/{getattr(getattr(rt._last_error, 'kind', None), 'value', None)}")
+    print(f"\n  插件侧关停总耗时 = teardown {teardown*1000:.0f} ms + hook {hook_total*1000:.0f} ms "
+          f"= {(teardown+hook_total)*1000:.0f} ms（宿主预算 1500 ms）")
+    dump_residue("阶段 2 关停之后")
+
+    print(f"\n{ts()} 阶段 3：重启 —— 同一目录再造一个 runtime，走 bootstrap()，看有没有 hash_mismatch / 残留")
+    plugin2 = make_plugin()
+
+    async def restart():
+        await plugin2._on_command_loop_start()
+        await asyncio.sleep(1.2)
+        r2 = plugin2._runtime
+        return r2
+
+    r2 = asyncio.run(restart())
+    print(f"  state = {r2.state.value}   progress = {r2.download_progress}")
+    print(f"  last_error = {type(r2._last_error).__name__ if r2._last_error else None}"
+          f" / {getattr(getattr(r2._last_error, 'kind', None), 'value', None)}")
+    dump_residue("阶段 3 重启并跑 1.2s 之后")
+
+else:
+    raise SystemExit(f"unknown EXP {EXP}")

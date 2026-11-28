@@ -45,18 +45,20 @@
 | 1 | **引擎改为自动下载** | 引擎库放 `native/`、资源放 `resource/`，随仓库分发 | 两者都已删除；首次启动从官方 Release 下载并按 SHA256 校验 | 不用再手动准备 `native/`、`resource/`；网络受限请按 Q2 手动放置 |
 | 2 | **配置键变了** | `adb_path` / `adb_address` / `resource_dir` / `maa_log_dir` | `adb_address` / `adb_path` / `verbose_diagnostics` / `max_inline_image_mb` | 删掉旧配置里的 `resource_dir`、`maa_log_dir`（现在不生效）；引擎路径不再可配置 |
 | 3 | **入口 ID 全换，且没有 `sync_*` 了** | `arknights_engine_status` / `arknights_sync_operators` / `arknights_sync_depot` / … | `arknights_status` / `arknights_memory` / … 共 7 个（见下文「7 个入口」） | 引用旧入口 ID 的提示词、快捷指令、Agent 配置都要改；**干员/仓库同步这一轮没有实现**，别指望它们还能调 |
-| 4 | **`auto_start` 必须为 `true`** | 旧清单是 `false`，需手动启动 | 新清单是 `true`，且这是**功能正确性要求** | 不要改回 `false`：service/runtime 都在 `on_startup` 构造，改回 `false` 会让每个入口恒回"引擎还没准备好" |
-| 5 | **目录结构回到扁平** | 插件目录 = 仓库根 | 插件**就在仓库根**（`plugin.toml`、`__init__.py`、`maa/`、`companion/` 全部在根，`docs/`、`tests/` 同层） | 「加载源码目录」直接选**仓库根目录**即可；仓库里没有 `plugin/plugins/arknights_neko_plugin/` 这一层了 |
+| 4 | **`auto_start` 必须为 `true`** | 旧清单是 `false`，需手动启动 | 新清单是 `true`，且这是**功能正确性要求** | 不要改回 `false`：宿主不会给"未启动"的插件跑命令循环，也就不会调 `_on_command_loop_start`、不会派发入口，改回 `false` 会让每个入口恒回"引擎还没准备好"。另外**首次安装**即使写了 `true` 也要在插件中心手动打开一次自动启动（宿主安装安全闸，见下文「首次安装请手动打开自动启动」） |
+| 5 | **目录结构回到扁平** | 插件目录 = 仓库根 | 插件**就在仓库根**（`plugin.toml`、`__init__.py`、`maa/`、`companion/` 全部在根，`docs/`、`tests/` 同层） | 「加载源码目录」要选**目录名等于 `arknights_neko_plugin` 的目录**；默认 clone 出来的 `neko-plugin` 会被宿主拒绝（见下文「源码目录加载的两个限制」）。仓库里没有 `plugin/plugins/arknights_neko_plugin/` 这一层了 |
 
 一处**没变**：`store` 的三个键名仍然是 `operators_cache` / `depot_cache` / `last_stage`，
 所以升级后老用户的干员/仓库记忆不会被清空。
 
 ## 仓库结构
 
-**仓库根就是插件目录**（目录名 = `plugin_id` = `arknights_neko_plugin`）。没有中间层：
+**仓库根的内容就是插件内容**：`plugin.toml`、`__init__.py`、`maa/`、`companion/` 都在根，没有中间层。
+但**宿主要求的目录名**是 `arknights_neko_plugin`（= `plugin_id`），而仓库默认 clone 下来叫 `neko-plugin`
+——名字不等就会被拒，处理方式见下文「源码目录加载的两个限制」：
 
 ```
-neko-plugin/                                  # ← 仓库根 = 插件目录（目录名 = plugin_id）
+neko-plugin/                                  # ← 仓库根 = 插件内容（默认目录名 ≠ plugin_id）
 ├── plugin.toml                               # 插件清单
 ├── config.example.toml                       # 配置模板（[arknights] 六键，随插件一起分发）
 ├── __init__.py                               # 宿主接线层：7 个入口纯路由 + 2 个 lifecycle 钩子
@@ -71,6 +73,7 @@ neko-plugin/                                  # ← 仓库根 = 插件目录（�
 │   ├── logic.py                              # 自动化请求占位（只读三类，绝不执行写任务）
 │   └── knowledge.py                          # 静态决策知识（关卡 / 肉鸽规则，零 I/O）
 ├── tests/                                    # 零依赖测试（不需要 pytest）
+├── scripts/                                  # 运维脚本（prepare-plugin-dir.ps1：目录名预检 / 可选改名）
 ├── docs/                                     # 设计定版、测试计划、供应链方案、进度快照
 ├── README.md
 ├── ruff.toml                                 # 仓库级 lint 配置（沿用 Market 模板生成）
@@ -82,14 +85,63 @@ neko-plugin/                                  # ← 仓库根 = 插件目录（�
 
 安装方式三选一：
 
-1. N.E.K.O「插件开发」里**加载源码目录**，选择**仓库根目录**；
+1. N.E.K.O「插件开发」里**加载源码目录**：必须选择**目录名等于 `arknights_neko_plugin`** 的目录，
+   仓库默认的 `neko-plugin` 会被宿主直接拒绝，报
+   `Project directory must be named after its plugin ID 'arknights_neko_plugin'`。
+   做法：**把仓库目录改名**，或按正确名字 clone：
+   ```powershell
+   Rename-Item -LiteralPath 'D:\Copilot_work\neko-plugin' -NewName 'arknights_neko_plugin'
+   ```
+   ```bash
+   git clone <远程地址> arknights_neko_plugin
+   ```
+   想先确认当前目录到底能不能装，跑一次**只读预检**（不改名、不删任何东西）：
+   ```powershell
+   powershell -NoProfile -File scripts/prepare-plugin-dir.ps1
+   ```
+   它只打印目录名、`plugin.toml` 里的 id、判定结果，以及可直接复制的改名命令；
+   确认要它代为改名时加 `-Rename`；
 2. 「打包」成 `.neko-plugin` 后导入；
 3. `git clone` 后把仓库根直接指向宿主（克隆出来的目录名如果是 `neko-plugin`
-   之类，重命名成 `arknights_neko_plugin` —— 宿主按目录名判包名）。
+   之类，重命名成 `arknights_neko_plugin` —— 宿主按目录名判包名，
+   **本机宿主是严格字符串相等，不认连字符**：`arknights-neko-plugin` 一样会被拒）。
 
 > 宿主会把 `plugin.toml` 的 `entry` 归一化成 `plugins.<插件目录名>` 再加载，
 > 所以 `entry = "plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion"`
-> **不用改**；变的只是"仓库根就是那个目录"，而不是"仓库里再套一层"。
+> **不用改**；仓库根的内容就是插件内容（不是"仓库里再套一层"），
+> 只是那个目录名必须等于插件 id。
+
+### 首次安装请手动打开自动启动
+
+宿主的安装安全闸决定了**新装的插件第一次不会自己启动**，这不是插件缺陷：
+
+- 即使 `plugin.toml` 里写了 `auto_start = true`，**首次本地安装保存下来的是"关"**，
+  并记一条"待批准"。宿主源码原文（`autostart_approvals.py`）：
+  "A first local installation saves auto-start as off and keeps approval pending
+  until the user enables the independent switch."
+  必须由你在插件中心把「自动启动」开关**手动打开一次**，之后的每次启动才会自动拉起。
+  这是宿主的安装安全策略（防止刚装上的代码自行启动），任何清单配置都改不动它。
+- 用「加载源码目录」方式装的插件**根本不会自动启动**，每次都要手动点启动（见下一节限制 ②）。
+- 两种情况不启动时 `on_startup` 都不跑，表现都是「加进去了但没反应」。
+
+### 源码目录加载的两个限制
+
+1. **目录名必须等于插件 id。** 宿主的判据是严格字符串相等
+   （`project_sources.py:78`：`if source_dir.name != source.plugin_id`），
+   本机宿主**没有**把 `-` 归一化成 `_` 的逻辑，所以 `neko-plugin`、`arknights-neko-plugin`
+   都会被拒，只有 `arknights_neko_plugin` 通过。
+   用 junction 绕过命名检查**不行**：宿主添加入口先做 `Path.resolve(strict=True)`
+   （`plugin_projects.py:153`），Windows 上 resolve 会穿透 junction，名字又变回真实目录名
+   （本机实测：名字正确的 junction 被拒，真实同名目录直接通过）。
+   所以**改目录名是唯一确定可行的做法**。
+2. **这类项目宿主不会自动启动。** `project_sources.py` 顶部文档注释原文：
+   "…except that they never start automatically and they are imported from their own
+   directory."（第 7 行）。因此 `plugin.toml` 里的 `auto_start = true` 对源码目录**不生效**，
+   加载完必须到插件中心**手动点启动**；不点的话 `on_startup` 不会跑，
+   表现就是"加载了、点了没反应"。
+
+> 以上引用的宿主文件与行号（`project_sources.py` / `plugin_projects.py` 等）基于
+> **2026-11 的宿主快照**，宿主升级后行号可能移位；判断机理以文件内容为准，不要只认行号。
 
 ## 首次启动：引擎不随插件分发，自动下载
 
@@ -106,9 +158,13 @@ neko-plugin/                                  # ← 仓库根 = 插件目录（�
 | 允许的主机 | `github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`（https，仅此三家） |
 | 峰值磁盘预算 | ≈ 1.5 GiB（`PROVISION_PEAK_BYTES = 1536 MiB`；下载包 + 解压树 + 旧版本共存 + 临时层叠加） |
 
-**启动不会被下载阻塞。** `on_startup` 只构造运行时并起一个后台任务，开发侧的实测记录是
-约 2 ms 就以 `downloading` 状态返回（见 `docs/STATUS.md` §3.1）；进度通过
-`arknights_status` 的 `data.download_progress` 查看。
+**启动不会被下载阻塞。** `on_startup` **只读配置**，不构造运行时、不发网络请求。
+真正的引导发起在宿主的**常驻命令循环启动钩子**里（`_on_command_loop_start`，宿主
+`host.py:1571-1592`）：宿主的插件 startup 跑在一次性的 `asyncio.run()` 里（`host.py:1327`），
+钩子一返回就取消剩余任务并关循环，`asyncio.run` 收尾还会 join 默认执行器线程，
+所以放在 `on_startup` 里的下载任务活不下来——首次下载只有在常驻循环里才活得下去。
+进度统一从 `arknights_status` 的 `data.download_progress` 读。
+（`host.py` 的行号基于 2026-11 的宿主快照，宿主升级后可能移位。）
 
 **耗时预期**：真实 295 MB 下载的耗时**未实测**（开发机未跑通完整链路）。按带宽粗算，
 100 Mbps 约 25 秒、20 Mbps 约 2 分钟、5 Mbps 约 8 分钟；解压另需数十秒。
@@ -291,6 +347,15 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 - 仓库里**不含**任何引擎二进制或 `resource/`（见 `.gitignore`）；`data/` / `cache/` /
   `resource/` / `*.zip` / `*.dll` 全部不入库。
 
+### 权限需求
+
+插件需要三类本地能力：用 `ctypes` 从数据目录加载 `MaaCore.dll`（及其随包依赖）、
+用 `urllib` 访问 `github.com` / `objects.githubusercontent.com` /
+`release-assets.githubusercontent.com` 拉取官方 Release、以及读写宿主的
+`data_path("maa")` 与 `cache_path("maa")`。
+它不需要管理员权限，不写系统目录、不写源码目录、不注册服务、不监听端口。
+当前宿主对插件权限只做审计观察、不做拦截，未来可能收紧；届时这一节会同步更新。
+
 ## 已知限制
 
 如实列出，不含"计划中"的乐观表述：
@@ -323,21 +388,26 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 python tests/test_contract.py        # 契约测试
 python tests/test_contract.py --list # 列出全部用例
 python tests/test_service.py         # 业务层文案 / 推送语义测试
+python tests/test_lifecycle.py       # 宿主生命周期（L 组）
 ```
 
-契约测试共 **110** 条（W26 / W28–W36 / A15–A18 / R19–R25 / P28 / X4），覆盖供应链模块的
+契约测试共 **111** 条（本轮范围 W26 / W28–W36 / A15–A18 / R19–R25 / P29 / X4，
+全量清单用 `--list` 看），覆盖供应链模块的
 下载 / 校验 / 解压 / 并发锁 / 取消 / 脱敏等不变量，以及实例选项、连接配置透传、
 会话幂等、断线事件与销毁生命周期（Stop→Destroy→Detach）；业务层 **16** 条（S01–S16），
-覆盖文案分档、推送判据、去重语义与 `data` 出口消毒。
+覆盖文案分档、推送判据、去重语义与 `data` 出口消毒；宿主生命周期 **14** 条（L01–L15），
+覆盖 startup 不引导、常驻循环钩子引导、跨循环取消降级与关停预算。
+合计 **141** 条（111 + 16 + 14）。
 
-> **发布条件**：上面两条命令的退出码都必须为 0。未实现的用例会被记成"未实现"
+> **发布条件**：上面四条命令的退出码都必须为 0。未实现的用例会被记成"未实现"
 > 而不是"通过"——收集器刻意不让新增用例静默跳过，所以只要"未实现"非 0 就不算通过。
 >
-> **静态检查（`ruff`）本轮未执行。** 构建环境没有可用包索引，`pip install ruff` 取不到包；
-> 这一项是按"未验证"记账，不是"通过"。发布前需在可联网环境跑一次
-> `python -m ruff check .`（在仓库根执行）。
+> **静态检查（`ruff`）由 CI 守**（`verify.yml` 复用官方 Verify，锁定 `ruff==0.12.4`）。
+> 本地 `ruff check .` 与 CI **不等价**：CI 带 `--ignore-noqa --isolated`，会报出本地被
+> `# noqa` 和 `ruff.toml` 吞掉的告警。等价复验命令与两个 cwd 的坑见
+> `docs/STATUS.md` §七；判定标准只有一条——CI 同参命令输出 `All checks passed!`。
 
-lint：
+lint（本地快查，**不能**代替上面的 CI 同参复验）：
 
 ```bash
 python -m ruff check .

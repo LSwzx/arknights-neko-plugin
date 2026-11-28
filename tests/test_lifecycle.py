@@ -1,0 +1,1701 @@
+"""生命周期测试（L 组）：复刻宿主的**三次 `asyncio.run`**，锁死引导时机与循环归属。
+
+运行方式（零依赖，不需要 pytest）::
+
+    python tests/test_lifecycle.py
+    python tests/test_lifecycle.py --only L
+    python tests/test_lifecycle.py --id L03,L10
+    python tests/test_lifecycle.py --list
+    python tests/test_lifecycle.py --selftest      # 收集器自检（不是本文件的用例）
+
+------------------------------------------------------------------
+为什么这一组必须存在（R5 的病根，一句话版）
+------------------------------------------------------------------
+宿主把插件的生命周期切成**三个互不相干的事件循环**（`docs`/R5 设计 §1 F1/F2/F3）：
+
+* **loop1** —— `on_startup` 跑在一次性 `asyncio.run()` 里，**钩子一返回，循环就被关掉、
+  剩余任务被取消**；
+* **loop2** —— 入口跑在常驻循环 `_async_command_loop` 里（宿主还提供了
+  `_on_command_loop_start` 钩子，在入口派发**之前**、downlink 就绪**之前**被 await）；
+* **loop3** —— `on_shutdown` 又起一次 `asyncio.run()`。
+
+于是"在 startup 里 `create_task` 起下载"必然变成"下载刚起步就被取消"（R5 的实测结论），
+而"把 `asyncio.Lock` / `asyncio.Event` / 后台 Task 留到下一个循环"会撞上
+`RuntimeError: ... bound to a different event loop` / `ValueError: The future belongs
+to a different loop`（R5 设计 §1 F8/F9/F10/F11 的本机实测）。
+
+本组因此**不测"某个方法能不能跑"，只测四件事**：
+① 引导在哪一代循环里出生；② 它是不是真的立即返回；③ 跨代操作降级而不是抛错；
+④ 关停是不是真的装得进宿主 1.5s 的预算。
+
+------------------------------------------------------------------
+三条纪律（越界即错）
+------------------------------------------------------------------
+1. **断言打到真代码**：真 `__init__.py` 的 `on_startup` / `_on_command_loop_start` /
+   `_ensure_bootstrapped` / `on_shutdown` / `_read_config`，真 `maa/runtime.py` 的
+   `bootstrap` / `cancel_download` / `_run_provision` / `destroy`。**不替换被测方法本身**。
+2. **只替换三个外部边界**（下面每条都在用例里写明）：
+   * `plugin.sdk.plugin`（宿主 SDK，本机不存在）→ `tests/_fakesdk.py`；
+   * 网络与解压 → `ProvisionPorts(fetcher=...)`（真 `safe_extract`、真 `verify_sha256`
+     照跑，因为假 fetcher 交付的是**真 zip + 真 sha256**）；
+   * CDLL 那一层 → `wrapper_factory`（沿用 W/R 组的 fake lib，`AsstLoadResource` 等
+     调用记录是真的）。
+   除此之外 `MaaRuntime(...)` 的构造被包了一层（`_RuntimeFactory`）：它必须注入上面
+   两个端口、把超时缩到秒级、并把清单条目换成测试条目 —— **因为 `_boot()` 里那行构造
+   没有注入点**，这是本项目里唯一可行的"从外面喂端口"的方式。
+3. **不 sleep 判绿**：等条件用 `_until()`（轮询可观测事实），慢网/永久挂起用
+   `threading.Event` 门控并在用例收尾**放行**（线程池的线程不是 daemon，忘了放行会让
+   测试进程挂在退出阶段 —— 本文件另有 atexit 兜底，双保险）。
+
+**未自动化 / 已知妥协**（如实登记，不藏）
+----------------------------------------
+* `bootstrap` / `connect` 的调用计数与 `force` 取值靠**只观测地包一层**
+  （delegate 给真方法，不改行为）。理由：`force` 不进 C 调用，没有别的可观测面。
+  配套的交叉断言是 fake lib 的 `AsstAsyncConnect` 调用数，防止观测层自己撒谎。
+* 驱动协程的句柄没有公开名（契约只说"`create_task` 起引导"），L07/L08 因此用
+  `asyncio.all_tasks()` 取"钩子创建出来的任务"，**不猜属性名**。
+* L11 的 `.unpacking-*` / `.old-*` 残留是**用例手工摆出来的**（模拟"上一轮异常退出"），
+  因为要在一次下载里真的产生暂存目录需要注入一个会挂住的 extractor —— 那会把
+  "清理"这条断言和"解压"这条链路搅在一起。`.part` 则是真 fetcher 真写出来的。
+* L12 只锁"两种段形态都读得到 + 未知键被过滤"。设计稿里"`plugin.<id>` 嵌套读不到"
+  刻意**没有**写成断言：那是宿主侧的既成事实，不是本插件的义务（写死会禁止将来
+  有人做防御性兼容）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import contextlib
+import hashlib
+import importlib.util
+import inspect
+import io
+import json
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from pathlib import Path
+from typing import Any
+
+# 路径引导是 `_bootstrap` 的 import 期副作用，必须排在其它下划线模块之前。
+# 不能"先调函数再 import"：CI 的 `ruff check --ignore-noqa --isolated` 让 noqa 与
+# ruff.toml 双双失效，E402 无法抑制（详见 tests/_bootstrap.py）。
+import _bootstrap
+import _fakelib as F
+import _fakesdk as S
+import _runner as R
+from _runner import case
+
+PLUGIN_ROOT = _bootstrap.PLUGIN_ROOT
+PKG = "arknights_neko_plugin"
+
+_GATE_SECONDS = 15.0
+"""门控等待上限。远大于任何用例的合理耗时，只用于"线程永远不卡死"。"""
+
+
+# --------------------------------------------------------------------------- #
+# 临时目录：进程退出时才删（断言要在 with 之外看磁盘事实）
+# --------------------------------------------------------------------------- #
+_TMP_LEFTOVERS: list[str] = []
+
+
+@atexit.register
+def _drop_tmpdirs() -> None:
+    for path in _TMP_LEFTOVERS:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _tmpdir():
+    directory = tempfile.mkdtemp(prefix="neko-l-")
+    _TMP_LEFTOVERS.append(directory)
+    yield Path(directory)
+
+
+# --------------------------------------------------------------------------- #
+# 加载被测对象：真 `__init__.py` + 真子包（只假宿主 SDK）
+# --------------------------------------------------------------------------- #
+_MODULES: dict[str, Any] | None = None
+_LOAD_ERROR: str | None = None
+
+
+def _load_plugin_modules() -> dict[str, Any]:
+    """把插件根**真的执行一遍**（`__init__.py` 就是被测对象之一）。
+
+    与 S 组的差别只有一处：S 组造"只有 ``__path__``"的占位包把 ``__init__.py`` 绕过去，
+    因为 S 组测的是 `companion/*`；L 组测的正是接线层，所以必须
+    `spec_from_file_location(..., submodule_search_locations=[PLUGIN_ROOT])` 真执行它，
+    并让 `plugin.sdk.plugin` 由 `tests/_fakesdk.py` 顶上。
+
+    ``sys.modules[PKG]`` 先注册再 exec：`__init__.py` 里的相对 import
+    （`from .companion import ...`）要靠这个键找到包，否则子模块会被加载成第二份。
+    """
+    global _MODULES, _LOAD_ERROR
+    if _MODULES is not None:
+        return _MODULES
+    if _LOAD_ERROR is not None:                       # pragma: no cover
+        raise R.Blocked(_LOAD_ERROR)
+    try:
+        S.install()
+        spec = importlib.util.spec_from_file_location(
+            PKG,
+            PLUGIN_ROOT / "__init__.py",
+            submodule_search_locations=[str(PLUGIN_ROOT)],
+        )
+        assert spec is not None and spec.loader is not None, "无法为插件根造 module spec"
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[PKG] = module
+        spec.loader.exec_module(module)
+        loaded = {
+            "plugin": module,
+            "runtime": importlib.import_module(f"{PKG}.maa.runtime"),
+            "wrapper": importlib.import_module(f"{PKG}.maa.wrapper"),
+            "errors": importlib.import_module(f"{PKG}.maa.errors"),
+        }
+        # 报告里只要红/绿：被测模块自己的 logger.exception 别把 traceback 灌进输出。
+        # （父 logger 的级别会作用到全部子模块，所以一条就够。）
+        logging.getLogger(PKG).setLevel(logging.CRITICAL)
+    except Exception as exc:                          # noqa: BLE001 - 加载失败按"阻塞"上报
+        _LOAD_ERROR = (
+            f"无法加载被测对象（{type(exc).__name__}: {exc}）。"
+            "L 组依赖 maa/runtime.py、maa/wrapper.py、maa/errors.py 与插件根 __init__.py 真实落盘。"
+        )
+        raise R.Blocked(_LOAD_ERROR) from exc
+    _MODULES = loaded
+    return _MODULES
+
+
+def _P() -> Any:
+    """插件根模块（`ArknightsNekoCompanion` 在那里）。"""
+    return _load_plugin_modules()["plugin"]
+
+
+def _M() -> Any:
+    """`arknights_neko_plugin.maa.runtime`（**必须**与被测代码同一个模块实例）。"""
+    return _load_plugin_modules()["runtime"]
+
+
+def _W() -> Any:
+    return _load_plugin_modules()["wrapper"]
+
+
+# --------------------------------------------------------------------------- #
+# 样本：一个"窄但合法"的引擎包（真 zip、真 sha256、真 safe_extract）
+# --------------------------------------------------------------------------- #
+_RELEASE_URL = (
+    "https://github.com/MaaAssistantArknights/MaaAssistantArknights"
+    "/releases/download/v9.9.9/MAA-test-only.zip"
+)
+_ARCHIVE_NAME = "MAA-test-only.zip"
+
+_PAYLOAD: bytes | None = None
+_SPEC: Any = None
+
+
+def _payload_bytes() -> bytes:
+    """`resource/config.json` + 根目录的 `MaaCore.dll`（`ZIP_STORED`，压缩比闸门不掺和）。"""
+    global _PAYLOAD
+    if _PAYLOAD is None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+            archive.writestr("resource/config.json", b'{"name":"fake-neko-engine"}')
+            archive.writestr("resource/tasks.json", b'{"tasks":[]}')
+            archive.writestr("MaaCore.dll", bytes(range(256)) * 8)
+        _PAYLOAD = buffer.getvalue()
+    return _PAYLOAD
+
+
+def _spec() -> Any:
+    """测试用清单条目。**为什么必须换掉 `_boot()` 传进来的真表**：
+
+    真表的 `sha256` 是上游 295 MB 资产的哈希，假 fetcher 不可能产出它 —— 不换掉
+    `verify_archive` 就必然 mismatch，L07/L08 永远到不了 `loaded`。换的是**输入的常量**，
+    校验（`verify_sha256`）与解压（`safe_extract`）都还是真代码。
+    """
+    global _SPEC
+    if _SPEC is None:
+        payload = _payload_bytes()
+        _SPEC = _M().ReleaseSpec(
+            version="v9.9.9",
+            platform="windows-x64",
+            url=_RELEASE_URL,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            size=len(payload),
+            core_hint="MaaCore.dll",
+            rel_subtrees=("", "bin", "lib"),
+            archive_name=_ARCHIVE_NAME,
+        )
+    return _SPEC
+
+
+# --------------------------------------------------------------------------- #
+# 假端口：fetcher（网络层）
+# --------------------------------------------------------------------------- #
+_ALL_FETCHERS: list["_GatedFetcher"] = []
+
+
+@atexit.register
+def _release_all_gates() -> None:
+    """兜底放行：任何用例忘了 release 都不许把测试进程挂在退出阶段。"""
+    for fetcher in _ALL_FETCHERS:
+        fetcher.release()
+
+
+def _safe_progress(on_progress, done: int, total: int) -> None:
+    if on_progress is None:
+        return
+    try:
+        on_progress(done, total)
+    except Exception:  # noqa: BLE001 - 回调故障/循环已关闭都不得污染被测行为
+        pass
+
+
+class _GatedFetcher:
+    """假下载器。形状照 `atomic_download`：**先写 `.part`、成功后 `os.replace`**。
+
+    形状必须照抄真实下载器：L11 要断言"取消后 `.part` 不残留"，如果假 fetcher 直接
+    写最终名，那条断言测的就是想象中的库（上一轮的教训）。
+
+    Args:
+        payload: 交付的字节。哈希由 :func:`_spec` 现算，所以 `verify_sha256` 会真过。
+        hang_calls: 前 N 次调用**真的卡住**（模拟慢网 / 永久挂起），第 N+1 次起立即成功。
+            ``None`` = 每次都卡住。卡住用 ``threading.Event`` 且**带超时**：
+            线程池的线程不是 daemon。
+        commit_after_hang: 卡住的那次被放行后要不要真的落盘。默认 ``True``；
+            L08 设 ``False``（那次下载已经被取消，落盘只会和第二次下载抢同一个文件名，
+            把"驱动协程有没有被取消"这条断言变成一次偶发的 `PermissionError`）。
+            真实的 `atomic_download` 在收到协作取消后也是**放弃落盘**，所以 ``False``
+            比 ``True`` 更接近真实取消路径。
+    """
+
+    def __init__(
+        self,
+        payload: bytes,
+        *,
+        hang_calls: int | None = 1,
+        commit_after_hang: bool = True,
+    ) -> None:
+        self.payload = bytes(payload)
+        self.hang_calls = hang_calls
+        self.commit_after_hang = commit_after_hang
+        self.calls = 0
+        self.parts_written = 0
+        self.completed = 0
+        self._gate = threading.Event()
+        self._started = threading.Event()
+        self._lock = threading.Lock()
+        _ALL_FETCHERS.append(self)
+
+    # -- 观测/控制面 ---------------------------------------------------- #
+    def release(self) -> None:
+        self._gate.set()
+
+    def wait_started(self, timeout: float = 10.0) -> bool:
+        return self._started.wait(timeout)
+
+    def wait_completed(self, count: int = 1, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self.completed >= count:
+                    return True
+            time.sleep(0.005)
+        return False
+
+    # -- 端口本体 -------------------------------------------------------- #
+    def __call__(self, release: Any, target: Any, on_progress: Any) -> Path:
+        target = Path(target)
+        with self._lock:
+            self.calls += 1
+            index = self.calls
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(target.name + ".part")
+        part.write_bytes(self.payload)
+        with self._lock:
+            self.parts_written += 1
+        self._started.set()
+
+        if self.hang_calls is None or index <= self.hang_calls:
+            if not self._gate.wait(_GATE_SECONDS):    # pragma: no cover - 超时只是不许挂死
+                self._gate.set()
+            if not self.commit_after_hang:
+                with self._lock:
+                    self.completed += 1
+                return target
+
+        try:
+            os.replace(part, target)
+        except OSError:
+            # 收尾阶段 runtime 可能已经把 `.part` 清掉了（取消路径的正常行为）。
+            # 这里**不抛**：没人再 await 这个 future，抛了只会变成
+            # "Future exception was never retrieved" 的噪音。
+            with self._lock:
+                self.completed += 1
+            return target
+        _safe_progress(on_progress, len(self.payload), len(self.payload))
+        with self._lock:
+            self.completed += 1
+        return target
+
+
+def _instant_fetcher() -> _GatedFetcher:
+    return _GatedFetcher(_payload_bytes(), hang_calls=0)
+
+
+def _hanging_fetcher() -> _GatedFetcher:
+    return _GatedFetcher(_payload_bytes(), hang_calls=None)
+
+
+# --------------------------------------------------------------------------- #
+# 装配：真 runtime + 注入端口（唯一注入点，理由写在这里）
+# --------------------------------------------------------------------------- #
+class _RuntimeFactory:
+    """`MaaRuntime` 的构造器替身：**造的是真对象**，只把外部边界与超时换掉。
+
+    为什么必须有它：修复后的 `_boot()` / 引导钩子里那行 `MaaRuntime(...)` 没有注入点
+    （生产代码不该为了测试多开参数），所以只能在模块命名空间上把类换成这个工厂。
+    工厂内部 `self.real(**merged)` 造的是**真的** `MaaRuntime`：
+    `bootstrap` / `_run_provision` / `cancel_download` / `destroy` 全部是真实现。
+
+    另外它还做两件**只观测**的事：把 `bootstrap` / `connect` 包一层记下调用参数
+    （delegate 给真方法，行为不变）。`force` 不进 C 调用，没有别的可观测面；
+    交叉断言是 fake lib 的 `AsstAsyncConnect` 计数，防止观测层撒谎。
+    """
+
+    def __init__(
+        self,
+        *,
+        fetcher: _GatedFetcher,
+        fake: Any = None,
+        overrides: dict[str, Any] | None = None,
+        bootstrap_delay: float = 0.0,
+    ) -> None:
+        self.real = _M().MaaRuntime
+        self.ports_cls = _M().ProvisionPorts
+        self.wrapper_cls = _W().MaaCoreWrapper
+        self.fake = F.FakeMaaCore() if fake is None else fake
+        self.fetcher = fetcher
+        self.overrides = dict(overrides or {})
+        # L15 专用：让 `bootstrap()` 故意变慢，模拟"引擎已在磁盘 → 要装载/校验几十秒"
+        # 的那条路径。它只加在**观测层**（spy 的 await 前），真 bootstrap 照旧执行。
+        self.bootstrap_delay = float(bootstrap_delay)
+        self.instances: list[Any] = []
+        self.kwargs: list[dict[str, Any]] = []
+        self.bootstrap_calls: list[dict[str, Any]] = []
+        self.connect_calls: list[dict[str, Any]] = []
+
+    def wrapper_factory(self, **kwargs: Any) -> Any:
+        """只换 CDLL 那一层：`AsstLoadResource` / `AsstCreateEx` 的调用记录都是真的。"""
+        return self.wrapper_cls(dll_loader=self.fake.as_loader(), **kwargs)
+
+    def __call__(self, **kwargs: Any) -> Any:
+        self.kwargs.append(dict(kwargs))
+        merged: dict[str, Any] = dict(kwargs)
+        merged.update(
+            {
+                "release": _spec(),
+                "provision_ports": self.ports_cls(fetcher=self.fetcher),
+                "wrapper_factory": self.wrapper_factory,
+                "max_image_buffer_bytes": 4 << 20,
+                "max_buffer_grow": 8,
+                "connect_timeout": 1.0,
+                "capture_timeout": 1.0,
+                "resolution_grace": 0.05,
+                "load_timeout": 10.0,
+            }
+        )
+        merged.update(self.overrides)     # 用例级覆盖放最后（例如把 connect 超时压到 0.3s）
+        runtime = self.real(**merged)
+        self._instrument(runtime)
+        self.instances.append(runtime)
+        return runtime
+
+    def _instrument(self, runtime: Any) -> None:
+        bootstrap, connect = runtime.bootstrap, runtime.connect
+
+        async def bootstrap_spy(*args: Any, **kwargs: Any) -> Any:
+            self.bootstrap_calls.append(dict(kwargs))
+            if self.bootstrap_delay:
+                await asyncio.sleep(self.bootstrap_delay)
+            return await bootstrap(*args, **kwargs)
+
+        async def connect_spy(*args: Any, **kwargs: Any) -> Any:
+            self.connect_calls.append(dict(kwargs))
+            return await connect(*args, **kwargs)
+
+        runtime.bootstrap = bootstrap_spy
+        runtime.connect = connect_spy
+
+
+_CONFIG: dict[str, Any] = {"adb_address": "127.0.0.1:5555", "adb_connect_config": "General"}
+"""L 组的默认配置：**有地址**，否则 `_connect_quietly` 永远走不到"真发 Connect"。"""
+
+
+def _new_plugin(root: Path | str, *, config: Any = None, dump_delay: float = 0.0) -> Any:
+    ctx = S.FakeCtx(
+        root,
+        config=_CONFIG if config is None else config,
+        dump_delay=dump_delay,
+    )
+    return _P().ArknightsNekoCompanion(ctx)
+
+
+@contextlib.contextmanager
+def _under_test(
+    tmp: Path,
+    *,
+    fetcher: _GatedFetcher,
+    config: Any = None,
+    dump_delay: float = 0.0,
+    overrides: dict[str, Any] | None = None,
+    bootstrap_delay: float = 0.0,
+    home: str = "home",
+):
+    """装上工厂 → 造插件 → 用完后**一定**还原命名空间并放行门控。"""
+    plugin_module = _P()
+    factory = _RuntimeFactory(
+        fetcher=fetcher,
+        overrides=overrides,
+        bootstrap_delay=bootstrap_delay,
+    )
+    original = plugin_module.MaaRuntime
+    plugin_module.MaaRuntime = factory
+    try:
+        yield _new_plugin(tmp / home, config=config, dump_delay=dump_delay), factory
+    finally:
+        plugin_module.MaaRuntime = original
+        fetcher.release()
+
+
+# --------------------------------------------------------------------------- #
+# 通用小工具
+# --------------------------------------------------------------------------- #
+def _state(runtime: Any) -> str:
+    """`state` 的字符串值。**只读 `.value`**（与 `__init__._state_value` 同一口径）。"""
+    if runtime is None:
+        return "absent"
+    value = getattr(getattr(runtime, "state", None), "value", None)
+    return value if isinstance(value, str) else "absent"
+
+
+def _err_text(result: Any) -> str:
+    error = getattr(result, "error", None)
+    return str(error) if error is not None else str(result)
+
+
+async def _until(cond, *, timeout: float, what: str) -> None:
+    """等一个**可观测条件**成立；超时抛 AssertionError（不静默继续）。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not cond():
+        if loop.time() >= deadline:
+            raise AssertionError(f"等待条件超时（{timeout}s）：{what}")
+        await asyncio.sleep(0.005)
+
+
+def _spawned_tasks() -> list[asyncio.Task]:
+    """当前循环里**除自己以外**还活着的任务（钩子创建出来的那批）。"""
+    current = asyncio.current_task()
+    return [task for task in asyncio.all_tasks() if task is not current and not task.done()]
+
+
+def _run_phase(fn) -> BaseException | None:
+    """跑一个"循环代际"，把异常**收下来**而不是让它中断整条用例。
+
+    L06 的断言是"三段都不抛"，所以必须逐段拿到异常类型再统一判；
+    直接让它冒泡只会得到第一条的 traceback。
+    """
+    try:
+        fn()
+    except BaseException as exc:                      # noqa: BLE001 - 用例要观察所有失败形态
+        return exc
+    return None
+
+
+def _fail_text(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _pending_calls(runtime: Any) -> int:
+    """adapter 当前挂起的 C 异步调用数（`0` = 它没在等任何回调）。"""
+    adapter = getattr(runtime, "adapter", None)
+    if adapter is None:
+        return 0
+    return int(adapter.stats().pending_calls)
+
+
+def _emit_call_ok(runtime: Any, call_id: int) -> None:
+    """模拟 C++ 线程投递一条成功的 `AsyncCallInfo`（连接 / 截图共用这一条形状）。
+
+    `adapter._on_thread_event` 是**真**入口（A/W 组也用它注入事件），不是替身：
+    它后面走的 json 解析、有界 `deque`、`call_soon_threadsafe`、`_dispatch` 全是真代码。
+    """
+    payload = {
+        "what": "AsyncCallInfo",
+        "async_call_id": call_id,
+        "details": {"ret": True, "cost": 1},
+    }
+    runtime.adapter._on_thread_event(0, json.dumps(payload), None)
+
+
+async def _invoke_with_call(runtime: Any, starter, *, call_id: int, timeout: float = 10.0) -> Any:
+    """跑一个"会触发 C 异步调用"的入口，并在它挂起时把终态事件投进去。
+
+    为什么需要它：`adapter.capture()` / `adapter.connect()` 等的终态**只能**来自 C 线程
+    回调（`AsyncCallInfo`）。没人投事件，唯一的结局就是 `CaptureTimeout` —— 那不是被测
+    行为，而是"用例忘了模拟 C 线程"。所以这里等"挂起数 > 0"再投，投完等它返回。
+    """
+    task = asyncio.ensure_future(starter())
+    try:
+        await _until(
+            lambda: task.done() or _pending_calls(runtime) > 0,
+            timeout=timeout,
+            what="入口在等 C 回调（挂起调用注册）",
+        )
+        if not task.done() and _pending_calls(runtime) > 0:
+            _emit_call_ok(runtime, call_id)
+        await asyncio.wait({task}, timeout=timeout)
+        assert task.done(), f"投递终态事件后入口仍未返回（等了 {timeout}s）"
+        return task.result()
+    finally:
+        if not task.done():  # pragma: no cover - 失败路径也别把任务留给循环收尾
+            task.cancel()
+
+
+async def _drive_connect(runtime: Any, factory: _RuntimeFactory, *, timeout: float = 30.0) -> None:
+    """等引导链把引擎装起来，并在 `connect` 挂起时把终态事件投进去。"""
+    await _until(
+        lambda: _pending_calls(runtime) > 0 or _state(runtime) in ("ready", "failed"),
+        timeout=timeout,
+        what="引擎装载完成并进入连接等待",
+    )
+    if _pending_calls(runtime) > 0:
+        _emit_call_ok(runtime, factory.fake.connect_returns)
+    await _until(
+        lambda: _state(runtime) in ("ready", "failed"),
+        timeout=timeout,
+        what="连接拿到终态（READY / FAILED）",
+    )
+
+
+def _engine_root(plugin: Any) -> Path:
+    return Path(plugin.data_path("maa"))
+
+
+def _cache_root(plugin: Any) -> Path:
+    return Path(plugin.cache_path("maa"))
+
+
+# --------------------------------------------------------------------------- #
+# L01 · startup 不产生后台任务
+# --------------------------------------------------------------------------- #
+async def _l01_phase(plugin: Any) -> tuple[Any, list[asyncio.Task]]:
+    result = await plugin.on_startup()
+    pending = _spawned_tasks()
+    return result, pending
+
+
+@case("L01", "lifecycle", "startup")
+def test_l01_startup_spawns_no_background_task():
+    """L01 · `on_startup` 只读配置：**不构造 runtime、不起后台任务**。
+
+    上游契约：`asyncio.run()` 在钩子返回后**立刻关循环并取消剩余任务**，所以 startup 里
+    `create_task` 出来的下载任务必死（R5 设计 F1/F19）。症状是"首次下载刚起步就被取消"。
+
+    断言三条，缺一不可：
+      ① 返回 `Ok` 且 `data.state == "absent"`、`service_ready is False`（如实报告"还没起"）；
+      ② `_runtime` 仍是 `None`（或至少 `download_task is None`）——"没起任务"这件事
+         必须能从**状态**上看到，而不是靠"我在代码里没写 create_task"；
+      ③ 钩子返回时循环里**没有**除自己以外的活任务 —— 这一条才是"任务会被取消"的直接否证。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, factory):
+            result, pending = asyncio.run(_l01_phase(plugin))
+            runtime = getattr(plugin, "_runtime", None)
+            task = getattr(runtime, "download_task", None)
+
+            assert isinstance(result, S.Ok), (
+                f"on_startup 的返回值不是 Ok：{result!r} —— 钩子抛错/返回 Err 会被宿主判 startup-failed"
+            )
+            data = result.value if isinstance(result.value, dict) else {}
+            assert data.get("state") == "absent", (
+                f"startup 的 data.state 应为 'absent'，实际 {data.get('state')!r}"
+                "（没构造 runtime 时状态就是 absent；写别的值等于撒谎）"
+            )
+            assert data.get("service_ready") is False, (
+                f"startup 的 data.service_ready 应为 False，实际 {data.get('service_ready')!r}"
+            )
+
+            assert factory.instances == [], (
+                "on_startup 里仍然构造了 MaaRuntime（引导必须挪到常驻循环的钩子里）"
+            )
+            assert runtime is None or task is None, (
+                "on_startup 起了一个后台引导任务：它会在这个一次性循环关闭时被取消（首次下载必死）"
+            )
+            assert pending == [], (
+                f"on_startup 返回时循环里还有活任务 {[t.get_name() for t in pending]} —— "
+                "宿主 `asyncio.run()` 收尾会取消它们，等于任务从没被起过"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L02 · startup 不拖时间
+# --------------------------------------------------------------------------- #
+@case("L02", "lifecycle", "startup", "budget")
+def test_l02_startup_does_not_stall():
+    """L02 · 假 `config.dump` 故意 sleep 0.1s，`on_startup` 墙钟必须 < 2s。
+
+    为什么拿 `config.dump` 当标尺：它是 startup 里**唯一**还剩的 IO（构造对象不算）。
+    只要有人把"校验/解压/装载"塞回钩子里，这里的墙钟就会越过 2s —— 而 2s 是设计
+    给的 startup 预算（宿主外层 30s、per-plugin 关停 1.5s 都不是瓶颈，钩子自己才是）。
+
+    配套断言：`config.dump` 必须**真的被调过一次**。否则"什么都不做"的实现也能过，
+    而"什么都不做"恰恰是这条用例的反面。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_instant_fetcher(), dump_delay=0.1) as (plugin, _factory):
+            started = time.perf_counter()
+            result = asyncio.run(plugin.on_startup())
+            cost = time.perf_counter() - started
+
+            assert isinstance(result, S.Ok), f"on_startup 没有返回 Ok：{result!r}"
+            assert plugin.config.calls == 1, (
+                f"config.dump() 被调了 {plugin.config.calls} 次（应为 1）—— "
+                "startup 必须读配置，否则下面的墙钟数字没有意义"
+            )
+            assert cost < 2.0, (
+                f"on_startup 墙钟 {cost:.2f}s ≥ 2s：钩子里还有阻塞动作（配置 0.1s + 构造应当远小于 1s）"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L03 · 钩子在常驻循环里起引导
+# --------------------------------------------------------------------------- #
+async def _l03_phase(plugin: Any, factory: _RuntimeFactory) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await plugin._on_command_loop_start()
+    cost = loop.time() - started
+
+    runtime = getattr(plugin, "_runtime", None)
+    task = getattr(runtime, "download_task", None)
+    seen = {
+        "cost": cost,
+        "runtime": runtime,
+        "task": task,
+        "task_loop_is_current": task is not None and task.get_loop() is loop,
+        "state": _state(runtime),
+        "service": getattr(plugin, "_service", None),
+        "instances": len(factory.instances),
+    }
+    if runtime is not None:
+        await runtime.cancel_download()      # 收尾：不把 pending 任务留给循环关闭
+    return seen
+
+
+@case("L03", "lifecycle", "command-loop")
+def test_l03_hook_starts_bootstrap_on_resident_loop():
+    """L03 · `_on_command_loop_start`：构造 runtime/service，`create_task` 起引导后**立即返回**。
+
+    宿主在 `_async_command_loop` 开头 await 这个钩子（入口派发之前、downlink 就绪之前），
+    而这就是**唯一**活得比 startup 久的循环（R5 设计 F2/F6）。所以引导任务必须在这里出生。
+
+    断言：
+      ① `_runtime` 与 `_service` 都构造好了（契约：钩子负责构造，入口只负责用）；
+      ② `download_task` 非 None，且 `task.get_loop() is asyncio.get_running_loop()`
+         —— **循环归属**才是这条用例的正题：任务属于别的循环 = 后面所有 await 都会
+         `ValueError: The future belongs to a different loop`；
+      ③ 钩子墙钟 < 0.5s（它 await 期间宿主的上行还没就绪，耗时就是拖住宿主启动）；
+      ④ `_ensure_bootstrapped` 存在（入口兜底的名字，契约里写死了）。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, factory):
+            assert hasattr(plugin, "_ensure_bootstrapped"), (
+                "缺少 `_ensure_bootstrapped()`：老宿主没有 `_on_command_loop_start` 钩子时，"
+                "第一个入口必须能懒引导，否则这个插件在老宿主上永远停在 absent"
+            )
+            assert hasattr(plugin, "_on_command_loop_start"), (
+                "缺少 `_on_command_loop_start()`：宿主的常驻循环钩子（F6）"
+            )
+            seen = asyncio.run(_l03_phase(plugin, factory))
+
+            assert seen["instances"] == 1, (
+                f"钩子里构造了 {seen['instances']} 个 MaaRuntime（应恰好 1 个）"
+            )
+            assert seen["runtime"] is not None, "钩子没有构造 runtime"
+            assert seen["service"] is not None, (
+                "钩子没有构造 CompanionService —— 入口会在第一个用户请求上拿到 _no_service()"
+            )
+            assert seen["task"] is not None, (
+                "钩子没有起后台引导任务（`download_task` 仍是 None）"
+            )
+            assert seen["task_loop_is_current"] is True, (
+                "引导任务的循环不是当前常驻循环：宿主关掉 startup 循环后它会被取消，"
+                "而跨循环 await 它会抛 ValueError（R5 设计 F10）"
+            )
+            assert seen["state"] == "downloading", (
+                f"引导起来之后状态应是 'downloading'，实际 {seen['state']!r}"
+            )
+            assert seen["cost"] < 0.5, (
+                f"钩子墙钟 {seen['cost']:.2f}s ≥ 0.5s：钩子里等下载了（它 await 期间宿主上行还没就绪）"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L04 · 钩子幂等
+# --------------------------------------------------------------------------- #
+async def _l04_phase(plugin: Any, factory: _RuntimeFactory) -> dict[str, Any]:
+    await plugin._on_command_loop_start()
+    runtime = plugin._runtime
+    first_task = runtime.download_task
+    await plugin._on_command_loop_start()      # 宿主热重载/重复 init 时可能被再 await 一次
+    second_task = runtime.download_task
+    seen = {
+        "same_runtime": plugin._runtime is runtime,
+        "first_task": first_task,
+        "second_task": second_task,
+        "instances": len(factory.instances),
+        "state": _state(runtime),
+    }
+    await runtime.cancel_download()
+    return seen
+
+
+async def _l04_concurrent_phase(plugin: Any) -> None:
+    """10 个协程**在同一轮**里抢 `_ensure_bootstrapped()`（含让出点）。
+
+    `_boot()` 的闸必须写在第一个 await **之前**才有这个效果；如果谁把闸挪到
+    `await self._read_config()` 之后，10 个协程就会各造一个 runtime。
+    """
+    gate = asyncio.Event()
+
+    async def one() -> None:
+        await gate.wait()               # 10 个协程尽量同时起跑
+        await plugin._ensure_bootstrapped()
+
+    tasks = [asyncio.ensure_future(one()) for _ in range(10)]
+    gate.set()
+    await asyncio.wait(tasks, timeout=20.0)
+    for task in tasks:
+        if not task.done():             # pragma: no cover - 兜底，别留 pending
+            task.cancel()
+    leftover = [task for task in tasks if task.cancelled()]
+    assert not leftover, f"并发兜底引导有 {len(leftover)} 个协程没跑完（闸把某个协程挂住了？）"
+
+
+@case("L04", "lifecycle", "command-loop", "idempotent")
+def test_l04_hook_is_idempotent():
+    """L04 · 幂等：两次钩子 + 10 并发兜底引导，`MaaRuntime` 与 `bootstrap` 都只发生 1 次/实例。
+
+    幂等为什么是硬要求：宿主热重载、`_on_command_loop_start` 被重复 await 都会走到这里。
+    第二次再起一个下载任务 = 两个下载器往同一个 `engine_root` 里写，`safe_extract` 的
+    `mkdir(exist_ok=False)` 会直接失败，且 `.part` 互相覆盖（半包 → 下次 hash mismatch）。
+
+    两段断言（第二段是 sandbox 真机 e_gate 的加强版，`[FACT]` 引它作佐证）：
+
+    * **段一**：连调两次钩子 → `bootstrap` 计数 == 1、runtime 只 1 个、两次拿到的
+      `download_task` 是**同一个对象**（不是"又起了一个恰好同名的"）；
+    * **段二**：换一个新例（没调过钩子），让 **10 个协程在同一轮里**同时进
+      `_ensure_bootstrapped()`（`config.dump` 带 10ms 延迟，制造真实让出点）→
+      仍然只多造 **1** 个 runtime、只多调 **1** 次 bootstrap。
+      这条比"两个协程先后到"强得多：它锁的是"闸在第一个 await 之前"。
+
+    **测不出**的形态（如实登记）：如果实现把闸写在 `await _read_config()` 之后，段二会红；
+    但如果它只在**同一协程**里连调两次才异常，段二测不出 —— 那种形态由段一覆盖。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, factory):
+            seen = asyncio.run(_l04_phase(plugin, factory))
+
+            assert seen["instances"] == 1, (
+                f"两次钩子造了 {seen['instances']} 个 MaaRuntime（应 1 个）"
+            )
+            assert seen["same_runtime"] is True, "第二次钩子把 runtime 换掉了（会丢掉正在跑的下载）"
+            assert len(factory.bootstrap_calls) == 1, (
+                f"bootstrap 被调了 {len(factory.bootstrap_calls)} 次（应 1 次）："
+                "第二次钩子必须早退，不能重新引导"
+            )
+            assert seen["first_task"] is not None and seen["first_task"] is seen["second_task"], (
+                "两次钩子拿到的 `download_task` 不是同一个任务 —— 第二次又起了一次下载"
+            )
+            assert seen["state"] == "downloading", f"状态应停在 downloading，实际 {seen['state']!r}"
+
+        # 段二：10 并发兜底引导（新实例、真实让出点）
+        with _under_test(
+            tmp,
+            fetcher=_hanging_fetcher(),
+            dump_delay=0.01,
+            home="home-concurrent",
+        ) as (other, factory2):
+            before_instances = len(factory2.instances)
+            before_bootstrap = len(factory2.bootstrap_calls)
+            asyncio.run(_l04_concurrent_phase(other))
+
+            created = len(factory2.instances) - before_instances
+            booted = len(factory2.bootstrap_calls) - before_bootstrap
+            assert created == 1, (
+                f"10 个并发 `_ensure_bootstrapped()` 造出了 {created} 个 MaaRuntime（应 1 个）："
+                "幂等闸必须在**第一个 await 之前**置位（`_booted = True` 要写在"
+                " `await self._boot_steps()` / `await self._read_config()` 之前）"
+            )
+            assert booted == 1, (
+                f"10 个并发兜底引导调了 {booted} 次 bootstrap（应 1 次）"
+            )
+            runtime = other._runtime
+            assert runtime is not None and runtime.download_task is not None, (
+                "并发兜底之后仍应恰有 1 个下载任务"
+            )
+            asyncio.run(runtime.cancel_download())
+
+
+# --------------------------------------------------------------------------- #
+# L05 · 入口不阻塞（下载中）+ 入口懒引导兜底
+# --------------------------------------------------------------------------- #
+async def _l05_phase(plugin: Any, plugin2: Any) -> dict[str, Any]:
+    await plugin._on_command_loop_start()
+    runtime = plugin._runtime
+    await _until(lambda: _state(runtime) == "downloading", timeout=10.0, what="首次下载进入 downloading")
+
+    started = time.perf_counter()
+    captured = await plugin.arknights_capture(save=False)
+    capture_cost = time.perf_counter() - started
+
+    # 兜底路径：**没调过钩子**的实例，直接调 entry（老宿主 / 钩子被重命名时唯一的路）
+    started = time.perf_counter()
+    fallback = await plugin2.arknights_status()
+    fallback_cost = time.perf_counter() - started
+    runtime2 = getattr(plugin2, "_runtime", None)
+
+    seen = {
+        "capture": captured,
+        "capture_cost": capture_cost,
+        "fallback": fallback,
+        "fallback_cost": fallback_cost,
+        "runtime2": runtime2,
+        "task2": getattr(runtime2, "download_task", None),
+        "state2": _state(runtime2),
+        "state": _state(runtime),
+    }
+    await runtime.cancel_download()
+    if runtime2 is not None:
+        await runtime2.cancel_download()
+    return seen
+
+
+@case("L05", "lifecycle", "entry", "no-block")
+def test_l05_entry_does_not_block_while_downloading():
+    """L05 · 下载进行中调 `arknights_capture`：**< 0.2s 返回 Err**，文案带进度/状态。
+
+    两件事一起锁：
+
+    ① **不阻塞**：慢网下 295 MB 可能要好几分钟。入口一旦去等下载，280s 的 entry 预算
+       会被打穿、用户还会以为插件卡死。`ensure_ready()` 在 `DOWNLOADING` 时快速失败，
+       这条用例把"快"量化成 0.2s。
+    ② **懒引导兜底**：第二个插件实例**不调钩子**、直接调 `arknights_status`。
+       修复后每个 entry 在用到 service 前都会 `_ensure_bootstrapped()`，所以这里必须
+       看到 runtime 被就地构造、下载被起来。没有这一步，老宿主（没有
+       `_on_command_loop_start` 钩子）上的插件会永远停在 `absent` —— 而且**没有任何报错**。
+
+    文案断言只看"带不带进度/状态"，不看具体措辞（措辞归 S 组）。进度 `None` 与 `0`
+    必须可区分（`render_error` 的既有纪律），所以这里接受 `%` 或 `进度` 两者之一。
+    """
+    with _tmpdir() as tmp:
+        fetcher = _hanging_fetcher()
+        with _under_test(tmp, fetcher=fetcher) as (plugin, _factory):
+            other = _new_plugin(tmp / "home2")
+            seen = asyncio.run(_l05_phase(plugin, other))
+
+            assert seen["capture_cost"] < 0.2, (
+                f"下载中 arknights_capture 花了 {seen['capture_cost']:.3f}s（应 < 0.2s）："
+                "入口在等下载 —— 慢网下这就是「卡死」"
+            )
+            assert isinstance(seen["capture"], S.Err), (
+                f"下载中截图应返回 Err（引擎还没就绪），实际 {seen['capture']!r}"
+            )
+            text = _err_text(seen["capture"])
+            assert "%" in text or "进度" in text, (
+                f"下载中失败的文案没有带进度/状态：{text!r} —— "
+                "用户看到「失败了」却不知道正在下载 3%，只会反复重试"
+            )
+
+            assert isinstance(seen["fallback"], S.Ok), (
+                f"没调钩子的实例调 arknights_status 没有返回 Ok：{seen['fallback']!r} "
+                "（status 恒成功；返回 Err 说明 service 根本没被懒引导出来）"
+            )
+            assert seen["runtime2"] is not None, (
+                "入口没有走 `_ensure_bootstrapped()` 兜底：runtime 仍未被构造 —— "
+                "老宿主（无 `_on_command_loop_start`）上这个插件永远停在 absent"
+            )
+            assert seen["task2"] is not None, (
+                "入口兜底构造了 runtime 但没有起引导任务（download_task 仍是 None）"
+            )
+            assert seen["state2"] == "downloading", (
+                f"兜底引导后状态应为 downloading，实际 {seen['state2']!r}"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L06 · 跨代循环不炸
+# --------------------------------------------------------------------------- #
+async def _l06_gen2(plugin: Any, factory: _RuntimeFactory, seen: dict[str, Any]) -> None:
+    await plugin._on_command_loop_start()
+    runtime = plugin._runtime
+    seen["runtime"] = runtime
+    seen["service"] = plugin._service
+    seen["spawned"] = _spawned_tasks()
+
+    await _drive_connect(runtime, factory, timeout=30.0)
+    seen["state_after_connect"] = _state(runtime)
+    seen["adapter"] = runtime.adapter
+
+    seen["entries"] = [
+        ("arknights_status", await plugin.arknights_status()),
+        (
+            "arknights_capture",
+            await _invoke_with_call(
+                runtime,
+                lambda: plugin.arknights_capture(),
+                call_id=factory.fake.screencap_returns,
+            ),
+        ),
+        ("arknights_memory", await plugin.arknights_memory()),
+        ("arknights_roguelike_advice", await plugin.arknights_roguelike_advice(theme="")),
+        ("arknights_analyze_stage", await plugin.arknights_analyze_stage(stage="1-7")),
+    ]
+
+
+@case("L06", "lifecycle", "loops", "cross-generation")
+def test_l06_three_loop_generations_do_not_blow_up():
+    """L06 · 复刻宿主三代循环：loop1=startup、loop2=钩子+5 个 entry、loop3=shutdown。
+
+    这是本组最重要的一条：前五条各测一个点，这条测**它们串起来还成不成立**。
+    任何"把 `asyncio.Lock` / `Event` / 后台 Task 留到下一代循环"的写法都会在这里
+    以 `RuntimeError` / `ValueError` 的形式炸出来（R5 设计 F8~F11 的本机实测）。
+
+    断言：
+      ① 三段**都不抛** `RuntimeError` / `ValueError`（其它异常也一并判红，但会写明类型）；
+      ② loop2 里引擎真的起来了（`state == "ready"`）、5 个 entry 都拿到 Result；
+      ③ `adapter.stats().loop_binds == 1`：**绑定一次且只有一次**。>1 说明有代码在
+         loop3（或 loop1）里又碰了 adapter —— 那正是"跨循环 Future 不可用"的入口。
+         （`loop_binds` 是 `maa/adapter.py` 的公开计数；R5 设计 §3 把它当作单写者判据。）
+    """
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_instant_fetcher()) as (plugin, factory):
+            seen: dict[str, Any] = {}
+            errors: dict[str, BaseException] = {}
+
+            for name, phase in (
+                ("loop1/startup", lambda: asyncio.run(plugin.on_startup())),
+                ("loop2/entries", lambda: asyncio.run(_l06_gen2(plugin, factory, seen))),
+                ("loop3/shutdown", lambda: asyncio.run(plugin.on_shutdown())),
+            ):
+                exc = _run_phase(phase)
+                if exc is not None:
+                    errors[name] = exc
+
+            assert not errors, "跨代循环抛异常了：" + "；".join(
+                f"{name} → {_fail_text(exc)}" for name, exc in errors.items()
+            )
+
+            assert seen.get("service") is not None, "loop2 里钩子没有把 service 构造出来"
+            assert seen.get("state_after_connect") == "ready", (
+                f"loop2 里引擎应到 ready（下载完成 → 装载 → 自动连接），实际 "
+                f"{seen.get('state_after_connect')!r}（下载是否走完？）"
+            )
+
+            for name, result in seen.get("entries", []):
+                assert isinstance(result, (S.Ok, S.Err)), (
+                    f"entry {name} 没有返回 Result：{result!r}（跨循环把入口打挂了？）"
+                )
+            results = dict(seen.get("entries", []))
+            assert isinstance(results.get("arknights_capture"), S.Ok), (
+                f"ready 状态下截图失败了：{results.get('arknights_capture')!r}"
+            )
+
+            adapter = seen.get("adapter")
+            assert adapter is not None, "loop2 结束时没有 adapter（引擎没装载？）"
+            binds = adapter.stats().loop_binds
+            assert binds == 1, (
+                f"adapter.stats().loop_binds == {binds}（应为 1）：有代码在别的循环代里又碰了 "
+                "adapter。跨循环 Future 不可用，>1 就是 `ValueError: The future belongs to a "
+                "different loop` 的前兆"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L07 · 下载完成自动连接
+# --------------------------------------------------------------------------- #
+async def _l07_phase(plugin: Any, factory: _RuntimeFactory) -> dict[str, Any]:
+    await plugin._on_command_loop_start()
+    spawned = _spawned_tasks()
+    runtime = plugin._runtime
+    await _drive_connect(runtime, factory, timeout=30.0)
+    if spawned:
+        await asyncio.wait(spawned, timeout=10.0)
+    provision = runtime.download_task
+    drivers = [task for task in spawned if task is not provision]
+    return {
+        "state": _state(runtime),
+        "drivers": drivers,
+        "done": all(task.done() for task in drivers),
+        "cancelled": [task for task in drivers if task.cancelled()],
+        "exceptions": [
+            task.exception()
+            for task in drivers
+            if task.done() and not task.cancelled()
+        ],
+    }
+
+
+@case("L07", "lifecycle", "bootstrap", "auto-connect")
+def test_l07_download_completion_connects_automatically():
+    """L07 · 下载 → 校验 → 解压 → 装载走完之后，**自动连一次**（`force=False`）。
+
+    为什么必须自动连：用户视角"下载完成 == 能用了"。不补这一步，他要等到下一次
+    `bootstrap()` 才拿到可用引擎，中途点截图会看到"引擎没就绪"，而进度条已经 100%。
+
+    断言：
+      ① 引导链收敛后 `state == "ready"`（`loaded → ready` 只能由 `connect` 完成）；
+      ② `connect` 调用恰好 **1** 次，且 `force is False`（启动期要幂等；`force` 只属于
+         用户显式点的 `arknights_reconnect`）；
+      ③ fake lib 的 `AsstAsyncConnect` 计数也是 1 —— 这条是 ② 的交叉校验：② 靠的是
+         "只观测地包一层"，③ 才是 C 层真的发了一次连接；
+      ④ 钩子起的驱动协程已经**正常结束**（不 cancelled、无异常）。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_instant_fetcher()) as (plugin, factory):
+            seen = asyncio.run(_l07_phase(plugin, factory))
+
+            assert seen["state"] == "ready", (
+                f"下载完成 + 连接成功后 state 应是 'ready'，实际 {seen['state']!r}"
+                "（没自动连？还是连接被别的东西打断了？）"
+            )
+            assert len(factory.connect_calls) == 1, (
+                f"connect 被调了 {len(factory.connect_calls)} 次（应 1 次）："
+                "启动期连接必须幂等，多连一次等于白断一条链路"
+            )
+            force = factory.connect_calls[0].get("force", False)
+            assert force is False, (
+                f"启动期连接传了 force={force!r}：`force` 只属于用户显式点重连那条路"
+            )
+            assert factory.fake.calls_of("AsstAsyncConnect") == 1, (
+                f"fake lib 的 AsstAsyncConnect 调用数是 {factory.fake.calls_of('AsstAsyncConnect')}"
+                "（应 1）：C 层没有真的发一次连接"
+            )
+
+            assert seen["done"] is True, "钩子起的驱动协程没有结束（卡在等下载？）"
+            assert seen["cancelled"] == [], "驱动协程被取消了（宿主不会取消它，是它自己撞上了取消除）"
+            assert all(exc is None for exc in seen["exceptions"]), (
+                f"驱动协程抛异常了：{[_fail_text(e) for e in seen['exceptions'] if e]}"
+            )
+
+# --------------------------------------------------------------------------- #
+# L08 · repair 不自伤驱动协程
+# --------------------------------------------------------------------------- #
+async def _l08_phase(plugin: Any, factory: _RuntimeFactory, seen: dict[str, Any]) -> None:
+    await plugin._on_command_loop_start()
+    spawned = _spawned_tasks()
+    runtime = plugin._runtime
+    await _until(
+        lambda: _state(runtime) == "downloading" and factory.fetcher.calls >= 1,
+        timeout=10.0,
+        what="首次下载真的开始",
+    )
+    seen["first_task"] = runtime.download_task
+    # 下载任务本身**应该**被 repair 取消（那是 `bootstrap(force=True)` 的职责），
+    # 所以它不能算进"驱动协程"那一批：按身份把它摘出去，剩下的才是钩子起的驱动协程。
+    drivers = [task for task in spawned if task is not seen["first_task"]]
+    seen["drivers"] = drivers
+
+    # 下载途中用户点了"修复引擎"：`bootstrap(force=True)` 会 cancel 旧任务再起新任务
+    seen["repair"] = await plugin.arknights_engine_repair(clean=False)
+    seen["second_task"] = runtime.download_task
+    seen["task_changed"] = seen["second_task"] is not seen["first_task"]
+
+    # 放行那个被取消的下载线程：runtime 的下载执行器是 `max_workers=1`，卡住的线程会
+    # 挡住第二次下载（真实下载器会响应协作取消，假 fetcher 只能靠门控放行）。
+    factory.fetcher.release()
+
+    # 等**状态事实**落地，而不是只等驱动协程：第二次下载的 `_run_provision` 末段自己会
+    # `_load_engine()`，所以 `loaded` 可能晚于驱动协程结束（驱动协程只负责"跟随 + 连接"）。
+    # 拿 driver 当"下载完成"的信号会把"下载还在飞"误判成失败。
+    await _until(
+        lambda: _state(runtime) in ("loaded", "ready", "failed", "absent"),
+        timeout=30.0,
+        what="repair 之后引擎装载落地（loaded / ready / failed / absent）",
+    )
+    if drivers:
+        await asyncio.wait(drivers, timeout=5.0)      # 只做收尾，不作为"跟随成功"的证据
+    seen["state"] = _state(runtime)
+    seen["cancelled"] = [task for task in drivers if task.cancelled()]
+    seen["exceptions"] = [
+        task.exception() for task in drivers if task.done() and not task.cancelled()
+    ]
+
+
+@case("L08", "lifecycle", "repair", "cancellation")
+def test_l08_repair_does_not_cancel_driver_coroutine():
+    """L08 · 下载中 `arknights_engine_repair(clean=False)`：驱动协程**不许被取消**。
+
+    病根：驱动协程如果写 `await task`，`bootstrap(force=True)` 内部的
+    `cancel_download()` 会 `task.cancel()`，那个取消**会传进 await 方**，于是驱动协程
+    以 `CancelledError` 结束 —— 表现成"插件自己取消自己"：后续的自动连接再也不会发生，
+    而日志里只有一条看不出因果的取消。正确写法是 `asyncio.wait({task})`（只观测）。
+
+    断言：
+      ① repair 确实换掉了下载任务（否则这条用例没测到取消路径）；
+      ② 钩子起的驱动协程**没有一个是 cancelled**、且都没有抛异常；
+      ③ `connect` 至多 1 次（repair 语义是"修引擎"，不允许它顺手多连一次设备）；
+      ④ 最终状态是 `loaded`（没有事件注入，连接超时留在 LOADED —— 这是"可重试"的正常态）。
+
+    **本用例不覆盖的一条**（写清楚，别让绿显得比它实际更强）：设计 §2 协议 ① 说驱动协程
+    要"变了就重等"，即 repair 之后应当**跟随新的下载任务**、下载完成后自动连接。当前实现
+    会在 `cancel_download()` 把 `_download_task` 置 None 的那一刻让驱动协程 `break` 掉
+    （见回传给 neko-plugin-dev 的实测：`drivers done right after repair: [True]`），
+    于是 repair 之后的自动连接**不会发生**（设备要靠用户手动重连）。
+    这里只断"不蹦"，不断"跟随"——后者是行为缺口，不是本轮 team-lead 给的契约。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp,
+            fetcher=_GatedFetcher(_payload_bytes(), hang_calls=1, commit_after_hang=False),
+            overrides={"connect_timeout": 0.3},
+        ) as (plugin, factory):
+            seen: dict[str, Any] = {}
+            exc = _run_phase(lambda: asyncio.run(_l08_phase(plugin, factory, seen)))
+            assert exc is None, f"repair 期间整条链抛出来了：{_fail_text(exc)}"
+
+            assert isinstance(seen.get("repair"), (S.Ok, S.Err)), (
+                f"arknights_engine_repair 没有返回 Result：{seen.get('repair')!r}"
+            )
+            assert seen.get("task_changed") is True, (
+                "repair 没有换掉下载任务：`bootstrap(force=True)` 应当取消旧任务并起新任务，"
+                "否则这条用例根本没走到取消路径"
+            )
+            assert seen.get("cancelled") == [], (
+                "驱动协程被取消了：它在 `await task`（或 `await shield(task)`），"
+                "于是 repair 里的 `task.cancel()` 把它一起带走了 —— 后面的自动连接永远不会发生"
+            )
+            assert all(item is None for item in seen.get("exceptions", [])), (
+                f"驱动协程抛异常了：{[_fail_text(e) for e in seen.get('exceptions', []) if e]}"
+            )
+            assert len(factory.connect_calls) <= 1, (
+                f"repair 之后 connect 被调了 {len(factory.connect_calls)} 次（至多 1 次）："
+                "repair 只修引擎，连设备属于用户显式点的 arknights_reconnect"
+            )
+            assert seen.get("state") == "loaded", (
+                f"最终状态应是 'loaded'（连接失败留在 LOADED 可重试），实际 {seen.get('state')!r}"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L09 · 关停预算
+# --------------------------------------------------------------------------- #
+@case("L09", "lifecycle", "shutdown", "budget")
+def test_l09_shutdown_fits_in_budget():
+    """L09 · `destroy` 故意 sleep 10s：`on_shutdown` 墙钟必须 **< 1.0s**，返回 `Ok`。
+
+    宿主给每个插件 **1.5s** 优雅关停，超了就 `terminate()` → 0.5s join → `kill()`
+    （R5 设计 F12），而且**钩子内部没有任何超时**。所以钩子必须自己装得下：
+    总闸 0.9s（cancel 0.3 + destroy 0.4 + 余量 0.2）。
+
+    为了让"闸门真的存在"可证伪，这里把 `destroy` 换成"睡 10 秒"（契约明确允许替换
+    fake runtime 方法）：
+      * 没有闸门 → 墙钟 10s → 红；
+      * 有闸门 → 墙钟 ≈0.9s（`SHUTDOWN_BUDGET`）返回 `Ok({"state": "stopped"})` → 绿。
+
+    **阈值取 1.2s 而不是 1.0s**：闸本身是 0.9s，本机实测 0.906s，1.0s 只剩 0.094s 余量，
+    CI 抖动就会偶发红。1.2s 仍然能抓住这条用例针对的东西（10s 那类**没有闸**的实现），
+    只是不再跟调度抖动抢毫秒。
+
+    另外两条构造口径也在这里断：`destroy_timeout=0.4`（内层预算）与 `cancel_grace`
+    必须真的从 `__init__.py` 传下去 —— 它们是这条预算的**唯一**实现手段，靠默认值
+    （5.0s）永远装不进 1.5s。
+
+    **这条用例不覆盖的**（明确写下来，免得被当成已证）：超闸之后 `_shutdown_inner` 是被
+    `wait_for` 取消的，所以 `destroy()` 可能根本没跑完、状态也可能不落 `absent`。
+    team-lead 已裁决"超时路径只保证返回 `Ok`"，所以这里**不**断言"任何情况关停后 state
+    必为 absent"；那条边界单独记在报告里，不写成会永远红的用例。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, factory):
+            asyncio.run(plugin._on_command_loop_start())
+            runtime = plugin._runtime
+            assert runtime is not None, "钩子没有构造 runtime，这条预算断言就没有对象"
+
+            destroyed: list[float] = []
+
+            async def slow_destroy() -> None:
+                destroyed.append(time.perf_counter())
+                await asyncio.sleep(10.0)
+
+            runtime.destroy = slow_destroy
+
+            started = time.perf_counter()
+            result = asyncio.run(plugin.on_shutdown())
+            cost = time.perf_counter() - started
+
+            assert destroyed, "on_shutdown 根本没有调 destroy()（预算断言无从谈起）"
+            assert isinstance(result, S.Ok), (
+                f"on_shutdown 没有返回 Ok：{result!r} —— 钩子抛错会被宿主判关停失败"
+            )
+            data = result.value if isinstance(result.value, dict) else {}
+            assert data.get("state") == "stopped", (
+                f"shutdown 的 data.state 应为 'stopped'，实际 {data.get('state')!r}"
+            )
+            assert cost < 1.2, (
+                f"on_shutdown 墙钟 {cost:.2f}s ≥ 1.2s：总闸没生效（闸 0.9s；宿主只给 1.5s，"
+                "超时会被 terminate/kill，下载中的半包就留下来了）"
+            )
+
+            kwargs = factory.kwargs[0] if factory.kwargs else {}
+            assert kwargs.get("destroy_timeout") == 0.4, (
+                f"构造 runtime 时没有传 destroy_timeout=0.4（实际 {kwargs.get('destroy_timeout')!r}）："
+                "默认 5.0s 单这一段就装不进 1.5s"
+            )
+            assert "cancel_grace" in kwargs, (
+                "构造 runtime 时没有传 cancel_grace：跨循环取消的宽限默认 5.0s，"
+                "关停时等它等于把预算交给运气"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L10 · 跨循环 cancel 降级
+# --------------------------------------------------------------------------- #
+def _swallow_pending_destroyed(loop: Any, context: dict[str, Any]) -> None:
+    """只吞掉"Task was destroyed but it is pending!"这一种噪音。
+
+    L10 **故意**把属于已关闭循环的 pending 任务留在那里（那就是宿主"循环代际结束"的
+    真实形态），默认 handler 会在 GC 时打一行警告。其余上下文照旧交给默认 handler ——
+    不能让这条豁免顺手掩盖真正的错误。
+    """
+    if "Task was destroyed but it is pending" in str(context.get("message", "")):
+        return
+    loop.default_exception_handler(context)
+
+
+async def _l10_phase(runtime: Any, seen: dict[str, Any]) -> None:
+    try:
+        await runtime.cancel_download()
+    except BaseException as exc:                      # noqa: BLE001 - 用例要观察"抛了什么"
+        seen["raised"] = exc
+    seen["state"] = _state(runtime)
+    seen["download_task"] = runtime.download_task
+
+
+@case("L10", "lifecycle", "cross-loop", "cancel")
+def test_l10_cross_loop_cancel_degrades_instead_of_raising():
+    """L10 · 下载任务属于**已关闭的循环**时，`cancel_download()` 不许抛，状态落 `absent`。
+
+    这就是宿主真实的三代循环：loop2（常驻循环）里起的下载任务，到 loop3（shutdown 的
+    新 `asyncio.run`）里已经"属于一个关掉的循环"。此时
+    `await task` → `ValueError: The future belongs to a different loop`、
+    `task.cancel()` → `RuntimeError: Event loop is closed`（R5 设计 F10/F11 实测）。
+
+    正确行为是**降级**：不 await、只置协作取消标记 + 尽力 `cancel()`，把状态推到
+    `absent`、清 `.part`。断言：
+      ① `cancel_download()` 一个异常都不抛（ValueError / RuntimeError 都算违约）；
+      ② `state == "absent"`、`download_task is None`；
+      ③ `cancel_download` 的签名里 `grace` 默认仍是 **5.0**（新增参数不许改默认值：
+         默认值一变，既有 R 组的取消语义就悄悄变了）。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, _factory):
+            loop2 = asyncio.new_event_loop()
+            loop2.set_exception_handler(_swallow_pending_destroyed)
+            runtime = None
+            try:
+                loop2.run_until_complete(plugin._on_command_loop_start())
+                runtime = plugin._runtime
+                assert runtime is not None, "loop2 里钩子没有构造 runtime"
+                # 让下载任务真的跑起来（进入 `await shield(future)`）
+                loop2.run_until_complete(asyncio.sleep(0.05))
+                task = runtime.download_task
+                assert task is not None and not task.done(), "loop2 结束时下载任务应当还活着"
+                assert task.get_loop() is loop2, "下载任务不属于 loop2，前置不成立"
+            finally:
+                # **刻意不取消、不 gather**：模拟宿主"循环代际结束"——任务对象还在，
+                # 循环已经没了。这正是跨循环降级要处理的那个状态。
+                loop2.close()
+
+            assert runtime is not None
+            seen: dict[str, Any] = {}
+            exc = _run_phase(lambda: asyncio.run(_l10_phase(runtime, seen)))
+            assert exc is None, f"loop3 里整段抛出来了：{_fail_text(exc)}"
+
+            raised = seen.get("raised")
+            assert raised is None, (
+                f"跨循环 cancel_download 抛了 {type(raised).__name__}: {raised} —— "
+                "契约是降级（不 await、只置标记 + 尽力 cancel），不是把宿主关停打挂"
+            )
+            assert seen.get("state") == "absent", (
+                f"取消后状态应落 'absent'，实际 {seen.get('state')!r}"
+            )
+            assert seen.get("download_task") is None, "取消后 `download_task` 应为 None"
+
+            signature = inspect.signature(runtime.cancel_download)
+            grace = signature.parameters.get("grace")
+            assert grace is not None, "`cancel_download()` 没有 `grace` 参数（关停侧的取消宽限无从设置）"
+            assert grace.default == 5.0, (
+                f"`cancel_download(grace=...)` 的默认值变成了 {grace.default!r}（应为 5.0）："
+                "默认值只许新增参数、不许改语义"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L11 · 残留清理
+# --------------------------------------------------------------------------- #
+async def _l11_phase(plugin: Any) -> dict[str, Any]:
+    await plugin._on_command_loop_start()
+    runtime = plugin._runtime
+    await _until(lambda: _state(runtime) == "downloading", timeout=10.0, what="进入 downloading")
+
+    engine_root = _engine_root(plugin)
+    cache_dir = _cache_root(plugin)
+    await _until(
+        lambda: bool(list(cache_dir.glob("*.part"))),
+        timeout=10.0,
+        what="假 fetcher 真的写出了 `.part`",
+    )
+    # 手工摆两份"上一轮异常退出"的暂存目录（见模块 docstring 的妥协说明）
+    parent = engine_root.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    leftovers = [
+        parent / f"{engine_root.name}.unpacking-deadbeef",
+        parent / f"{engine_root.name}.old-cafebabe",
+    ]
+    for leftover in leftovers:
+        leftover.mkdir(parents=True, exist_ok=True)
+
+    # `grace` 走关键字：顺便证明这个新参数真的接得住（写错名字就是 TypeError）
+    await runtime.cancel_download(grace=0.3)
+    return {
+        "engine_root": engine_root,
+        "cache_dir": cache_dir,
+        "leftovers": leftovers,
+        "state": _state(runtime),
+    }
+
+
+@case("L11", "lifecycle", "cleanup")
+def test_l11_cancel_cleans_staging_and_converges():
+    """L11 · 取消之后：暂存目录必须立刻清、半包**最终**必须清（而不是"立刻"）。
+
+    残留的两种后果都是真的：
+      * `*.part` / `*.lock` 留着 → 下一次下载以为"有进度可续"，读到的是拼接过的字节；
+      * `*.unpacking-*` / `*.old-*` 留着 → `safe_extract` 的 `mkdir(exist_ok=False)`
+        直接失败，或者占着一份 295 MB 的盘。
+
+    **三类残留的时间语义不一样，断言必须分开写**（这条是 sandbox 实测 + 设计口径）：
+
+    ① `.unpacking-*` / `.old-*`：**取消返回时就该没**。它们从来没有"worker 持有句柄"
+       的理由，删不掉就是 bug。
+    ② `.part`：取消返回时**允许还在**。原因是冻结在代码注释里的"有界泄漏"：worker 可能
+       正打开着这个文件（Windows 删不掉），而 `_cleanup_partials` 用
+       `contextlib.suppress(OSError)` 静默吞了。设计已明确"worker 在飞则跳过删除是**故意**
+       的"，所以这里只断"至多一个"，然后把硬断言挪到 worker 收尾之后 → ③。
+    ③ worker 收尾后：`*.part` / `*.lock` 必须为 0（那是"下次下载前一定干净"的可观测代理）。
+
+    如果将来把①也放宽、"什么都在 worker 收尾后才查"，这条用例就会退化成"取消之后什么都
+    不断言"—— 所以三类必须分开。
+    `.part` 是真 fetcher 真写出来的；`.unpacking-*` / `.old-*` 是用例摆出来的（见 docstring）。
+    """
+    with _tmpdir() as tmp:
+        fetcher = _hanging_fetcher()
+        with _under_test(tmp, fetcher=fetcher) as (plugin, _factory):
+            seen = asyncio.run(_l11_phase(plugin))
+            engine_root = seen["engine_root"]
+            cache_dir = seen["cache_dir"]
+            parent = engine_root.parent
+
+            def staging_residue() -> list[str]:
+                found = [p.name for p in parent.glob(f"{engine_root.name}.unpacking-*")]
+                found += [p.name for p in parent.glob(f"{engine_root.name}.old-*")]
+                return found
+
+            def partial_residue() -> list[str]:
+                if not cache_dir.is_dir():
+                    return []
+                return [p.name for p in cache_dir.glob("*.part")]
+
+            def lock_residue() -> list[str]:
+                if not cache_dir.is_dir():
+                    return []
+                return [p.name for p in cache_dir.glob("*.lock")]
+
+            # ① 暂存目录：取消返回时就必须干净（没有"worker 持有句柄"的借口）
+            assert staging_residue() == [], (
+                f"cancel_download() 返回后仍有暂存目录残留：{staging_residue()} —— "
+                "下一次 safe_extract 的 mkdir(exist_ok=False) 会直接失败"
+            )
+
+            # ② 半包：允许"worker 在飞"导致的一次跳过，但**不准多于一个**
+            assert len(partial_residue()) <= 1, (
+                f"cancel_download() 返回后有 {len(partial_residue())} 个 `.part`："
+                f"{partial_residue()} —— 至多一个（worker 可能正持有它）"
+            )
+
+            # ③ 放行后台线程并等它真的收尾：此刻半包必须收敛（replace 或删除）
+            fetcher.release()
+            assert fetcher.wait_completed(1, timeout=10.0), "假下载线程没有收尾（门控没放行？）"
+            assert partial_residue() == [], f"worker 收尾后仍有 `.part` 残留：{partial_residue()}"
+            assert lock_residue() == [], f"worker 收尾后仍有 `.lock` 残留：{lock_residue()}"
+
+            # ④ 清理不能靠"取消没发生"来蒙过去：取消必须真的生效（状态落 absent）
+            assert seen["state"] == "absent", (
+                f"取消后状态应落 'absent'，实际 {seen['state']!r} —— "
+                "状态没落下来就说明这条用例根本没走到取消路径，上面的'无残留'是空绿"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L12 · 配置回归（两种段形态 + 白名单）
+# --------------------------------------------------------------------------- #
+@case("L12", "lifecycle", "config")
+def test_l12_config_shapes_still_read():
+    """L12 · `_read_config` 对 `{"arknights": {...}}` 与平铺两种形态都仍能读到白名单键。
+
+    为什么这条在 L 组里（而不是 S/X 组）：本轮把配置读取从 `_boot()` 挪到了"只读配置"
+    的 `on_startup()`，**动的就是这段代码**。宿主侧的事实是：业务键最终在**顶层**
+    （`deep_merge` 之后 `[arknights]` 是种子的段名、用户可能把它摊平），所以两种形态
+    必须都认；而白名单是安全边界（配置是外部输入，不整包透传），未知键必须被丢掉。
+
+    断言：两种形态都读到 `adb_address` / `max_inline_image_mb`；`resource_dir` /
+    `engine_url` 这类未知键**不出现**；返回键集合 ⊆ `_CONFIG_KEYS`。
+    """
+    shapes = [
+        (
+            "arknights 段",
+            {
+                "arknights": {
+                    "adb_address": "127.0.0.1:5555",
+                    "max_inline_image_mb": 3,
+                    "resource_dir": "D:/should-be-dropped",
+                    "engine_url": "http://should-be-dropped/",
+                }
+            },
+            {"adb_address": "127.0.0.1:5555", "max_inline_image_mb": 3},
+        ),
+        (
+            "平铺",
+            {
+                "adb_address": "10.0.0.2:5555",
+                "adb_path": "adb.exe",
+                "max_inline_image_mb": 5,
+                "resource_dir": "D:/should-be-dropped",
+            },
+            {"adb_address": "10.0.0.2:5555", "adb_path": "adb.exe", "max_inline_image_mb": 5},
+        ),
+    ]
+    whitelist = set(_P()._CONFIG_KEYS)
+
+    with _tmpdir() as tmp:
+        for index, (label, payload, expected) in enumerate(shapes):
+            with _under_test(
+                tmp,
+                fetcher=_instant_fetcher(),
+                config=payload,
+                home=f"home-{index}",
+            ) as (plugin, _factory):
+                got = asyncio.run(plugin._read_config())
+
+                assert isinstance(got, dict), f"[{label}] `_read_config()` 没有返回 dict：{got!r}"
+                for key, value in expected.items():
+                    assert got.get(key) == value, (
+                        f"[{label}] 白名单键 {key!r} 没读到（期望 {value!r}，实际 {got.get(key)!r}）"
+                        "—— 宿主可能把业务键放在段里，也可能摊平在顶层，两种都得认"
+                    )
+                for forbidden in ("resource_dir", "engine_url"):
+                    assert forbidden not in got, (
+                        f"[{label}] 未知键 {forbidden!r} 被透传了：{sorted(got)} —— "
+                        "配置是外部输入，只能按白名单取"
+                    )
+                assert set(got) <= whitelist, (
+                    f"[{label}] 读出了白名单之外的键：{sorted(set(got) - whitelist)}"
+                )
+
+
+# --------------------------------------------------------------------------- #
+# L14 · 取消之后必须能自愈（再 bootstrap 一次就重来）
+# --------------------------------------------------------------------------- #
+async def _l14_phase(plugin: Any, factory: _RuntimeFactory) -> dict[str, Any]:
+    await plugin._on_command_loop_start()
+    runtime = plugin._runtime
+    await _until(
+        lambda: _state(runtime) == "downloading" and factory.fetcher.calls >= 1,
+        timeout=10.0,
+        what="首次下载真的开始",
+    )
+    first_task = runtime.download_task
+    cache_dir = _cache_root(plugin)
+    engine_root = _engine_root(plugin)
+    await _until(
+        lambda: bool(list(cache_dir.glob("*.part"))),
+        timeout=10.0,
+        what="假 fetcher 写出 `.part`（取消前先让磁盘上有个半包）",
+    )
+
+    await runtime.cancel_download()
+    after_cancel = {
+        "state": _state(runtime),
+        "task": runtime.download_task,
+        "error": runtime.status_snapshot().get("error"),
+        "parts": [p.name for p in cache_dir.glob("*.part")],
+        "staging": [p.name for p in engine_root.parent.glob(f"{engine_root.name}.unpacking-*")]
+        + [p.name for p in engine_root.parent.glob(f"{engine_root.name}.old-*")],
+    }
+
+    # 自愈：在**同一个 runtime / 同一个目录**上再引导一次（真 `bootstrap`，不是替身）
+    state_again = await runtime.bootstrap()
+    second_task = runtime.download_task
+
+    result = {
+        "first_task": first_task,
+        "after_cancel": after_cancel,
+        "state_again": getattr(state_again, "value", state_again),
+        "second_task": second_task,
+        "task_is_new": second_task is not None and second_task is not first_task,
+        "error_after_restart": runtime.status_snapshot().get("error"),
+    }
+    # 收尾：第二次下载也是 hanging fetcher，别把它留给循环关闭
+    await runtime.cancel_download()
+    return result
+
+
+@case("L14", "lifecycle", "cancel", "self-heal")
+def test_l14_cancel_then_bootstrap_can_restart():
+    """L14 · 取消之后必须能**自愈**：状态落 `absent`、任务清空、再 `bootstrap()` 起新任务。
+
+    这条守的不是"取消成功"（L10/L11 已证），而是"取消之后还能不能继续用"：
+    R5 之前最坏的形态是"取消留下半包 → 下次 `verify_sha256` 直接 mismatch → 用户被永久
+    钉死在失败里，唯一出路是重装"。所以这里在**同一个 runtime** 上再跑一次真 `bootstrap()`。
+
+    断言：
+      ① 取消后 `state == "absent"`、`download_task is None`（宿主视角的"干净"）；
+      ② `last_error` 是 `engine.download_failed` 且 `kind == cancelled`，**不是**
+         `engine.hash_mismatch` —— 取消是正常语义，不是安全事件；
+      ③ 再 `bootstrap()` → 返回 `DOWNLOADING` 且 `download_task` 是**新对象**（不是复用了
+         那个已取消的）；
+      ④ 暂存目录 `*.unpacking-*` / `*.old-*` 取消后立刻为空（它们没有"worker 持有句柄"的借口）。
+         `.part` **不**在这里断言"立刻为空"：worker 可能正持有它（Windows 删不掉），
+         语义在 L11 ③ 用"worker 收尾后必须收敛"来表达。
+    """
+    with _tmpdir() as tmp:
+        fetcher = _hanging_fetcher()
+        with _under_test(tmp, fetcher=fetcher) as (plugin, factory):
+            seen = asyncio.run(_l14_phase(plugin, factory))
+
+            after = seen["after_cancel"]
+            assert after["state"] == "absent", (
+                f"取消后状态应落 'absent'，实际 {after['state']!r} —— "
+                "`_run_provision` 的取消分支覆盖 DOWNLOADING/VERIFIED，两个都应回 ABSENT"
+            )
+            assert after["task"] is None, f"取消后 `download_task` 应为 None，实际 {after['task']!r}"
+
+            blob = json.dumps(after["error"], default=str, ensure_ascii=False)
+            assert "engine.download_failed" in blob, (
+                f"取消后的 last_error 不是 download_failed：{blob} —— "
+                "取消必须留下原因，否则用户点取消后什么都看不到"
+            )
+            assert "cancelled" in blob, f"取消后的 last_error 没带 kind=cancelled：{blob}"
+            assert "hash_mismatch" not in blob, (
+                f"取消被记成了哈希不符（安全事件）：{blob} —— 这会把'取消'升级成'坏包'，"
+                "下轮直接判 mismatch"
+            )
+
+            assert after["staging"] == [], (
+                f"取消后仍有暂存目录残留：{after['staging']} —— "
+                "下一次 safe_extract 的 mkdir(exist_ok=False) 会直接失败"
+            )
+            assert len(after["parts"]) <= 1, (
+                f"取消后出现了 {len(after['parts'])} 个 `.part`：{after['parts']} —— 至多一个"
+            )
+
+            assert seen["state_again"] == "downloading", (
+                f"取消后再次 bootstrap() 没有重新进入 downloading，实际 {seen['state_again']!r}"
+                "—— 用户点完取消就再也下不动了"
+            )
+            assert seen["task_is_new"] is True, (
+                "再次 bootstrap() 没有起**新**的下载任务（download_task 仍是 None 或旧对象）："
+                "自愈路径断了"
+            )
+            restart_blob = json.dumps(seen["error_after_restart"], default=str, ensure_ascii=False)
+            assert "hash_mismatch" not in restart_blob, (
+                f"重新开始下载后状态里出现了 hash_mismatch：{restart_blob} —— "
+                "那就是「永远好不了」的形态"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L15 · 钩子只 kick 不等待（回归守卫）
+# --------------------------------------------------------------------------- #
+async def _l15_phase(plugin: Any, factory: _RuntimeFactory) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await plugin._on_command_loop_start()
+    cost = loop.time() - started
+    runtime = getattr(plugin, "_runtime", None)
+    return {
+        "cost": cost,
+        "runtime": runtime,
+        "spawned": _spawned_tasks(),
+        "bootstrap_calls": len(factory.bootstrap_calls),
+    }
+
+
+@case("L15", "lifecycle", "command-loop", "budget", "regression-guard")
+def test_l15_hook_never_awaits_bootstrap():
+    """L15 · 钩子不能被**引导/装载**拖住：fake `bootstrap` 睡 2s，钩子墙钟仍 < 0.5s。
+
+    **这是回归守卫，不是现存 bug**（现状是健康的，实测钩子 ≈94ms）：`_boot()` 把
+    `bootstrap()` 放在 `_bootstrap_and_connect()` 驱动协程里，钩子只 `create_task`。
+
+    守的是什么：`bootstrap()` 在"引擎已落盘"那条路上会同步走到 `_load_engine()`
+    （`load_timeout=20s`）。谁哪天把 `await runtime.bootstrap()` 写回 `_boot()`（或直接在
+    钩子里 await 驱动协程），钩子就会拖着宿主的 downlink 等装载 —— 而 **L06 全绿证明不了
+    这件事**（都在同一个循环里，await 只会让它变慢，不会炸）。
+
+    断言：
+      ① 钩子墙钟 < 0.5s（fake bootstrap 要睡 2s；阈值取 0.5 是为了抓 2s 级回归，
+         不跟调度抖动抢毫秒）；
+      ② 钩子返回时 `_runtime` 已构造（引导的对象出来了）；
+      ③ 钩子返回时驱动协程**仍在跑**（`_spawned_tasks()` 非空）—— 这一条才是"没 await 它"
+         的直接证据；
+      ④ `bootstrap` 至少被调了一次（否则"没被拖住"只是因为压根没引导）。
+    """
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp,
+            fetcher=_hanging_fetcher(),
+            bootstrap_delay=2.0,
+        ) as (plugin, _factory):
+            seen = asyncio.run(_l15_phase(plugin, _factory))
+
+            assert seen["bootstrap_calls"] >= 1, (
+                "钩子返回时 `bootstrap()` 一次都没被调 —— 那「钩子很快」就没有意义了"
+                "（引导根本没开始）"
+            )
+            assert seen["runtime"] is not None, (
+                "钩子返回时 `_runtime` 仍是 None —— 引导的对象都没构造出来"
+            )
+            assert seen["cost"] < 0.5, (
+                f"钩子墙钟 {seen['cost']:.2f}s ≥ 0.5s，而 fake bootstrap 要睡 2s："
+                "钩子在等引导/装载 —— 它 await 期间宿主的 downlink 还没就绪，整个插件上行被拖住"
+            )
+            assert seen["spawned"], (
+                "钩子返回时没有任何活任务：说明它 await 完了驱动协程（或压根没起任务）。"
+                "契约是「只 create_task 就返回」"
+            )
+
+
+if __name__ == "__main__":
+    # `_runner.main()` 只认 --list/--id/--only，别把 --selftest 当成"跑全部"。
+    if "--selftest" in sys.argv[1:]:
+        raise SystemExit(R.selftest())
+    raise SystemExit(R.main(sys.modules[__name__]))

@@ -36,7 +36,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
 from .adapter import DeviceProfile, LinkState, MaaAdapter, Resolution
 from .errors import (
@@ -327,6 +327,7 @@ class MaaRuntime:
         resolution_grace: float = 2.0,
         load_timeout: float = 20.0,
         destroy_timeout: float = 5.0,
+        cancel_grace: float = 5.0,
         instance_options: Mapping[str, str] | None = None,
     ) -> None:
         self._engine_root = Path(engine_root)
@@ -345,6 +346,10 @@ class MaaRuntime:
         self._resolution_grace = float(resolution_grace)
         self._load_timeout = float(load_timeout)
         self._destroy_timeout = float(destroy_timeout)
+        # 取消下载时"等 worker 自己收尾"的宽限（秒）。只影响 ``_fetch`` 的取消分支：
+        # 它是"给协作式取消留多久"，不是"下载要多久"。默认 5.0 保持不变；
+        # 插件在关停路径上按预算传更小的值（``cancel_download(grace=...)``）。
+        self._cancel_grace = float(cancel_grace)
 
         # 实例选项：**在默认值上覆盖**，不是"给了就用给的"。
         # 只给 AdbLiteEnabled 一个值时，TouchMode 仍要有值 —— 否则等于把其余开关
@@ -366,6 +371,8 @@ class MaaRuntime:
         self._download_task: asyncio.Task[None] | None = None
         self._cancel_event: threading.Event | None = None
         self._executor: ThreadPoolExecutor | None = None
+        # 跨循环取消降级是否发生过（>0 表示"取消没能 await 收尾"）。只可观测，不参与判断。
+        self._cancel_unawaited = False
 
         self._wrapper: MaaCoreWrapper | None = None
         self._adapter: MaaAdapter | None = None
@@ -381,10 +388,12 @@ class MaaRuntime:
         self._stop_calls = 0            # 真的发出过几次 AsstStop
         self._destroy_calls = 0         # 真的发过几次销毁线程（=0 表示从未建实例）
         self._destroy_abandoned = 0     # 放弃等待的次数（>0 就是"已知会崩的窗口"）
+        self._destroy_nowait_calls = 0  # 超闸兜底的"不等待销毁"跑了几次（≠ 放弃：它不等，所以无从判断成败）
         self._detach_invocations = 0    # 主动摘钩子成功了几次（仅放弃路径会 >0）
-        # 被放弃的实例：**唯一**被允许的有界泄漏。保活它不只是"方便诊断"——
+        # 被保活的实例：**唯一**被允许的有界泄漏。保活它不只是"方便诊断"——
         # C 线程可能还在里面跑，解引用 wrapper 会让 `_lib` / `add_dll_directory`
         # 句柄提前消失（见 destroy() 的不变量）。
+        # 两个来源：超时放弃（`_teardown_instance`）与超闸兜底（`destroy_nowait`）。
         self._abandoned_wrappers: list[MaaCoreWrapper] = []
         # 上一次**成功**连接用的全部参数（address / adb_path / config / extras）。
         # 只在 READY 时用来做幂等短路：参数一模一样就没必要重连（见 _connect_serialized）。
@@ -432,18 +441,27 @@ class MaaRuntime:
         * ``stop_calls`` / ``destroy_calls``：真的发出去的 C 调用次数。重复关机的
           正确表现是**各为 1**（不是 2、3），这是幂等性的可断言形式；
         * ``destroy_abandoned``：放弃等待的次数，``> 0`` 就是那个"已知会崩的窗口"；
+        * ``destroy_nowait_calls``：``on_shutdown`` 超闸后走的那条"不等待销毁"跑了几次。
+          **刻意与 ``destroy_abandoned`` 分开**：那条路径根本不等，所以"Stop→Destroy 到底
+          成没成"无从判断 —— 混进 ``destroy_abandoned`` 会把一次顺利的原生销毁报成放弃；
         * ``detach_invocations``：成功摘钩子的次数，正常路径恒为 0
           （正常路径由 ``wrapper.close()`` 摘，那条路不算"主动摘钩子"）；
-        * ``abandoned_wrappers``：被保活的 wrapper 个数，应与 ``destroy_abandoned`` 相等；
+        * ``abandoned_wrappers``：被保活的 wrapper 个数，**≥** ``destroy_abandoned +
+          destroy_nowait_calls``（两条路径都把 wrapper 留给进程生命周期，因为 C 线程可能
+          还在里面跑）；
         * ``teardown_in_progress``：当前是否正有一次销毁在跑（并发重入的保护标志）。
         """
         return {
             "stop_calls": self._stop_calls,
             "destroy_calls": self._destroy_calls,
             "destroy_abandoned": self._destroy_abandoned,
+            "destroy_nowait_calls": self._destroy_nowait_calls,
             "detach_invocations": self._detach_invocations,
             "abandoned_wrappers": len(self._abandoned_wrappers),
             "teardown_in_progress": int(self._teardown_in_progress),
+            # 跨循环取消降级是否发生过：`1` 表示"取消了但没能 await 收尾"。
+            # 只可观测、不参与判断 —— 没有它，这条降级路径在真机上发生了也看不出来。
+            "cancel_unawaited": int(self._cancel_unawaited),
         }
 
     @property
@@ -569,7 +587,8 @@ class MaaRuntime:
         if task is not None and not task.done():
             if not force:
                 return self._state
-            await self.cancel_download()
+            # 不落 ABSENT：这条路径紧接着会起新任务，中间那一瞬是**假终态**。
+            await self.cancel_download(to_absent=False)
 
         self._download_task = None
         if self._state in (EngineState.READY, EngineState.LOADED):
@@ -609,11 +628,26 @@ class MaaRuntime:
         self._start_download()
         return EngineState.DOWNLOADING
 
-    async def cancel_download(self) -> None:
+    async def cancel_download(self, *, grace: float = 5.0, to_absent: bool = True) -> None:
         """取消后台引导任务并 **await 其收尾**，然后 ``state → ABSENT``。
 
         必须 await：只 ``cancel()`` 不 await 的话，``finally`` 里的清理还没跑完就被
         下一次 ``bootstrap`` 覆盖，半包残留 → 下一轮 ``verify_sha256`` 直接 mismatch。
+
+        Args:
+            grace: 等下载 worker 自己收尾的宽限（秒）。会写进 ``self._cancel_grace``，
+                由在飞的 :meth:`_fetch` 在取消分支读走（默认 5.0 不变；关停路径传更小的值）。
+            to_absent: 是否把 ``DOWNLOADING`` 落成 ``ABSENT``。``bootstrap(force=True)``
+                传 ``False``：它紧接着就会起新任务，中间那一下 ``ABSENT`` 是**假终态**，
+                状态轮询会看到"消失又出现"，把"重启中"误读成"被取消了"。
+
+        **跨循环降级（不抛错）**：宿主有多个 ``asyncio.run`` 循环（startup / 命令循环 /
+        shutdown 各一个）。下载任务若生在循环 A、而本方法在循环 B 上被调用，
+        ``await task`` 会抛 ``ValueError: The future belongs to a different loop``、
+        ``task.cancel()`` 还可能抛 ``RuntimeError: Event loop is closed``
+        （[FACT] 3.11 实测）。这时**只降级不报错**：置协作取消标记 + 尽力 cancel，
+        不 await，然后照常落 ``ABSENT``。代价是"半包清理交给那个循环自己的 finally"，
+        比在关停路径上抛异常好得多 —— 后者会让宿主直接 terminate 整个进程。
         """
         task, self._download_task = self._download_task, None
         cancel = self._cancel_event
@@ -621,13 +655,55 @@ class MaaRuntime:
         if cancel is not None:
             cancel.set()
         if task is not None and not task.done():
-            task.cancel()
+            # 宽限只在"等这个任务收尾"这段窗口内生效，结束就恢复原值：
+            # 若把 0.3 留在字段上，后续 `bootstrap(force=True)` / `repair` 的取消
+            # 会静默用上关停口径，语义被上一次关停污染。
+            previous_grace = self._cancel_grace
+            self._cancel_grace = float(grace)
             try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception:  # noqa: BLE001 - 收尾阶段的异常不该阻断 shutdown
-                logger.debug("download task ended with error while cancelling", exc_info=True)
+                if _task_foreign_loop(task):
+                    # 绝不能 await / 依赖 cancel 生效：那个循环可能已经关掉了。
+                    self._cancel_unawaited = True
+                    logger.warning(
+                        "download task belongs to another event loop; cancelling without "
+                        "awaiting it (cancel_unawaited=True) — partial cleanup is left to "
+                        "that loop's own finally, state still drops to ABSENT"
+                    )
+                    with contextlib.suppress(Exception):
+                        task.cancel()
+                else:
+                    task.cancel()
+                    # **有上界**地给任务一个收尾窗口，但**不 await 它**。
+                    #
+                    # 为什么不是 `await asyncio.wait_for(task, timeout=grace)`：
+                    # 3.11+ 的 `wait_for` 靠"取消等待方"来传导超时；如果被等的任务正卡在
+                    # **同步**的 finally 里（`_run_provision` 的 finally 是
+                    # `_cleanup_partials`，纯 unlink/rmtree，没有 await 点），取消投递不
+                    # 进去，等待方会一起挂住 —— 实测 `wait_for(task, 0.3)` 在"finally 同步
+                    # 阻塞 2s"的场景下跑了 **2.32s**，宽限形同虚设。
+                    # `asyncio.wait` 的超时由定时器驱动，到点就返回 (done, pending)，
+                    # 不关心那个任务是否还在收尾，所以它是这里唯一能真正兜住墙钟的原语。
+                    done, pending = await asyncio.wait({task}, timeout=float(grace))
+                    if pending:
+                        logger.warning(
+                            "download task did not finish within %.2fs grace; "
+                            "abandoning wait (its finally may still be running)",
+                            float(grace),
+                        )
+                    for finished in done:
+                        # `Task.exception()` 在**被取消**的任务上会抛 CancelledError
+                        # （不是返回它）。取消是这条路径的常态，必须先判 cancelled，
+                        # 否则 `cancel_download()` 自己会把取消当异常抛给调用方。
+                        if finished.cancelled():
+                            continue
+                        exc = finished.exception()
+                        if exc is not None:
+                            logger.debug(
+                                "download task ended with error while cancelling",
+                                exc_info=exc,
+                            )
+            finally:
+                self._cancel_grace = previous_grace
         if task is not None:
             # 即使任务还没来得及跑第一行，取消这个事实也必须留下来（否则用户点取消后
             # 状态机回到 ABSENT 却没有任何原因，看起来像"什么都没发生"）。
@@ -637,7 +713,7 @@ class MaaRuntime:
                 kind=DownloadFailure.CANCELLED,
                 detail="cancelled by host/user",
             )
-        if self._state is EngineState.DOWNLOADING:
+        if to_absent and self._state is EngineState.DOWNLOADING:
             self._set_state(EngineState.ABSENT)
         self._progress = None
         self._cleanup_partials(self._archive_path(), None)
@@ -736,7 +812,12 @@ class MaaRuntime:
             )
 
             self._apply_progress(90)
-            await asyncio.to_thread(self._commit, dest)
+            # daemon 线程而不是 ``to_thread``：整棵目录树的原子换入可能因杀软/索引器
+            # 卡住几十秒，落在默认执行器上会让 ``asyncio.run()`` 收尾 join 住它（见
+            # ``_spawn_daemon_call`` 的实测记录）。
+            await asyncio.wrap_future(
+                _spawn_daemon_call(self._commit, dest, thread_name="maa-commit")
+            )
             staging = None  # 已被整体换入 engine_root
             self._set_state(EngineState.UNPACKED)
             self._apply_progress(100)
@@ -750,7 +831,10 @@ class MaaRuntime:
                 kind=DownloadFailure.CANCELLED,
                 detail="cancelled by host/user",
             )
-            if self._state is EngineState.DOWNLOADING:
+            # 取消可能落在**解压阶段**（此时 state=VERIFIED，engine_root 还不存在）。
+            # 只降级 DOWNLOADING 会留下 "verified + cancelled" 的自相矛盾快照，
+            # 窗口内 ensure_ready() 会按 VERIFIED 报 engine_unpacked，而磁盘上什么都没有。
+            if self._state in (EngineState.DOWNLOADING, EngineState.VERIFIED):
                 self._set_state(EngineState.ABSENT)
             raise
         except EngineError as exc:
@@ -772,7 +856,22 @@ class MaaRuntime:
                 self._set_state(EngineState.ABSENT)
         finally:
             self._progress = None
-            self._cleanup_partials(archive, staging)
+            # 新旧 provision 不许互踩：`cancel_download` 现在**不等**旧任务收尾
+            # （只给 grace 窗口），所以 `bootstrap(force=True)` 起的新任务可能已经写出
+            # 新的 `.part` —— 旧任务的 finally 若照删，就会把新半包清掉，第二次下载
+            # 永远完不成。判据是"字段还指着我"：被换掉就跳过删除，清理交给新任务。
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                # 循环已经关了（宿主收尾时取消任务会走到这里）：没有"更新的任务"可比，
+                # 按老规矩清理即可 —— 删不掉的会被 suppress，留给下一次 bootstrap。
+                current = None
+            if current is None or self._download_task is None or self._download_task is current:
+                self._cleanup_partials(archive, staging)
+            else:
+                logger.debug(
+                    "a newer provision task superseded this one; skipping partial cleanup"
+                )
 
     async def verify_archive(self, archive: Path, *, expected_sha256: str) -> None:
         """校验归档哈希。
@@ -780,16 +879,21 @@ class MaaRuntime:
         ``provision.verify_sha256`` **自己抛** ``EngineHashMismatch``（返回实际 hex 只
         是给审计日志/异常上下文用的）；本方法不要重新判一次"对不对"——``bool`` 语义
         在 provision 侧已经作废，再包一层就会变成两份不一致的处置。这里只负责把它
-        搬到线程池（295 MB 的流式读盘不能占事件循环）。
+        搬到 daemon 线程（295 MB 的流式读盘不能占事件循环，也不能占宿主的默认执行器：
+        那个池会被 ``asyncio.run()`` 收尾 join，见 ``_spawn_daemon_call``）。
 
         Raises:
             EngineHashMismatch: ``archive`` 不可读、期望值不合法或内容不符
         """
-        await asyncio.to_thread(
-            verify_sha256,
-            archive,
-            expected_sha256,
-            version=self._release.version if self._release is not None else "",
+        # ``version`` 按关键字传（位置参数漏传过一次，下游 signature 变更时尤其危险）。
+        await asyncio.wrap_future(
+            _spawn_daemon_call(
+                verify_sha256,
+                archive,
+                expected_sha256,
+                version=self._release.version if self._release is not None else "",
+                thread_name="maa-verify",
+            )
         )
 
     async def unpack(
@@ -831,12 +935,22 @@ class MaaRuntime:
             raise EngineNotReady(state=self._state.value, required=("engine_release",))
         extractor = self._ports.extractor
         if extractor is not None:
-            raw = await asyncio.to_thread(extractor, archive, target_dir)
+            # 解压是**两处**可能长达几十秒的阻塞（295 MB 展开 + 杀软扫描），所以两处
+            # 都走 daemon 线程：宿主的默认执行器会被 ``asyncio.run()`` 收尾 join。
+            raw = await asyncio.wrap_future(
+                _spawn_daemon_call(extractor, archive, target_dir, thread_name="maa-unpack")
+            )
         else:
             # 显式按关键字传 release：位置参数漏传过一次（下游 signature 变更时尤其危险），
             # 写成关键字后少一个参数就是 TypeError 而不是"悄悄用默认值"。
-            raw = await asyncio.to_thread(
-                safe_extract, archive, target_dir, release=effective_release
+            raw = await asyncio.wrap_future(
+                _spawn_daemon_call(
+                    safe_extract,
+                    archive,
+                    target_dir,
+                    release=effective_release,
+                    thread_name="maa-unpack",
+                )
             )
 
         result = raw if hasattr(raw, "core_lib") else _ExtractView(
@@ -1005,9 +1119,19 @@ class MaaRuntime:
         return applied
 
     async def _load_engine(self) -> None:
-        """``UNPACKED → LOADED`` 的三步，整体带超时。**边界捕获，不改异常类型。**"""
+        """``UNPACKED → LOADED`` 的三步，整体带超时。**边界捕获，不改异常类型。**
+
+        跑在 daemon 线程而不是宿主的默认执行器：``dlopen`` + ``AsstLoadResource`` 是
+        秒级阻塞，落在默认执行器上会被 ``asyncio.run()`` 收尾 join（见
+        ``_spawn_daemon_call``）。超时语义不变 —— ``wait_for`` 只放弃等待，线程跑完即弃。
+        """
         try:
-            await asyncio.wait_for(asyncio.to_thread(self._load_chain), timeout=self._load_timeout)
+            await asyncio.wait_for(
+                asyncio.wrap_future(
+                    _spawn_daemon_call(self._load_chain, thread_name="maa-load")
+                ),
+                timeout=self._load_timeout,
+            )
         except asyncio.TimeoutError:
             self._last_error = EngineLoadFailed(
                 library_path=self.layout.library_path,
@@ -1442,6 +1566,57 @@ class MaaRuntime:
             self._teardown_in_progress = False
             self._set_state(EngineState.ABSENT)
 
+    def destroy_nowait(self) -> None:
+        """关停超闸后的兜底：**不等待、不抛错**，把原生销毁丢给 daemon 线程。
+
+        为什么需要它：``on_shutdown`` 的 0.9s 总闸一旦触发，:meth:`destroy` 会被取消在
+        半路 —— ``AsstStop``/``AsstDestroy`` 可能根本没跑，而进程随后就会被宿主
+        ``terminate()``。那时 MAA 的 C 线程可能还在跑并回调已拆掉的 Python 对象。
+
+        这里只做四件**同步**事（没有 ``await``，所以能在"已被取消的钩子"里安全调用）：
+
+        1. 取 ``handle`` 并**立刻置 0**（``AsstDestroy`` 是 ``delete``，二次调用即 UAF）；
+        2. 起一条 daemon 线程跑 ``Stop → Destroy``（与正常路径同一个
+           :meth:`_teardown_blocking`，不复制实现）；
+        3. 把 wrapper 记进 :attr:`_abandoned_wrappers` 保活 —— 与
+           :meth:`_teardown_instance` 超时放弃时的处置一致：宁可留一份**有界泄漏**，
+           也不 ``close()`` 一个 C 线程可能还在用的库句柄；
+        4. 状态落 ``ABSENT``（超时路径原本什么都不落，状态会停在 ``downloading``）。
+
+        调用方是 :meth:`__init__.on_shutdown` 的超时/异常分支，**只能调一次**语义由
+        ``_teardown_in_progress`` 保证。
+        """
+        if self._teardown_in_progress:
+            return
+        wrapper, handle = self._wrapper, self._handle
+        self._handle = 0
+        self._wrapper = None
+        if wrapper is not None and handle:
+            self._teardown_in_progress = True
+            self._stop_calls += 1
+            self._destroy_calls += 1
+            self._destroy_nowait_calls += 1
+            # 保活：C 线程可能还在跑，`close()` 会解库句柄 —— 与正常路径放弃等待时的
+            # 处置一致。**不计入 `destroy_abandoned`**：那个计数器的语义是"确认存活
+            # 但放弃了等待"，这里线程可能几百毫秒就正常结束，计进去等于撒谎。
+            self._abandoned_wrappers.append(wrapper)
+            _spawn_daemon_future(lambda: self._teardown_blocking(wrapper, handle))
+        elif wrapper is not None:
+            # 从未 Create 过实例（handle == 0）：**没有 C 线程**，所以这里必须反过来
+            # `close()` —— 否则 `_lib` / `add_dll_directory` 句柄要等到进程退出才放，
+            # 与正常路径 `destroy()` 的处置也不一致（它无实例时就是 close）。
+            with contextlib.suppress(Exception):
+                wrapper.close()
+        # 正常 `destroy()` 的 finally 会顺手关掉下载执行器；超时路径跳过了那一段，
+        # 这里补上：非 daemon 的执行器线程会被解释器 atexit join，一次卡住的 socket
+        # 就足以拖住进程退出。`wait=False` 只让池子不再接新活，不等在跑的线程。
+        executor, self._executor = self._executor, None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        self._progress = None
+        self._download_task = None
+        self._set_state(EngineState.ABSENT)
+
     async def _teardown_instance(self, wrapper: MaaCoreWrapper, handle: AsstHandle) -> bool:
         """一个线程、一份预算地跑 ``Stop → Destroy``。**返回"是否确认已销毁"。**
 
@@ -1537,7 +1712,9 @@ class MaaRuntime:
                 archive.unlink(missing_ok=True)
             self._cleanup_partials(archive, None)
 
-        await asyncio.to_thread(_purge)
+        # ``rmtree`` 295 MB 也是几十秒量级的阻塞：同样走 daemon 线程（理由见
+        # ``_spawn_daemon_call``）。取消语义不变 —— 取消只是不等结果，线程跑完即弃。
+        await asyncio.wrap_future(_spawn_daemon_call(_purge, thread_name="maa-purge"))
         self._set_state(EngineState.ABSENT)
 
     # ------------------------------------------------------------------
@@ -1570,9 +1747,11 @@ class MaaRuntime:
                 self._cancel_event.set()
             # 默认真实下载器支持协作式取消：等它收尾，避免它在我们清理之后又写回 .part。
             # 注入的 fake 不保证响应 cancel，就不等（有界泄漏），由 finally 清理兜底。
+            # 宽限来自 ``self._cancel_grace``（构造参数 / ``cancel_download(grace=...)``）：
+            # 关停路径上它是 0.3s，只要 worker 在这之内退出，`.part` 就能被 finally 清掉。
             if port is None:
                 try:
-                    await asyncio.wait_for(asyncio.wrap_future(future), timeout=5.0)
+                    await asyncio.wait_for(asyncio.wrap_future(future), timeout=self._cancel_grace)
                 except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
                     logger.debug("download worker did not stop in time", exc_info=True)
             raise
@@ -1781,6 +1960,61 @@ def _percent(done: int, total: int | None, fallback_total: int) -> int | None:
     return max(0, min(99, int(done * 100 / limit)))
 
 
+_T = TypeVar("_T")
+"""``_spawn_daemon_call`` 的返回类型参数（只服务类型标注，无运行期语义）。"""
+
+
+def _spawn_daemon_call(
+    func: Callable[..., _T],
+    /,
+    *args: Any,
+    thread_name: str = "maa-io",
+    **kwargs: Any,
+) -> Future[_T]:
+    """在一条 **daemon** 线程里跑 ``func(*args, **kwargs)``，返回可 ``asyncio.wrap_future`` 的 Future。
+
+    :func:`_spawn_daemon_future` 的**有返回值**版本（那一条只接受 ``Callable[[], None]``）。
+    为什么不直接用 ``asyncio.to_thread``（`[FACT]` 本机实测）：
+
+    * ``to_thread`` 借的是事件循环的**默认执行器**。``wait_for`` 超时只取消等待，线程
+      继续跑 —— 一次卡死就永久占掉宿主一个 worker（其它插件跟着排队）。
+    * 更致命的是收尾：``asyncio.run()`` 结束时会 ``shutdown_default_executor()``，
+      它**会 join 池里的线程**。实测"超时 0.1s 的 ``to_thread``"让 ``asyncio.run()``
+      整整等了 3.01s。于是"钩子立刻返回"这句话是假的，关停 1.5s 预算也必穿。
+    * ``concurrent.futures`` 的 worker 是非 daemon 且注册了 ``threading._register_atexit``，
+      进程退出时会 join 它们。
+
+    daemon 线程不参与上述任何 join。**取消语义与 ``to_thread`` 一致**：取消的是
+    ``wrap_future`` 出来的 asyncio future，工作线程照旧跑完（Python 杀不了线程），
+    结果被丢弃 —— 调用方看到的仍然是"立刻收到 ``CancelledError``"。
+
+    异常搬进 Future（不是打在日志里丢掉），所以 ``await`` 它依旧会照原类型抛出。
+
+    **已知的日志噪音（不是 bug，别当 bug 查）**：daemon 线程可能在**事件循环已经关闭
+    之后**才跑完，那时 ``wrap_future`` 的回填会对已关闭的 loop 调
+    ``call_soon_threadsafe`` → 抛 ``RuntimeError: Event loop is closed``，被
+    ``Future._invoke_callbacks`` 记成一条 ``exception calling callback for <Future>``。
+    ``to_thread`` / ``run_in_executor`` 不会有这条噪音，因为它们在循环关闭前就把线程
+    join 掉了 —— 而这正是我们**主动付掉的代价**：宁可多一条 stderr 噪音，也不要让
+    ``asyncio.run()`` 收尾被一个卡死的线程拖住。最容易命中的是
+    :meth:`MaaRuntime.destroy_nowait`（关停钩子所在的 loop3 是一次性循环）。
+    """
+    future: Future[_T] = Future()
+
+    def _runner() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            result = func(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - 线程里不许有未捕获异常
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+
+    threading.Thread(target=_runner, name=thread_name, daemon=True).start()
+    return future
+
+
 def _spawn_daemon_future(func: Callable[[], None]) -> Future[None]:
     """在一条 **daemon** 线程里跑 ``func``，返回可直接 ``asyncio.wrap_future`` 的 Future。
 
@@ -1802,21 +2036,30 @@ def _spawn_daemon_future(func: Callable[[], None]) -> Future[None]:
 
     异常会被搬进 Future（而不是打在日志里丢掉），这样"销毁线程抛错"能被
     :meth:`MaaRuntime._teardown_instance` 当成"实例状态未知"来处理。
+
+    实现就一行：委托给有返回值版的 :func:`_spawn_daemon_call`（线程名固定 ``maa-destroy``
+    —— 真机复盘时"这条线程是谁"只能从线程名读出来）。
     """
-    future: Future[None] = Future()
+    return _spawn_daemon_call(func, thread_name="maa-destroy")
 
-    def _runner() -> None:
-        if not future.set_running_or_notify_cancel():
-            return
-        try:
-            func()
-        except BaseException as exc:  # noqa: BLE001 - 线程里不许有未捕获异常
-            future.set_exception(exc)
-        else:
-            future.set_result(None)
 
-    threading.Thread(target=_runner, name="maa-destroy", daemon=True).start()
-    return future
+def _task_foreign_loop(task: Any) -> bool:
+    """``task`` 是否**不属于**当前正在跑的循环（含"那个循环已经关掉"的情形）。
+
+    这是 :meth:`MaaRuntime.cancel_download` 降级判据的唯一实现点。为什么必须判：
+    宿主有多个 ``asyncio.run`` 循环（startup / 命令循环 / shutdown）。
+    ``await`` 一个属于已关闭循环的 Task → ``ValueError``；对带回调的 Future
+    ``cancel()`` → ``RuntimeError: Event loop is closed``（两者都是 `[FACT]` 3.11 实测）。
+    降级路径宁可"不 await"，也不能在关停时抛错 —— 宿主会直接 terminate 进程。
+    """
+    try:
+        task_loop = task.get_loop()
+        running = asyncio.get_running_loop()
+    except (AttributeError, RuntimeError):
+        # 没有 running loop（理论上不该发生）或对象不是 Task：当作"不是本循环的"，
+        # 走不 await 的安全分支。
+        return True
+    return task_loop is not running
 
 
 

@@ -1,0 +1,169 @@
+"""G. 取消发生在 **verify 阶段**（真实 verify_archive + daemon 线程在飞）。
+
+architect 的请求 1/2/4：patch 让它卡住 → 量命令循环收尾墙钟 → 判断是否被默认执行器 join。
+与 F 的区别：**不 patch `verify_archive` 方法本身**，只把它的同步内核
+`runtime.verify_sha256` 换成"卡 3s"的实现，走的是未改动的真实调用链。
+
+同时对照一个裸 `run_in_executor(None, ...)`，量出"join 时长 ≈ 阻塞时长"这一条。
+"""
+from __future__ import annotations
+
+import asyncio
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(r"D:/tmp/neko-verify")
+SRC = Path(r"D:/Copilot_work/neko-plugin")
+WORK = ROOT / "G"
+shutil.rmtree(WORK, ignore_errors=True)
+(WORK / "pkg").mkdir(parents=True)
+DST = WORK / "pkg" / "arknights_neko_plugin"
+shutil.copytree(SRC, DST, ignore=shutil.ignore_patterns(
+    "__pycache__", ".git", ".ruff_cache", ".pytest_cache", "tests", "docs",
+    "_snapshots", "audit-reports"))
+
+sys.path.insert(0, r"D:/neko-sandbox/repo")
+sys.path.insert(0, str(WORK / "pkg"))
+
+import arknights_neko_plugin as pkg_mod                          # noqa: E402
+from arknights_neko_plugin.maa import runtime as rt_mod           # noqa: E402
+from arknights_neko_plugin.maa.runtime import (                   # noqa: E402
+    EngineState, MaaRuntime, ProvisionPorts,
+)
+
+ENGINE_ROOT = WORK / "data" / "maa"
+CACHE_DIR = WORK / "cache" / "maa"
+T0 = time.monotonic()
+VERIFY_STARTED = threading.Event()
+VERIFY_FINISHED = threading.Event()
+BLOCK = 3.0
+
+print("=" * 78)
+print("G: 取消发生在 verify 阶段（真实 verify_archive，内核卡 3s）")
+print("=" * 78)
+
+
+def ts() -> str:
+    return f"+{time.monotonic() - T0:6.2f}s"
+
+
+def fast_fetcher(release, target: Path, on_progress):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for i in range(1, 11):
+        on_progress(100_000 * i, 1_000_000)
+        time.sleep(0.005)
+    target.write_bytes(b"FAKE-ARCHIVE")
+    return target
+
+
+def slow_verify_sha256(archive, expected_sha256, *, version=""):   # noqa: ARG001
+    VERIFY_STARTED.set()
+    try:
+        print(f"  {ts()} [verify] 开始算哈希（卡 {BLOCK}s，线程 "
+              f"{threading.current_thread().name}, daemon="
+              f"{threading.current_thread().daemon}）")
+        time.sleep(BLOCK)
+        print(f"  {ts()} [verify] 哈希算完")
+    finally:
+        VERIFY_FINISHED.set()
+
+
+rt_mod.verify_sha256 = slow_verify_sha256
+
+_real = MaaRuntime
+
+
+def factory(**kw):
+    kw["engine_root"] = ENGINE_ROOT
+    kw["cache_dir"] = CACHE_DIR
+    kw["data_dir"] = WORK / "data"
+    kw.setdefault("provision_ports", ProvisionPorts(fetcher=fast_fetcher))
+    return _real(**kw)
+
+
+pkg_mod.MaaRuntime = factory
+Cls = pkg_mod.ArknightsNekoCompanion
+
+
+def make_plugin():
+    p = Cls.__new__(Cls)
+    p._runtime = None
+    p._service = None
+    p._config = {}
+    p._last_progress = None
+    p._booted = False
+    p._config_ready = False
+    p._store = pkg_mod._StoreBridge(None)
+    p.data_path = lambda *parts: (WORK / "data").joinpath(*parts) if parts else WORK / "data"
+    p.cache_path = lambda *parts: (WORK / "cache").joinpath(*parts) if parts else WORK / "cache"
+    p.push_message = lambda *a, **k: None
+    p._upload_image = lambda *a, **k: None
+
+    async def _rc():
+        return {}
+    p._read_config = _rc
+    return p
+
+
+plugin = make_plugin()
+
+
+async def main_loop():
+    await plugin._on_command_loop_start()
+    rt = plugin._runtime
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 20:
+        if VERIFY_STARTED.is_set() and rt.state is EngineState.VERIFIED:
+            await asyncio.sleep(0.2)
+            print(f"  {ts()} 校验线程在飞（state={rt.state.value}），模拟关停：主协程返回")
+            return
+        await asyncio.sleep(0.01)
+    print(f"  {ts()} !! 没等到 verify 阶段，state={rt.state.value}")
+
+
+print(f"\n{ts()} 阶段 1：asyncio.run(命令循环) —— 引导 → 下载 → **哈希校验中** 时返回")
+mark = {}
+
+
+async def wrapped():
+    r = await main_loop()
+    mark["ret"] = time.monotonic()
+    return r
+
+
+t_all = time.monotonic()
+asyncio.run(wrapped())
+ret_at = mark.get("ret", t_all)
+done_at = time.monotonic()
+rt = plugin._runtime
+print(f"  【循环收尾】(主协程返回 → asyncio.run 返回) = {(done_at - ret_at)*1000:.0f} ms")
+print(f"  校验线程此刻仍在跑 = {VERIFY_STARTED.is_set() and not VERIFY_FINISHED.is_set()}")
+print(f"  state = {rt.state.value}")
+print(f"  last_error = {type(rt._last_error).__name__ if rt._last_error else None}"
+      f" / {getattr(getattr(rt._last_error, 'kind', None), 'value', None)}")
+print(f"  残留: cache={[p.name for p in CACHE_DIR.iterdir()] if CACHE_DIR.is_dir() else '无'}")
+print(f"         data={[p.name for p in ENGINE_ROOT.parent.iterdir()] if ENGINE_ROOT.parent.is_dir() else '无'}")
+
+print(f"\n{ts()} 等校验线程自然结束（最多 10s）")
+VERIFY_FINISHED.wait(timeout=10)
+print(f"  {ts()} 校验线程已结束 = {VERIFY_FINISHED.is_set()}")
+
+print()
+print("=" * 78)
+print("G2: 微观对照 —— 裸 run_in_executor(None, ...) 卡 3s，量 asyncio.run 的 join")
+print("=" * 78)
+
+
+async def micro():
+    asyncio.get_running_loop().run_in_executor(None, time.sleep, BLOCK)
+    await asyncio.sleep(0.2)
+    print("  主协程返回")
+
+
+t = time.monotonic()
+asyncio.run(micro())
+print(f"  asyncio.run 总耗时 = {(time.monotonic() - t)*1000:.0f} ms"
+      f"   （阻塞 {BLOCK*1000:.0f} ms → 是否 join 一目了然）")

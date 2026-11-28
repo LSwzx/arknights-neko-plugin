@@ -1,0 +1,81 @@
+"""C. 打包默认 profile 是否丢 auto_start / 业务默认值。
+
+用宿主 9292466 的 plugin/neko_plugin_cli/core/{plugin_source,profile}.py，
+对 D:/Copilot_work/neko-plugin 的**副本**跑一次真实 profile 生成。
+
+变体对照（不改源仓库，只在 /tmp 副本上改）：
+  V1 原样（config.example.toml 只有 [arknights]）
+  V2 把业务段改名成 [arknights_neko_plugin]
+  V3 在 config.example.toml 里补一段 [plugin_runtime] auto_start = true
+"""
+from __future__ import annotations
+
+import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, r"D:/neko-sandbox/repo")
+
+from plugin.neko_plugin_cli.core.plugin_source import (  # noqa: E402
+    extract_runtime_config,
+    load_plugin_source,
+)
+from plugin.neko_plugin_cli.core.profile import write_default_profile  # noqa: E402
+
+SRC = Path(r"D:/Copilot_work/neko-plugin")
+BASE = Path(r"D:/tmp/neko-verify/C")
+shutil.rmtree(BASE, ignore_errors=True)
+
+
+def make_copy(tag: str) -> Path:
+    dst = BASE / tag / "arknights_neko_plugin"
+    dst.mkdir(parents=True)
+    for name in ("__init__.py", "plugin.toml", "config.example.toml"):
+        shutil.copy2(SRC / name, dst / name)
+    for sub in ("maa", "companion"):
+        shutil.copytree(SRC / sub, dst / sub,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    return dst
+
+
+def report(tag: str) -> None:
+    plugin_dir = make_copy(tag)
+    if tag == "V2_section_is_plugin_id":
+        p = plugin_dir / "config.example.toml"
+        p.write_text(p.read_text(encoding="utf-8").replace("[arknights]", "[arknights_neko_plugin]"),
+                     encoding="utf-8")
+    if tag == "V3_with_plugin_runtime":
+        p = plugin_dir / "config.example.toml"
+        p.write_text(
+            p.read_text(encoding="utf-8")
+            + "\n[plugin_runtime]\nauto_start = true\ntimeout = 30\n",
+            encoding="utf-8",
+        )
+
+    source = load_plugin_source(plugin_dir)
+    profiles_dir = plugin_dir.parent / "profiles"
+    profiles_dir.mkdir(exist_ok=True)
+    written = write_default_profile(source, profiles_dir)
+
+    print("\n" + "=" * 78)
+    print(f"[{tag}]  plugin_dir.name = {plugin_dir.name!r}  plugin_id = {source.plugin_id!r}")
+    print(f"  runtime_config_defaults 的顶层键 = {sorted(source.runtime_config_defaults)}")
+    print(f"  extract_runtime_config() = {extract_runtime_config(source)!r}")
+    print("  ---- 生成的 default.toml 全文 ----")
+    for line in written[0].read_text(encoding="utf-8").splitlines():
+        print("   |", line)
+    print("  ---- 结束 ----")
+
+
+for tag in ("V1_as_is", "V2_section_is_plugin_id", "V3_with_plugin_runtime"):
+    report(tag)
+
+print("\n" + "=" * 78)
+print("对照：extract_runtime_config 的键名敏感性（同一份文件，只改段名）")
+print("=" * 78)
+for tag in ("V1_as_is", "V2_section_is_plugin_id"):
+    s = load_plugin_source(BASE / tag / "arknights_neko_plugin")
+    print(f"  {tag}: runtime_config_defaults.get('arknights')            = "
+          f"{s.runtime_config_defaults.get('arknights')!r}")
+    print(f"  {tag}: runtime_config_defaults.get('arknights_neko_plugin') = "
+          f"{s.runtime_config_defaults.get('arknights_neko_plugin')!r}")

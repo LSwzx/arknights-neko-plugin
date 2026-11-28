@@ -1,0 +1,239 @@
+"""F. 取消发生在 unpack 阶段（to_thread 在飞）—— C1 唯一可能成立的地方。
+
+手法：用 `ProvisionPorts.extractor` 注入一个**同步慢解压器**，它跑在
+`asyncio.to_thread` → **默认执行器**上（这正是 `asyncio.run` 收尾会 join 的那个）。
+下载用快 fetcher；校验打桩。于是取消点精确落在"解压线程正在写 staging"的时刻。
+
+观测：循环收尾墙钟（含 join 默认执行器）/ shutdown 钩子墙钟 /
+`*.unpacking-*`、`*.old-*` 残留 / state 落点 / last_error 类型 / 下次 bootstrap 能否自愈。
+"""
+from __future__ import annotations
+
+import asyncio
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(r"D:/tmp/neko-verify")
+SRC = Path(r"D:/Copilot_work/neko-plugin")
+WORK = ROOT / "F"
+shutil.rmtree(WORK, ignore_errors=True)
+(WORK / "pkg").mkdir(parents=True)
+DST = WORK / "pkg" / "arknights_neko_plugin"
+shutil.copytree(SRC, DST, ignore=shutil.ignore_patterns(
+    "__pycache__", ".git", ".ruff_cache", ".pytest_cache", "tests", "docs",
+    "_snapshots", "audit-reports"))
+
+sys.path.insert(0, r"D:/neko-sandbox/repo")
+sys.path.insert(0, str(WORK / "pkg"))
+
+import arknights_neko_plugin as pkg_mod                       # noqa: E402
+from arknights_neko_plugin.maa.runtime import (               # noqa: E402
+    EngineState, MaaRuntime, ProvisionPorts,
+)
+
+ENGINE_ROOT = WORK / "data" / "maa"
+CACHE_DIR = WORK / "cache" / "maa"
+T0 = time.monotonic()
+EXTRACT_STARTED = threading.Event()
+EXTRACT_FINISHED = threading.Event()
+SLOW = float(3.0)
+
+print("=" * 78)
+print("F: 取消发生在 unpack 阶段（to_thread 在飞）")
+print(f"插件快照 = {DST}")
+print("=" * 78)
+
+
+def ts() -> str:
+    return f"+{time.monotonic() - T0:6.2f}s"
+
+
+# ---- 快下载（私有执行器）：只落一个假 archive ----
+def fast_fetcher(release, target: Path, on_progress):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    total = 1_000_000
+    for i in range(1, 11):
+        on_progress(total * i // 10, total)
+        time.sleep(0.01)
+    target.write_bytes(b"FAKE-ARCHIVE")
+    return target
+
+
+# ---- 慢解压（默认执行器 / to_thread）：占住 staging 并持续写 ----
+def slow_extractor(archive: Path, target_dir: Path):
+    EXTRACT_STARTED.set()
+    try:
+        target_dir.mkdir(parents=True, exist_ok=False)
+        (target_dir / "resource").mkdir()
+        (target_dir / "MaaCore.dll").write_bytes(b"lib")
+        print(f"  {ts()} [extractor] staging 已建、开始慢解压（{SLOW}s，线程 "
+              f"{threading.current_thread().name}）")
+        # 像真实的 safe_extract 那样：**边解压边持有已打开的输出文件句柄**
+        big = target_dir / "payload.bin"
+        with open(big, "wb") as f:
+            for i in range(6):
+                f.write(b"x" * (4 * 1024 * 1024))
+                f.flush()
+                time.sleep(SLOW / 6)
+        print(f"  {ts()} [extractor] 解压完成")
+        return target_dir
+    finally:
+        EXTRACT_FINISHED.set()
+
+
+_real = MaaRuntime
+
+
+def factory(**kw):
+    kw["engine_root"] = ENGINE_ROOT
+    kw["cache_dir"] = CACHE_DIR
+    kw["data_dir"] = WORK / "data"
+    kw.setdefault("provision_ports", ProvisionPorts(fetcher=fast_fetcher, extractor=slow_extractor))
+    return _real(**kw)
+
+
+pkg_mod.MaaRuntime = factory
+
+
+async def no_verify(self, archive, *, expected_sha256):   # noqa: ARG001
+    return None
+
+
+async def no_load(self):
+    self._set_state(EngineState.UNPACKED)
+    return EngineState.UNPACKED
+
+
+MaaRuntime.verify_archive = no_verify
+MaaRuntime._load_engine = no_load
+
+Cls = pkg_mod.ArknightsNekoCompanion
+
+
+def make_plugin():
+    p = Cls.__new__(Cls)
+    p._runtime = None
+    p._service = None
+    p._config = {}
+    p._last_progress = None
+    p._booted = False
+    p._config_ready = False
+    p._store = pkg_mod._StoreBridge(None)
+    p.data_path = lambda *parts: (WORK / "data").joinpath(*parts) if parts else WORK / "data"
+    p.cache_path = lambda *parts: (WORK / "cache").joinpath(*parts) if parts else WORK / "cache"
+    p.push_message = lambda *a, **k: None
+    p._upload_image = lambda *a, **k: None
+
+    async def _rc():
+        return {}
+    p._read_config = _rc
+    return p
+
+
+def residue(label: str) -> None:
+    print(f"\n[{label}] 磁盘残留")
+    parent = ENGINE_ROOT.parent
+    if parent.is_dir():
+        for p in sorted(parent.iterdir()):
+            if p.is_dir():
+                n = sum(1 for _ in p.rglob("*"))
+                print(f"  {p.relative_to(WORK)}/   dir  ({n} 项)")
+            else:
+                print(f"  {p.relative_to(WORK)}    file {p.stat().st_size}B")
+    else:
+        print("  (引擎父目录不存在)")
+    if CACHE_DIR.is_dir():
+        for p in sorted(CACHE_DIR.iterdir()):
+            print(f"  {p.relative_to(WORK)}    file {p.stat().st_size}B")
+
+
+plugin = make_plugin()
+
+
+async def main_loop():
+    await plugin._on_command_loop_start()
+    rt = plugin._runtime
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 20:
+        if EXTRACT_STARTED.is_set() and rt.state is EngineState.VERIFIED:
+            # 再等一小会，确保解压线程已经写了几个文件
+            await asyncio.sleep(0.6)
+            print(f"  {ts()} 解压进行中（state={rt.state.value}），模拟宿主关停：主协程返回")
+            return
+        await asyncio.sleep(0.02)
+    print(f"  {ts()} !! 20s 内没等到解压阶段，state={rt.state.value}")
+
+
+print(f"\n{ts()} 阶段 1：asyncio.run(命令循环) —— 引导 → 下载 → 校验 → **解压中** 时返回")
+mark = {}
+
+
+async def wrapped():
+    r = await main_loop()
+    mark["ret"] = time.monotonic()
+    return r
+
+
+t_all = time.monotonic()
+asyncio.run(wrapped())
+ret_at = mark.get("ret", t_all)
+done_at = time.monotonic()
+rt = plugin._runtime
+print(f"  asyncio.run 整体 = {(done_at - t_all)*1000:.0f} ms")
+print(f"  其中【循环收尾】= {(done_at - ret_at)*1000:.0f} ms   <-- 关键：是否被 join 解压线程拖住")
+print(f"  解压线程此刻是否仍在跑 = {EXTRACT_STARTED.is_set() and not EXTRACT_FINISHED.is_set()}")
+print(f"  state = {rt.state.value}")
+print(f"  last_error = {type(rt._last_error).__name__ if rt._last_error else None}"
+      f" / {getattr(getattr(rt._last_error, 'kind', None), 'value', None)}")
+print(f"  task.cancelled() = {rt._download_task.cancelled() if rt._download_task else None}")
+residue("阶段 1 循环收尾后")
+
+print(f"\n{ts()} 阶段 2：asyncio.run(on_shutdown()) —— 第三个循环")
+t = time.monotonic()
+hook = {}
+
+
+async def loop_b():
+    try:
+        await plugin.on_shutdown()
+        hook["exc"] = None
+    except BaseException as exc:  # noqa: BLE001
+        hook["exc"] = f"{type(exc).__name__}: {exc}"
+    return time.monotonic() - t
+
+
+el = asyncio.run(loop_b())
+print(f"  on_shutdown 墙钟 = {el*1000:.0f} ms   异常={hook.get('exc')}")
+print(f"  _cancel_unawaited = {rt._cancel_unawaited}")
+print(f"  state = {rt.state.value}   last_error = "
+      f"{type(rt._last_error).__name__ if rt._last_error else None}"
+      f" / {getattr(getattr(rt._last_error, 'kind', None), 'value', None)}")
+print(f"  解压线程是否仍在跑 = {EXTRACT_STARTED.is_set() and not EXTRACT_FINISHED.is_set()}")
+residue("阶段 2 关停后")
+
+# 等解压线程自己跑完，再看它会不会把文件写回已删除的目录
+print(f"\n{ts()} 等解压线程自然结束（最多 10s）...")
+EXTRACT_FINISHED.wait(timeout=10)
+print(f"  {ts()} 解压线程已结束 = {EXTRACT_FINISHED.is_set()}")
+residue("解压线程退出后")
+
+print(f"\n{ts()} 阶段 3：重启自愈 —— 同一目录重新引导")
+plugin2 = make_plugin()
+
+
+async def restart():
+    await plugin2._on_command_loop_start()
+    await asyncio.sleep(1.0)
+    r2 = plugin2._runtime
+    return r2
+
+
+r2 = asyncio.run(restart())
+print(f"  state = {r2.state.value}   progress = {r2.download_progress}")
+print(f"  last_error = {type(r2._last_error).__name__ if r2._last_error else None}"
+      f" / {getattr(getattr(r2._last_error, 'kind', None), 'value', None)}")
+residue("阶段 3 重启 1s 后")
+print("\n完成")

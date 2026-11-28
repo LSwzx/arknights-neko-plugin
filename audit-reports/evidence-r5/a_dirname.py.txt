@@ -1,0 +1,62 @@
+"""A. 目录名 vs plugin.id 校验取证。
+
+直接调用宿主 9292466 的：
+  - plugin.server.application.plugins.project_sources.inspect_source_directory
+  - plugin.core.entry_points.normalize_plugin_entry_point / describe_plugin_entry_directory_mismatch
+  - plugin.server.domain.normalization.is_valid_plugin_id
+对三个不同名字的插件目录副本分别求值，打印异常类型与完整文案。
+"""
+from __future__ import annotations
+
+import sys
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, r"D:/neko-sandbox/repo")
+
+from plugin.core.entry_points import (  # noqa: E402
+    describe_plugin_entry_directory_mismatch,
+    normalize_plugin_entry_point,
+)
+from plugin.server.application.plugins.project_sources import (  # noqa: E402
+    inspect_source_directory,
+)
+from plugin.server.domain.normalization import is_valid_plugin_id  # noqa: E402
+from plugin import settings  # noqa: E402
+
+BASE = Path(r"D:/tmp/neko-verify/A")
+NAMES = ["neko-plugin", "arknights-neko-plugin", "arknights_neko_plugin"]
+
+print("=" * 78)
+print("HOST: D:/neko-sandbox/repo  BUILTIN_PLUGIN_CONFIG_ROOT =",
+      getattr(settings, "BUILTIN_PLUGIN_CONFIG_ROOT", "<missing>"))
+print("PLUGIN_CONFIG_ROOTS =", getattr(settings, "PLUGIN_CONFIG_ROOTS", "<missing>"))
+print("=" * 78)
+
+print("\n-- is_valid_plugin_id('arknights-neko-plugin') ->",
+      is_valid_plugin_id("arknights-neko-plugin"))
+print("-- is_valid_plugin_id('arknights_neko_plugin') ->",
+      is_valid_plugin_id("arknights_neko_plugin"))
+
+for name in NAMES:
+    d = BASE / name
+    print("\n" + "-" * 78)
+    print(f"[inspect_source_directory] dir.name = {name!r}")
+    try:
+        meta = inspect_source_directory(d)
+        print(f"  RESULT  : OK  -> plugin_id={meta.plugin_id!r} entry={meta.entry!r}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  RESULT  : {type(exc).__name__}")
+        print(f"  MESSAGE : {exc}")
+
+    # 独立求值 entry 归一化 + 目录一致性校验（不经 is_valid_plugin_id 的短路）
+    manifest = d / "plugin.toml"
+    raw_entry = "plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion"
+    norm = normalize_plugin_entry_point(
+        raw_entry, config_path=manifest, builtin_plugin_root=settings.BUILTIN_PLUGIN_CONFIG_ROOT
+    )
+    mismatch = describe_plugin_entry_directory_mismatch(norm, config_path=manifest)
+    print(f"  normalize_plugin_entry_point -> {norm!r}")
+    print(f"  describe_plugin_entry_directory_mismatch -> {mismatch!r}" if mismatch else
+          "  describe_plugin_entry_directory_mismatch -> None (no mismatch)")
+print("-" * 78)

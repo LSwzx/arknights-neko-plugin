@@ -15,20 +15,26 @@
 而实际既不是回归、也不是本插件的问题 —— 是入口搞错了（实测 6 failed / 121 passed，
 失败的 6 条全是 Windows 专属或按 POSIX 路径断言）。
 
-所以这里显式只保留 pytest 形状的冒烟用例；两套真用例仍按文档跑：
+所以这里显式只保留 pytest 形状的冒烟用例；三套真用例仍按文档跑：
 
     python tests/test_contract.py     # 110 条
     python tests/test_service.py      # 16 条
+    python tests/test_lifecycle.py    # 14 条（L 组：复刻宿主三次 asyncio.run）
 
-`_mut_*.py` / `_fakelib.py` / `_runner.py` / `_bootstrap.py` 不匹配 `test_*.py`，
-本来就不会被收集，列在这里只是把意图写死，防止将来有人改文件名时踩回去。
+`_mut_*.py` / `_fakelib.py` / `_fakesdk.py` / `_runner.py` / `_bootstrap.py`
+不匹配 `test_*.py`，本来就不会被收集，列在这里只是把意图写死，防止将来有人改
+文件名时踩回去。`test_lifecycle.py` 与上面两套同理：它有自己的一套注册表与
+`--id/--only/--list` 入口，而且 L 组刻意复刻的是**宿主的三个事件循环代际**；
+被 pytest 收进来只会得到一份"看着绿、却绕过了收集期一致性闸门"的假保证。
 """
 
 collect_ignore = [
     "test_contract.py",
     "test_service.py",
+    "test_lifecycle.py",
     "_bootstrap.py",
     "_fakelib.py",
+    "_fakesdk.py",
     "_runner.py",
     "_mut_a.py",
     "_mut_matrix.py",

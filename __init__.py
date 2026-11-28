@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from collections.abc import Mapping
 from pathlib import Path
@@ -56,6 +58,16 @@ TIMEOUT_CAPTURE: Final = 30
 TIMEOUT_RECOGNIZE: Final = 60
 TIMEOUT_RECONNECT: Final = 45
 TIMEOUT_REPAIR: Final = 280
+
+# --- 生命周期预算（秒）---
+# 宿主 per-plugin 优雅关停预算 1.5s（host.py:2410-2423），而**钩子内部没有任何超时**
+# —— 也就是说"钩子跑了多久"直接吃宿主预算。0.9 = cancel_download(0.3) + destroy(0.4)
+# + 余量 0.2。超闸只记 warning 并返回 Ok（钩子永不抛错）。
+SHUTDOWN_BUDGET: Final = 0.9
+CANCEL_GRACE: Final = 0.3
+DESTROY_TIMEOUT: Final = 0.4
+# 配置 IPC 的读超时。startup 钩子里只剩这一件 I/O，冷盘时它决定钩子墙钟。
+CONFIG_DUMP_TIMEOUT: Final = 3.0
 
 # 允许从配置里读的键（白名单：配置是外部输入，不整包透传）。
 # 后两个键（连接配置名 / 连接 extras）由 `CompanionService.handle_reconnect()` 与
@@ -103,43 +115,118 @@ class ArknightsNekoCompanion(NekoPluginBase):
         self._config: dict[str, Any] = {}
         self._store = _StoreBridge(getattr(self, "store", None))
         self._last_progress: int | None = None
+        # 引导闸：只在事件循环线程上写（单写者），所以不需要锁。
+        self._booted = False
+        self._config_ready = False
+        # 最近一次引导失败的**结构化**原因（`类型: 摘要`，不含路径细节）。
+        # 用途只有一个：`arknights_status` 在 service 没起来时仍能说出"卡在哪"，
+        # 而不是回那句"引擎还没准备好" —— 后者把"构造失败"和"还没开始"混为一谈。
+        self._boot_error: str | None = None
 
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
     @lifecycle(id="startup")
     async def on_startup(self, **_: Any) -> Any:
-        """读配置 → 造 runtime/service → ``bootstrap()``（起后台任务后**立即返回**）。
+        """**只读配置**，不构造 runtime/service、不引导。
+
+        为什么把引导从这里挪走：宿主把 ``startup`` 跑在一次性的 ``asyncio.run()`` 里
+        （``host.py:1327``），钩子一返回就取消剩余任务并关循环。原先在这里
+        ``create_task`` 起的下载任务**必然在第一秒被取消**，落 ``absent`` + ``cancelled``。
+        真正的引导点改成 :meth:`_on_command_loop_start`（常驻循环，``host.py:1571-1592``），
+        入口侧再用 :meth:`_ensure_bootstrapped` 兜底（老宿主上钩子不存在时仍然能用）。
 
         **永不抛错**：钩子抛错会被宿主判 ``startup-failed``；所有失败都收敛成
         ``state`` + ``last_error``，由 ``arknights_status`` 呈现。
         """
         try:
-            await self._boot()
+            self._config = await self._read_config()
+            self._config_ready = True
         except Exception:  # noqa: BLE001 - 钩子绝不能把异常交给宿主
-            logger.exception("startup failed; plugin stays degraded")
+            logger.exception("config read failed at startup; plugin stays degraded")
         return Ok(self._startup_data())
+
+    async def _on_command_loop_start(self) -> None:
+        """宿主常驻命令循环启动时被 await（``host.py:1571-1592``，SDK 未公开声明）。
+
+        这是**唯一**能在长命循环里挂东西的官方挂载点（宿主内置插件也在用）。
+        纪律有两条，缺一条就等于把这个钩子变成新的启动超时源：
+
+        * **只 ``create_task`` 后立即 return**：它 await 期间 downlink 还没就绪
+          （``host.py:1585-1592``），耗时会直接拖住整个插件上行；
+        * **永不抛错**：宿主虽然有 ``except``，但异常日志会把"配置/磁盘"类问题
+          伪装成钩子自身故障。
+        """
+        try:
+            await self._boot()
+        except Exception:  # noqa: BLE001 - 钩子抛错只会换一个更差的失败模式
+            logger.exception("boot on command loop failed; plugin stays degraded")
 
     @lifecycle(id="shutdown")
     async def on_shutdown(self, **_: Any) -> Any:
-        """先取消下载（**必须 await**），再销毁实例。顺序不可换。
+        """带**总闸**的关停：``cancel_download(grace=0.3)`` → ``destroy()``，总预算 0.9s。
+
+        顺序不可换（理由见 :meth:`_shutdown_inner`）。外层 ``wait_for`` 是必须的：
+        钩子内部原来没有任何超时，而宿主只有 1.5s 就会 ``terminate()`` —— 超时后宿主
+        杀掉整个进程，比我们自己"放弃等待 + 记一条 warning"要糟得多。
+        """
+        try:
+            await asyncio.wait_for(self._shutdown_inner(), timeout=SHUTDOWN_BUDGET)
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(
+                "on_shutdown exceeded %.2fs budget; returning anyway "
+                "(partial teardown left to daemon threads / process exit)",
+                SHUTDOWN_BUDGET,
+            )
+            # 超闸意味着 `destroy()` 被取消在半路：`AsstStop/AsstDestroy` 可能一条都没发。
+            # 只记日志就返回，等于把 C 线程连同回调留给宿主 `terminate()`。
+            # 这里补一次**不等待**的原生销毁（不占预算、不抛错），保证 handle 至少被
+            # delete 一次、状态落 ABSENT。
+            self._destroy_runtime_nowait()
+        except Exception:  # noqa: BLE001 - shutdown 钩子必须能返回
+            logger.warning("on_shutdown failed", exc_info=True)
+            self._destroy_runtime_nowait()
+        self._service = None
+        self._runtime = None
+        self._booted = False
+        self._config_ready = False
+        return Ok({"state": "stopped"})
+
+    def _destroy_runtime_nowait(self) -> None:
+        """超闸 / 钩子异常时的兜底销毁：**不等待、不抛错、可重复调用**。
+
+        只在 `on_shutdown` 的失败分支调用。正常路径的 `destroy()` 已经在预算内跑完，
+        这里会被 `_teardown_in_progress` 短路；异常路径上它保证 handle 至少被
+        ``delete`` 一次、状态落 `ABSENT`，而不是把 C 线程留给宿主 ``terminate()``。
+        """
+        runtime = self._runtime
+        if runtime is None:
+            return
+        destroy_nowait = getattr(runtime, "destroy_nowait", None)
+        if destroy_nowait is None:      # 只可能出现在测试替身上
+            return
+        try:
+            destroy_nowait()
+        except Exception:  # noqa: BLE001 - 兜底路径本身不能再抛
+            logger.warning("destroy_nowait failed during shutdown", exc_info=True)
+
+    async def _shutdown_inner(self) -> None:
+        """真正的关停序列。**先取消下载并 await 收尾，再销毁实例。**
 
         只 ``cancel()`` 不 ``await`` 的话，``CancelledError`` 会在 ``finally`` 的清理
         还没跑完时被下一次 ``bootstrap`` 覆盖，半包残留 → 下次校验直接 mismatch。
         """
         runtime = self._runtime
-        if runtime is not None:
-            try:
-                await runtime.cancel_download()
-            except Exception:  # noqa: BLE001 - shutdown 钩子必须能返回
-                logger.warning("cancel_download failed during shutdown", exc_info=True)
-            try:
-                await runtime.destroy()      # 契约：destroy() 永不抛错
-            except Exception:  # noqa: BLE001
-                logger.warning("destroy failed during shutdown", exc_info=True)
-        self._service = None
-        self._runtime = None
-        return Ok({"state": "stopped"})
+        if runtime is None:
+            return
+        try:
+            await runtime.cancel_download(grace=CANCEL_GRACE)
+        except Exception:  # noqa: BLE001 - shutdown 钩子必须能返回
+            logger.warning("cancel_download failed during shutdown", exc_info=True)
+        try:
+            await runtime.destroy()      # 契约：destroy() 永不抛错
+        except Exception:  # noqa: BLE001
+            logger.warning("destroy failed during shutdown", exc_info=True)
 
     # ------------------------------------------------------------------
     # 入口 1：截图
@@ -166,7 +253,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         },
     )
     async def arknights_capture(self, save: bool = False, **_: Any) -> Any:
-        service = self._service
+        service = await self._ready_service()
         if service is None:
             return self._no_service()
         return self._reply(await service.handle_capture(save=bool(save)))
@@ -180,10 +267,20 @@ class ArknightsNekoCompanion(NekoPluginBase):
         description="查看引擎七态、下载进度、设备连接与最近一次故障码。**恒成功**（查状态本身不会失败）。",
     )
     async def arknights_status(self, **_: Any) -> Any:
-        service = self._service
-        if service is None:
-            return self._no_service()
-        return self._reply(await service.handle_status())
+        """引擎状态：**恒成功**，即使 service 根本没起来。
+
+        为什么不能走 `_no_service()`：这个入口是用户/模型唯一能"看见卡在哪"的地方，
+        回一句"引擎还没准备好"等于把原因藏起来。service 缺失时改为直接读 runtime 的
+        状态快照（`state` / `last_error`）并附上 `boot_error` —— 构造失败与"还没开始"
+        在 data 里必须可区分。
+        """
+        service = await self._ready_service()
+        if service is not None:
+            return self._reply(await service.handle_status())
+        data = dict(self._startup_data())
+        data["service_ready"] = False
+        data["boot_error"] = self._boot_error
+        return Ok(data)
 
     # ------------------------------------------------------------------
     # 入口 3：关卡分析
@@ -208,7 +305,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         },
     )
     async def arknights_analyze_stage(self, stage: str = "", concern: str = "", **_: Any) -> Any:
-        service = self._service
+        service = await self._ready_service()
         if service is None:
             return self._no_service()
         return self._reply(await service.handle_analyze_stage(stage=stage, concern=concern))
@@ -246,7 +343,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         layer: int | None = None,
         **_: Any,
     ) -> Any:
-        service = self._service
+        service = await self._ready_service()
         if service is None:
             return self._no_service()
         return self._reply(await service.handle_roguelike_advice(
@@ -265,7 +362,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         description="汇总已缓存的干员 / 仓库 / 最近关卡。读失败一律回落 null，不报错。",
     )
     async def arknights_memory(self, **_: Any) -> Any:
-        service = self._service
+        service = await self._ready_service()
         if service is None:
             return self._no_service()
         return self._reply(await service.handle_memory())
@@ -280,7 +377,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         description="按配置里的 adb_address 重连设备。地址为空会明确说「没去连」，绝不回落 5555。",
     )
     async def arknights_reconnect(self, **_: Any) -> Any:
-        service = self._service
+        service = await self._ready_service()
         if service is None:
             return self._no_service()
         return self._reply(await service.handle_reconnect())
@@ -296,7 +393,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         "只 kick 一次并回报快照，进度由后台任务上报。",
     )
     async def arknights_engine_repair(self, clean: bool = False, **_: Any) -> Any:
-        service = self._service
+        service = await self._ready_service()
         if service is None:
             return self._no_service()
         return self._reply(await service.handle_engine_repair(clean=bool(clean)))
@@ -316,12 +413,70 @@ class ArknightsNekoCompanion(NekoPluginBase):
         return Err(SdkError(text))
 
     def _no_service(self) -> Any:
-        """服务层没起来的兜底（startup 极早期失败时）。**只有这一句文案**。"""
+        """服务层没起来的兜底（引导极早期失败时）。**只有这一句文案**。"""
         return Err(SdkError("引擎还没准备好喵，先调一次 arknights_status 看看卡在哪。"))
 
+    async def _ready_service(self) -> CompanionService | None:
+        """取 service；还没有就先兜底引导一次。
+
+        存在理由：``_on_command_loop_start`` 是宿主**内部**约定（``getattr`` 取，SDK 未
+        公开声明）。它若哪天被改名，引导就永远不会发生 —— 用户看到的是"插件装了但什么
+        都不做"。这条兜底保证"钩子没了也能用"，代价只是第一个入口慢一次
+        （``_boot`` 只构造对象 + ``create_task``，不等下载）。
+        """
+        if self._service is None:
+            await self._ensure_bootstrapped()
+        return self._service
+
+    async def _ensure_bootstrapped(self) -> None:
+        """兜底入口：**只在还没构造过 runtime 时**引导一次。异常不外抛。"""
+        if self._runtime is not None or self._booted:
+            return
+        try:
+            await self._boot()
+        except Exception:  # noqa: BLE001 - 入口侧兜底不许把接线故障变成业务失败
+            logger.exception("lazy boot failed; entries keep returning no-service")
+
     async def _boot(self) -> None:
-        """构造 runtime / service 并起引导。异常在调用方（on_startup）里被收敛。"""
-        self._config = await self._read_config()
+        """一次引导的**闸门**：成功才关闸，失败必须回退，绝不允许"静默死"。
+
+        `_booted` 必须在第一个 await 之前置位（否则两个协程会各自构造一个 runtime，
+        各持一把 `asyncio.Lock`），但"置位后构造失败"如果不回退，就会把一次偶发失败
+        （`data_path()` 抛 OSError、`CompanionService` 构造抛异常、配置读 IPC 抖动）
+        固化成"永远不再重试" —— 之后每个入口都只说"引擎还没准备好"，连原因都不再产生。
+        所以闸的写法是：**先关、失败再开**，而不是"关了就不管"。
+
+        引导成功后的形态见 :meth:`_boot_steps`。
+        """
+        if self._booted:
+            return
+        self._booted = True
+        try:
+            await self._boot_steps()
+            self._boot_error = None
+        except BaseException as exc:
+            # 连带清掉半成品：只回退闸门而留着 `_runtime`，`_ensure_bootstrapped`
+            # 的前置判断（runtime is not None）会直接返回，失败依旧被固化。
+            self._runtime = None
+            self._service = None
+            self._booted = False
+            # 只留类型 + 摘要（截断），不写绝对路径：这个字段会进 status 的 data。
+            self._boot_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+            raise
+
+    async def _boot_steps(self) -> None:
+        """构造 runtime / service，然后**起驱动协程就返回**（绝不等下载）。
+
+        只由 :meth:`_boot` 调用；闸与失败回退都在那里，这里只做正向构造。
+
+        ``asyncio.Lock`` 的循环归属（``maa/runtime.py`` 的 ``_connect_lock``）：它在
+        **这里**出生，而这里要么是常驻命令循环（钩子）、要么是入口所在的同一个循环，
+        所以锁与使用者同循环 —— 这正是必须离开 startup 的一次性循环的原因。
+        """
+        if not self._config_ready:
+            # startup 正常路径已经读过；走到这里说明钩子/startup 顺序异常（老宿主）。
+            self._config = await self._read_config()
+            self._config_ready = True
 
         data_dir = Path(self.data_path())
         engine_root = Path(self.data_path("maa"))     # 唯一权威位置（不探测别处）
@@ -334,29 +489,78 @@ class ArknightsNekoCompanion(NekoPluginBase):
             cache_dir=cache_dir,
             release=KNOWN_RELEASES.get(platform_key()),   # 不支持的平台为 None → PlatformUnsupported
             progress_sink=self._on_progress,
+            destroy_timeout=DESTROY_TIMEOUT,          # 关停预算 0.4s（宿主只有 1.5s）
+            cancel_grace=CANCEL_GRACE,                # 取消下载时等 worker 收尾的宽限
         )
         self._runtime = runtime
-        self._service = CompanionService(
-            runtime=runtime,
-            logic=CompanionLogic(),
-            push=self.push_message,                   # 同步可调用对象，service 不 await 它
-            cache_dir=cache_dir,
-            data_dir=data_dir,
-            engine_root=engine_root,
-            upload_image=self._upload_image,
-            store_get=self._store.get,
-            config_get=lambda: self._config,
-            verbose_diagnostics=bool(self._config.get("verbose_diagnostics", False)),
-            max_inline_image_bytes=_inline_limit_bytes(self._config),
-        )
-
         try:
-            await runtime.bootstrap()                 # 起后台任务后立即返回，绝不等下载
-        except EngineError as exc:
-            logger.warning("bootstrap failed: %s", exc)
-            return
-        if _state_value(runtime) == "loaded":
-            await self._connect_quietly(runtime)
+            self._service = CompanionService(
+                runtime=runtime,
+                logic=CompanionLogic(),
+                push=self.push_message,                   # 同步可调用对象，service 不 await 它
+                cache_dir=cache_dir,
+                data_dir=data_dir,
+                engine_root=engine_root,
+                upload_image=self._upload_image,
+                store_get=self._store.get,
+                config_get=lambda: self._config,
+                verbose_diagnostics=bool(self._config.get("verbose_diagnostics", False)),
+                max_inline_image_bytes=_inline_limit_bytes(self._config),
+            )
+        except BaseException:
+            # 半成品必须拆掉再回退闸门：只回退 `_booted` 而留着 `_runtime`，
+            # `_ensure_bootstrapped` 的前置判断（runtime is not None）会直接返回，
+            # 于是"构造失败"依然被固化成"永不重试"。
+            self._runtime = None
+            self._booted = False
+            raise
+        # 只起不 await：``bootstrap()`` 起完后台下载任务就返回，但**下载完成之后**
+        # 还要 auto-connect，那是另一个可能要跑几分钟的等待，同样不能压在这里。
+        asyncio.create_task(self._bootstrap_and_connect(), name="arknights-bootstrap")
+        # 让步**一次**，让驱动协程跑到它的第一个挂起点：``bootstrap()`` 在"缺引擎"这条
+        # 路上是同步的（起完 ``create_task`` 就返回 ``DOWNLOADING``），所以这一让之后
+        # ``download_task`` 已经真实存在、并且**属于当前循环**。
+        # 为什么值得这一次让步：只 ``create_task`` 的话，钩子返回时我们只是"把任务排进了
+        # 队列"，``download_task`` 仍是 ``None``、状态仍是 ``absent`` —— 引导是否真的开始
+        # 了在外部**不可观测**，而这正是上一轮"启动看着成功、下载其实从没发生"的形态。
+        # 墙钟代价是一次循环让步（微秒级），远低于钩子 0.2s 的纪律。
+        await asyncio.sleep(0)
+
+    async def _bootstrap_and_connect(self) -> None:
+        """驱动协程：``bootstrap()`` → **跟随**下载任务 → 完成后静默连接。
+
+        三条必须遵守的协议（否则会和 ``arknights_engine_repair`` 打架）：
+
+        1. **只观测，从不 cancel、从不 force**：``cancel_download`` / ``bootstrap(force=True)``
+           只属于 repair 路径；
+        2. 用 ``asyncio.wait`` 而不是 ``await task``：repair 会 ``task.cancel()``，直接
+           ``await`` 会把 ``CancelledError`` 抛进本协程，表现成"插件自己取消自己"；
+        3. 全方法吞异常只记日志：本协程没有 await 它的调用方，漏一个异常就是一条
+           ``Task exception was never retrieved``，而那时插件看着"什么也没发生"。
+        """
+        try:
+            runtime = self._runtime
+            if runtime is None:
+                return
+            await runtime.bootstrap()                 # 起后台任务后立即返回
+            while True:
+                task = runtime.download_task
+                if task is None:
+                    break
+                await asyncio.wait({task})            # 只观测，不传递取消
+                if task.done() and not task.cancelled():
+                    # 消费一次结果/异常，避免后台任务的异常变成 "never retrieved"。
+                    with contextlib.suppress(BaseException):
+                        task.exception()
+                if runtime.download_task is task:
+                    break
+            if _state_value(runtime) in ("loaded", "ready"):
+                await self._connect_quietly(runtime)
+        except asyncio.CancelledError:
+            # 宿主关关停时会取消这个任务：安静退出，不给关停路径添噪。
+            raise
+        except Exception:  # noqa: BLE001 - 驱动协程不许把异常留给 GC
+            logger.warning("bootstrap driver failed", exc_info=True)
 
     async def _connect_quietly(self, runtime: MaaRuntime) -> None:
         """启动期连接：失败只记日志（``state`` 留在 ``loaded``，不是 ``failed``）。
@@ -382,9 +586,13 @@ class ArknightsNekoCompanion(NekoPluginBase):
             logger.info("startup connect not established: %s", exc)
 
     async def _read_config(self) -> dict[str, Any]:
-        """读配置。业务段可能是 ``[arknights]``，也可能平铺；两种都认，只取白名单键。"""
+        """读配置。业务段可能是 ``[arknights]``，也可能平铺；两种都认，只取白名单键。
+
+        ``dump()`` 显式传 ``timeout=3.0``：它是 startup 钩子里**唯一**的 I/O，宿主那边
+        等的是"钩子结果"而不是"配置回来没有"，所以这条超时就是钩子墙钟的上限。
+        """
         try:
-            dumped = await self.config.dump()
+            dumped = await self.config.dump(timeout=CONFIG_DUMP_TIMEOUT)
         except Exception:  # noqa: BLE001 - 配置 IPC 抖动不该连坐整个插件启动
             logger.warning("config.dump() failed; using defaults", exc_info=True)
             return {}
@@ -427,6 +635,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
             "engine_root": engine_root,
             "service_ready": self._service is not None,
             "config_keys": sorted(self._config),
+            "boot_error": self._boot_error,
         }
 
 

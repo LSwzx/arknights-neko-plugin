@@ -1,0 +1,92 @@
+"""C2. 安装后 auto_start 到底由谁决定：manifest 还是打包 profile？
+
+用宿主真实的注册表解析入口 plugin.core.registry._parse_single_plugin_config
+对三种 plugin.toml 求 auto_start：
+
+  M1 本仓库原样 plugin.toml（含 [plugin_runtime] auto_start = true）—— 安装包里就是这份
+  M2 删掉 [plugin_runtime] 段的 plugin.toml —— 模拟"只剩打包 profile 兜底"
+  M3 删掉 [plugin_runtime] 段后，再把 profile 里的 [plugin.<id>] auto_start 合进来（不做，
+     因为宿主运行时不读 package profiles —— 只打印证据）
+"""
+from __future__ import annotations
+
+import logging
+import shutil
+import sys
+import tomllib
+from pathlib import Path
+
+sys.path.insert(0, r"D:/neko-sandbox/repo")
+
+from plugin.core import registry  # noqa: E402
+
+SRC = Path(r"D:/Copilot_work/neko-plugin")
+BASE = Path(r"D:/tmp/neko-verify/C2")
+shutil.rmtree(BASE, ignore_errors=True)
+
+logger = logging.getLogger("c2")
+logging.basicConfig(level=logging.WARNING)
+
+
+def stage(tag: str, toml_text: str) -> Path:
+    d = BASE / tag / "arknights_neko_plugin"
+    d.mkdir(parents=True)
+    (d / "plugin.toml").write_text(toml_text, encoding="utf-8")
+    shutil.copy2(SRC / "__init__.py", d / "__init__.py")
+    for sub in ("maa", "companion"):
+        shutil.copytree(SRC / sub, d / sub, ignore=shutil.ignore_patterns("__pycache__"))
+    return d
+
+
+original = (SRC / "plugin.toml").read_text(encoding="utf-8")
+parsed = tomllib.loads(original)
+print("=" * 78)
+print("本仓库 plugin.toml 里的 [plugin_runtime] =", parsed.get("plugin_runtime"))
+print("=" * 78)
+
+# M2：删掉 [plugin_runtime] 段（整段移除，直到下一个顶层段）
+lines = original.splitlines()
+out, skipping = [], False
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("[") and not stripped.startswith("[plugin.") is None:
+        pass
+    if stripped == "[plugin_runtime]":
+        skipping = True
+        continue
+    if skipping:
+        if stripped.startswith("[") and stripped.endswith("]") and "=" not in stripped:
+            skipping = False
+        else:
+            continue
+    out.append(line)
+no_runtime = "\n".join(out) + "\n"
+assert "[plugin_runtime]" not in no_runtime, "M2 构造失败"
+assert "[arknights]" in no_runtime
+
+for tag, text in (("M1_manifest_as_shipped", original), ("M2_plugin_runtime_removed", no_runtime)):
+    for overlays in (False, True):
+        # apply_user_overlays=False = "只看 manifest 自身"（打包/预检口径）
+        # apply_user_overlays=True  = 运行时口径（会叠加用户偏好与 config profile）
+        d = stage(f"{tag}_{'overlay' if overlays else 'no_overlay'}", text)
+        ctx = registry._parse_single_plugin_config(
+            d / "plugin.toml", set(), logger, apply_user_overlays=overlays
+        )
+        print(f"\n[{tag}]  apply_user_overlays={overlays}")
+        if ctx is None:
+            print("  _parse_single_plugin_config -> None（插件被判为不可加载）")
+            continue
+        print(f"  ctx.pid        = {ctx.pid!r}")
+        print(f"  ctx.enabled    = {getattr(ctx, 'enabled', None)!r}")
+        print(f"  ctx.auto_start = {getattr(ctx, 'auto_start', None)!r}   <-- 决定是否随宿主自启")
+        print(f"  ctx.entry      = {getattr(ctx, 'entry', None)!r}")
+
+print("\n" + "=" * 78)
+print("打包 profile 是否被运行时读取（grep 证据）")
+print("=" * 78)
+print("  plugin/server/application/plugins/installation_transactions/uninstall.py:875")
+print("      # Package profiles are legacy export artifacts, not runtime state.")
+print("  USER_PACKAGE_PROFILES_ROOT 的消费方（非测试）：")
+print("      plugin/server/application/plugin_cli/paths.py:37   (CLI 路径透传)")
+print("      plugin/server/application/plugins/layout_migration.py:594 (目录迁移)")
+print("      -> 无运行时 auto_start 解析路径")

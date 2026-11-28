@@ -11,9 +11,10 @@ permissions:
 
 jobs:
   contract-tests:
-    name: 本仓库零依赖测试（contract + service）
+    name: 本仓库零依赖测试（contract + service + lifecycle）
     runs-on: windows-latest
-    # 两套用例本机合计约 15s；给 20 分钟是为了"卡住时变红，而不是挂满 6 小时"。
+    # 本机实测：contract+service 约 15s，lifecycle 约 2.3s，smoke <1s；
+    # 给 20 分钟是为了"卡住时变红，而不是挂满 6 小时"。
     timeout-minutes: 20
     env:
       # windows-latest 的默认 stdout 编码是 cp1252，用例名与失败信息是中文，
@@ -43,3 +44,9 @@ jobs:
 
       - name: 服务层测试 tests/test_service.py
         run: python tests/test_service.py
+
+      - name: 生命周期测试 tests/test_lifecycle.py
+        # L 组：宿主生命周期用例（startup 只读配置 / 常驻循环引导 / shutdown 总闸）。
+        # 退出码语义与上面两个 step 相同（tests/_runner.py）：
+        # 0 全绿 / 1 有失败 / 2 收集期不一致 / 3 有未实现或被阻塞。
+        run: python tests/test_lifecycle.py

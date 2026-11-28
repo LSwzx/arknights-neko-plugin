@@ -2153,12 +2153,23 @@ sequenceDiagram
 
 ### 5.3 `on_startup` / `on_shutdown` 的边界
 
-- `on_startup`：读配置 → 构造 runtime（注入 `data_path`/`cache_path`/`progress_sink=report_status`）→
-  `await runtime.bootstrap()`（**起后台任务后立即返回**，不等待下载）→ 若 state 已到 `LOADED` 则
-  `await runtime.connect()` → 组装 service → `return Ok({...})`。
-  **不 push 图片**：[FACT] `ctx.images.upload()` 在 lifecycle handler 里不可用。文本 `push_message` 未被文档禁止，但本设计**启动期一律不 push**，改为 `pending_notice` 由下一次 entry 或 `@timer_interval` 补发。[INFERENCE]
-- `on_shutdown`：`await runtime.cancel_download()`（**必须 await**，否则 `.part` 清理会丢）→ `await runtime.destroy()`（永不抛）→ `return Ok({"state": "stopped"})`。
+- **`on_startup` 只读配置**：`await self._read_config()`（`config.dump(timeout=3.0)`）→ `return Ok({...})`。
+  **不构造 runtime/service、不 `bootstrap()`、不 `connect()`。**
+  原因是宿主的 startup 跑在一次性的 `asyncio.run()` 里（宿主 `host.py:1327`）：钩子一返回就取消
+  剩余任务并关循环，`asyncio.run` 收尾还会 join 默认执行器线程 —— 在这里起的下载任务必然死掉，
+  而且"立即返回"也可能是假的。
+- **引导在 `_on_command_loop_start`**（宿主常驻命令循环启动时 `getattr` 取并 await，`host.py:1571-1592`；
+  SDK 未公开声明）：构造 runtime + service → `create_task(_bootstrap_and_connect())` → 让出一次 → 返回。
+  钩子**不得** await 下载 / 装载 / 连接；钩子缺失时由入口的 `_ensure_bootstrapped()` 兜底
+  （代价：第一个入口前不预下载）。
+- **自动连接在驱动协程里**：`await bootstrap()` → 用 `asyncio.wait({task})` **只观测**下载任务
+  （不 `await task`，否则 repair 的 `cancel()` 会传进驱动协程）→ 结束后若 `loaded/ready` 则
+  `_connect_quietly()`（`force=False`）。
+- **`on_shutdown`**：`cancel_download(grace=0.3)` → `destroy()`，外层 `wait_for(..., 0.9)` 总闸
+  （宿主只有 1.5s，且钩子内部无超时）。超闸或异常时走 `destroy_nowait()`：不等待地把
+  `Stop→Destroy` 丢给 daemon 线程、状态落 `ABSENT`，而不是把 C 线程留给宿主 `terminate()`。
   顺序不可换：先取消下载再销毁实例，否则后台任务可能在半销毁的 wrapper 上继续调 C。
+  **不 push 图片**：[FACT] `ctx.images.upload()` 在 lifecycle handler 里不可用。
 
 ---
 

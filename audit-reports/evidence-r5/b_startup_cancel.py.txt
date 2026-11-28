@@ -1,0 +1,242 @@
+"""B. startup 钩子返回后后台下载任务被取消 —— 最小可运行复现。
+
+复刻宿主 plugin/core/host.py:1327 的调用语义：
+
+    with ctx._handler_scope("lifecycle.startup"):
+        asyncio.run(_run_with_model_client_cleanup(ctx, _run_with_downlink(startup_fn())))
+
+其中 `startup_fn()` 就是真实插件的 `ArknightsNekoCompanion.on_startup`。
+`ctx._handler_scope` / `_run_with_model_client_cleanup` / `_run_with_downlink`
+都不改变事件循环的生命周期（前两者是 contextmanager 与 try/finally），
+所以能影响"任务是否被取消"的只有 `asyncio.run()` 本身。
+
+对照实验（CONTROL）：同一个 on_startup，但把 5 秒等待放在**同一个** loop 里，
+证明下载任务本身能跑完 —— 即差别只来自 loop 何时关闭。
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+ROOT = Path(r"D:/tmp/neko-verify")
+RUN_TAG = sys.argv[1] if len(sys.argv) > 1 else "trigger"
+WORK = ROOT / "B" / RUN_TAG
+import shutil
+shutil.rmtree(WORK, ignore_errors=True)
+WORK.mkdir(parents=True, exist_ok=True)
+
+sys.path.insert(0, r"D:/neko-sandbox/repo")
+sys.path.insert(0, r"D:/tmp/neko-verify/A")          # 内含 arknights_neko_plugin 包副本
+
+import arknights_neko_plugin as pkg_mod                      # noqa: E402
+from arknights_neko_plugin.maa import runtime as rt_mod      # noqa: E402
+from arknights_neko_plugin.maa.provision import KNOWN_RELEASES, platform_key  # noqa: E402
+from arknights_neko_plugin.maa.errors import EngineError     # noqa: E402
+from arknights_neko_plugin.maa.runtime import EngineState, MaaRuntime  # noqa: E402
+
+ENGINE_ROOT = WORK / "data" / "maa"
+CACHE_DIR = WORK / "cache" / "maa"
+MARKER = WORK / "fetch_completed.marker"     # 假下载"真的跑到了第 3 秒"的证据
+
+print("=" * 78)
+print(f"MODE = {RUN_TAG}")
+print("platform_key() =", platform_key(), " release =",
+      (KNOWN_RELEASES.get(platform_key()).version if KNOWN_RELEASES.get(platform_key()) else None))
+print("WORK =", WORK)
+print("=" * 78)
+
+# ---------------------------------------------------------------------------
+# 假实现：只替换"网络下载"这一段。它是唯一被 patch 的、与取消语义有关的东西。
+# ---------------------------------------------------------------------------
+_orig_fetch = MaaRuntime._fetch
+
+
+async def fake_fetch(self, release, archive: Path) -> None:
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    part = archive.with_name(archive.name + ".part")
+    part.write_bytes(b"PARTIAL-DOWNLOAD-0")
+    print(f"  [fake_fetch] .part 已落盘 {part.name}，开始 sleep 3s @ "
+          f"+{time.monotonic() - T0:.2f}s")
+    try:
+        await asyncio.sleep(3.0)
+    except asyncio.CancelledError:
+        print(f"  [fake_fetch] 在 sleep 中被 CancelledError 打断 @ +{time.monotonic() - T0:.2f}s")
+        raise
+    part.write_bytes(b"FULL-DOWNLOAD")
+    os.replace(part, archive)
+    MARKER.write_text("fetch finished\n", encoding="utf-8")
+    print(f"  [fake_fetch] 下载完成并写标记文件 @ +{time.monotonic() - T0:.2f}s")
+    return archive
+
+
+async def fake_verify(self, archive, *, expected_sha256):   # noqa: ARG001
+    return None
+
+
+async def fake_unpack(self, archive, *, target_dir, release=None):   # noqa: ARG001
+    target_dir.mkdir(parents=True, exist_ok=False)
+    (target_dir / "resource").mkdir()
+    lib = target_dir / "fastdeploy" / "bin"
+    lib.mkdir(parents=True)
+    f = lib / "MaaCore.dll"
+    f.write_bytes(b"stub")
+
+    class _R:
+        core_lib = f
+    return _R()
+
+
+async def fake_load(self):
+    self._set_state(EngineState.UNPACKED)
+    return EngineState.UNPACKED
+
+
+MaaRuntime._fetch = fake_fetch
+MaaRuntime.verify_archive = fake_verify
+MaaRuntime.unpack = fake_unpack
+MaaRuntime._load_engine = fake_load
+
+# ---------------------------------------------------------------------------
+# 造插件实例：用 stub ctx 的等价物，绕开真实 NekoPluginBase.__init__ 的宿主 IPC。
+# 只注入 _boot() 里用到的那几个宿主 API。
+# ---------------------------------------------------------------------------
+Cls = pkg_mod.ArknightsNekoCompanion
+plugin = Cls.__new__(Cls)
+plugin._runtime = None
+plugin._service = None
+plugin._config = {}
+plugin._last_progress = None
+plugin._store = pkg_mod._StoreBridge(None)
+plugin.data_path = lambda *parts: ENGINE_ROOT.joinpath(*parts) if parts else ENGINE_ROOT
+plugin.cache_path = lambda *parts: CACHE_DIR.joinpath(*parts) if parts else CACHE_DIR
+plugin.push_message = lambda *a, **k: None
+plugin._upload_image = lambda *a, **k: None
+
+
+async def fake_read_config():
+    return {}
+
+
+plugin._read_config = fake_read_config
+
+# 让 _boot 构造的 MaaRuntime 用可控目录（与真实 _boot 的唯一差别：路径根）
+_orig_boot_runtime = MaaRuntime
+
+
+def _patched_runtime(**kw):
+    kw["engine_root"] = ENGINE_ROOT
+    kw["cache_dir"] = CACHE_DIR
+    return _orig_boot_runtime(**kw)
+
+
+pkg_mod.MaaRuntime = _patched_runtime
+
+T0 = time.monotonic()
+
+
+def snapshot(label: str) -> None:
+    r = plugin._runtime
+    task = getattr(r, "_download_task", None) if r is not None else None
+    le = getattr(r, "_last_error", None) if r is not None else None
+    kind = getattr(getattr(le, "kind", None), "value", None) if le is not None else None
+    archive = r._archive_path() if r is not None else None
+    part = archive.with_name(archive.name + ".part") if archive is not None else None
+    print(f"\n[{label}]  +{time.monotonic() - T0:.2f}s after process start")
+    print(f"  runtime.state          = {getattr(getattr(r, 'state', None), 'value', None)}")
+    print(f"  runtime.progress       = {getattr(r, '_progress', None)}")
+    print(f"  last_error             = {type(le).__name__ if le else None}"
+          f" / kind={kind}")
+    if le is not None:
+        print(f"  last_error.detail      = {getattr(le, 'detail', None)!r}")
+    print(f"  download_task          = {task!r}")
+    if task is not None:
+        print(f"  task.done()={task.done()} task.cancelled()={task.cancelled()}")
+    print(f"  marker_file_exists     = {MARKER.is_file()}")
+    print(f"  .part_exists           = {(part.is_file() if part is not None else None)}")
+    print(f"  archive_exists         = {(archive.is_file() if archive is not None else None)}")
+    print(f"  engine_root_exists     = {ENGINE_ROOT.is_dir()}")
+
+
+# --- 宿主侧包装（与 host.py 同构；见文件头说明） ---------------------------
+try:
+    from plugin.core.host import _run_with_model_client_cleanup as _host_cleanup
+except Exception as exc:  # noqa: BLE001
+    print(f"[warn] 未能 import host._run_with_model_client_cleanup（{type(exc).__name__}: {exc}）;"
+          " 用 pass-through 等价物")
+    _host_cleanup = None
+
+
+async def _pass_through(awaitable):
+    return await awaitable
+
+
+async def _run_with_downlink(awaitable):
+    return await awaitable
+
+
+if _host_cleanup is None:
+    async def run_startup_like_host():
+        return await _run_with_downlink(plugin.on_startup())
+else:
+    class _Ctx:
+        def _handler_scope(self, _name):
+            import contextlib
+            return contextlib.nullcontext()
+
+    async def run_startup_like_host():
+        return await _host_cleanup(_Ctx(), _run_with_downlink(plugin.on_startup()))
+
+
+async def control_main():
+    """CONTROL：同一个 on_startup，但等待发生在同一个 loop 内。"""
+    result = await _run_with_downlink(plugin.on_startup())
+    snapshot("on_startup 刚返回（loop 仍活着）")
+    await asyncio.sleep(0.5)
+    snapshot("返回后 0.5s（loop 仍活着）")
+    await asyncio.sleep(2.5)
+    snapshot("返回后 3.0s（loop 仍活着）")
+    await asyncio.sleep(2.0)
+    snapshot("返回后 5.0s（loop 仍活着）")
+    return result
+
+
+print("\n>>> 执行 asyncio.run(<startup 包装>) —— 与 host.py:1327 同构")
+try:
+    result = asyncio.run(run_startup_like_host())
+    print(f">>> asyncio.run() 已返回 @ +{time.monotonic() - T0:.2f}s，返回值 = {result!r}")
+except Exception:
+    print(">>> asyncio.run() 抛错：")
+    traceback.print_exc()
+
+snapshot("asyncio.run 刚返回（loop 已关闭）")
+for delay, label in ((0.5, "返回后 0.5s"), (2.5, "返回后 3.0s"), (2.0, "返回后 5.0s")):
+    time.sleep(delay)
+    snapshot(label)
+
+if RUN_TAG == "control":
+    print("\n>>> CONTROL：改在同一 loop 内等待，验证假下载本身能跑完")
+    plugin2 = Cls.__new__(Cls)
+    plugin2._runtime = None
+    plugin2._service = None
+    plugin2._config = {}
+    plugin2._last_progress = None
+    plugin2._store = pkg_mod._StoreBridge(None)
+    plugin2.data_path = plugin.data_path
+    plugin2.cache_path = plugin.cache_path
+    plugin2.push_message = plugin.push_message
+    plugin2._upload_image = plugin._upload_image
+    plugin2._read_config = fake_read_config
+    plugin = plugin2
+    MARKER.unlink(missing_ok=True)
+    T0 = time.monotonic()
+    asyncio.run(control_main())
+
+print("\n" + "=" * 78)
+print("最终目录树:")
+for p in sorted(WORK.rglob("*")):
+    print("  ", p.relative_to(WORK), "(file)" if p.is_file() else "(dir)")
+print("=" * 78)
