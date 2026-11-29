@@ -32,6 +32,9 @@ L 组要测的恰恰是**那个文件**（`on_startup` / `_on_command_loop_start
 * ``FakeConfig.dump`` 是**纯关键字** ``timeout=5.0``（照 ``shared/core/config.py:177``）：
   如果有人写成位置传参，这里会 ``TypeError``，而那个 TypeError 会被 ``_read_config``
   的 ``except`` 吞成"配置为空"—— L02 的 `config.calls == 1` 就是为这条准备的。
+* ``FakeImages.upload`` 也是**纯关键字** ``mime=None, timeout=3.0``（照
+  ``sdk/shared/core/images.py``）：位置传参会 ``TypeError``，并被 ``_try_upload`` 吞成
+  "上传失败" → 静默落盘。这里是**故意**与真身同形（见 :class:`FakeImages`）。
 * ``push_message`` 返回 ``{"submitted": True}``：真身是
   ``PushMessageSubmitted = TypedDict{"submitted": Literal[True]}``（同步返回，不 await）。
 * ``data_path`` / ``cache_path`` 返回 ``Path``（照真身 base.py），不是 str。
@@ -209,15 +212,49 @@ class FakeConfig:
 
 
 class FakeImages:
-    """``ctx.images.upload``：只记录调用（``_upload_image`` 的唯一依赖）。"""
+    """``ctx.images.upload``：**照真宿主签名**收紧，并记录"有没有人位置传参"。
+
+    真宿主（``plugin/sdk/shared/core/images.py``）::
+
+        async def upload(self, data: bytes, *, mime: str | None = None, timeout: float = 3.0)
+
+    ``mime`` / ``timeout`` 都是 **keyword-only**，默认 mime 是 ``None``（不是 "image/png"）。
+
+    为什么要收紧（A1898 复审原话，[FACT]）：``__init__._upload_image`` 若退回
+    ``await ctx.images.upload(data, mime)``，真宿主抛 ``TypeError`` → 被
+    ``service._try_upload`` 的 ``except Exception`` 吞成"上传失败" → **每次大图都静默
+    落盘**，文案永远"我先存到缓存目录了喵"。而只要假实现接受位置传参，**经 FakeCtx 的
+    用例一条都不会红** —— 比真实现宽松的假实现，等于把 bug 藏起来。
+
+    ``positional_extra`` 记下"谁试图多传位置参数"这件事：不记录而让 Python 直接抛
+    ``TypeError`` 也能红，但红的时候没人知道**传了几个**、传的是什么。记录 + 抛错 =
+    既有诊断，又与真宿主同一种失败形态（TypeError 仍会被 `_try_upload` 吞成降级）。
+    """
 
     def __init__(self) -> None:
-        self.calls: list[tuple[int, str]] = []
+        self.calls: list[tuple[int, str | None]] = []
+        self.timeouts: list[float] = []
+        self.positional_extra: list[tuple[Any, ...]] = []
 
-    async def upload(self, data: bytes, mime: str = "image/png") -> dict[str, Any]:
+    async def upload(
+        self,
+        data: bytes,
+        *extra: Any,
+        mime: str | None = None,
+        timeout: float = 3.0,
+    ) -> dict[str, Any]:
+        if extra:
+            self.positional_extra.append(extra)
+            raise TypeError(
+                "images.upload() 只接受 data 一个位置参数："
+                "`mime` / `timeout` 是 keyword-only（真宿主签名 "
+                "`upload(data, *, mime=None, timeout=3.0)`）。"
+                f"本次多传了 {len(extra)} 个位置参数 {extra!r} —— 真宿主在这里同样是 TypeError"
+            )
         payload = bytes(data)
         self.calls.append((len(payload), mime))
-        return {"type": "image", "mime": mime, "bytes": len(payload)}
+        self.timeouts.append(timeout)
+        return {"type": "image", "mime": mime or "image/png", "bytes": len(payload)}
 
 
 class FakeCtx:

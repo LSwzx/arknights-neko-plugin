@@ -53,9 +53,26 @@ timeout = 30
 startup_failure = "warn"
 
 # ---------------------------------------------------------------------------
+# 权限声明。词表见宿主 plugin/sdk/shared/permissions/catalog.py（上游 350ac324）。
+# 现状：宿主两道执行开关 REFUSES_CALLS / REFUSES_SYSTEM_USES 都还是 False，
+# 声明今天不拦截任何调用；它的用处是 neko-plugin check / 市场 CI 的"声明 vs 扫描"
+# 比对（明确用到却没声明 = error）、隐私面板比对与审计留痕，以及将来门禁打开时正确。
+# 本插件不声明：system.fs:read / system.fs:write（只写自己数据目录，属豁免）、
+# system.process:spawn（Python 层不 spawn 任何子进程）、system.network:listen、
+# system.models:invoke、memory/conversations（都不使用）。
+# ---------------------------------------------------------------------------
+[permissions.require]
+"system.network:connect" = { reason = "从 GitHub 官方 Release 下载 MAA 引擎包（约 295 MB）并跟随 302 到资产主机；只走 https，主机白名单写死在 maa/provision.py", hosts = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"] }
+"system.env:read" = { reason = "默认沿用系统代理：下载引擎时读取 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY（可用 use_env_proxy 关闭）" }
+"plugin_sdk.main_agent.messages:push" = { reason = "把下载进度、引擎状态和失败原因推成聊天窗口里的消息/卡片" }
+
+# ---------------------------------------------------------------------------
 # 业务配置段（自定义顶层段，官方 SDK 支持）。
-# 只读白名单键：adb_address / adb_path / adb_connect_config / adb_connect_extras
-#              / verbose_diagnostics / max_inline_image_mb。
+# 只读白名单键（7 个）：adb_address / adb_path / adb_connect_config / adb_connect_extras
+#              / verbose_diagnostics / use_env_proxy / max_inline_image_mb。
+# 白名单是唯一入口：`__init__.py::_config_from_dump` 逐键挑选，配置不整包透传。
+# **热更新**（插件设置页）走宿主递进来的深合并配置；**删掉某个键**仍需要重载插件
+# （深合并结果里旧值还在，钩子看不到"它没了"）。
 # **没有 maa_root / resource_dir 之类的路径配置**：引擎只有一个权威位置
 # = data_path("maa")，不读外部路径、不探测 winget/注册表/环境变量（D6）。
 # ---------------------------------------------------------------------------
@@ -84,5 +101,6 @@ verbose_diagnostics = false
 # 注：只有在 runtime 的构造签名支持 `use_env_proxy` 时才会真正下发（`__init__.py` 里做了
 # 能力探测；旧版 runtime 上没有这个形参时这个键**不生效**，也不会报错）。
 use_env_proxy = true
-# 内联图片上限（MB）。超过就先走 ctx.images.upload，上传不可用时降级落盘给路径。
+# 内联图片上限（MB）。超过就先走 ctx.images.upload（上传超时 10s）；上传不可用时降级落盘，
+# 文案只说"存到缓存目录"、**不给路径**。推送被拒时入口返回失败（图没送到）。
 max_inline_image_mb = 2

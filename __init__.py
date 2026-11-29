@@ -7,14 +7,16 @@
      ``startup-failed``；``config_change`` 抛错还会被宿主**回滚配置**）；
   ③ 每个 entry 一行转调 ``CompanionService``；
   ④ ``Outcome → Ok/Err`` 的固定映射（:meth:`_reply`，全文件唯一一处）；
-  ⑤ 配置读取（``startup`` 读一次；``config_change`` 时重读，见 :meth:`on_config_change`）。
+  ⑤ 配置读取（``startup`` 读一次；``config_change`` **直接用宿主传入的 ``new_config``**，
+     不再走 IPC 重读，见 :meth:`on_config_change`）。
 
 **禁止**：故障归因 ``if``、用户文案字符串、``ctypes``、``EngineError`` 之外的业务 ``except``。
 判据很硬：这里出现的每一个中文字符串都只应该是"服务层没起来"这类**接线级**兜底；
 任何"因为 A 所以 B"的判断都属于 service，不属于本文件。
 
-``data`` 里的 ``engine_root`` 是**真实**的 ``data_path("maa")`` 绝对路径：
-手动放置引擎时用户要照着它去放（D6 的唯一口径），不许写"去找你本机的 MAA"。
+``engine_root``（= ``data_path("maa")`` 的绝对路径）**只进日志，不进 entry 的 ``data``**：
+``data`` 是模型读得到的地方，绝对路径会带出用户名与目录结构（A1898 ②）。
+用户要"把引擎包放哪"这句话由 service 的错误文案负责说（``render_error`` 的 ``engine_root``）。
 """
 
 from __future__ import annotations
@@ -75,6 +77,17 @@ TIMEOUT_REPAIR: Final = 280
 LOAD_TIMEOUT: Final = 60.0
 CONNECT_TIMEOUT: Final = 15.0
 
+# 装载落定的**追加等待**上限（秒），见 :meth:`_settle_load`。
+#
+# 为什么不是 0（不等）：`LOAD_TIMEOUT` 到了只是"放弃等待"，线程还在跑。不等就等于把
+# "装好了但没连"留给用户手动点修复 —— 那正是 A1898 ⑦ 要收的口子。
+# 为什么不是 None（无限等）：驱动协程会被一次永不返回的等待挂住，而且关停时
+# `_cancel_driver` 的取消传不进去（驱动停不下来 = 关停顺序全乱）。
+# 120 = 60s（首次装载上限）再给一倍余量：杀软首扫 / 慢盘上 60s 明显不够，
+# 但超过两分钟基本是"卡死"而不是"慢"，那时该由状态（unpacked + load_inflight）
+# 让用户看见，而不是让协程继续傻等。
+LOAD_SETTLE_BUDGET: Final = 120.0
+
 # --- 生命周期预算（秒）---
 # 宿主 per-plugin 优雅关停预算 1.5s（host.py:2410-2423），而**钩子内部没有任何超时**
 # —— 也就是说"钩子跑了多久"直接吃宿主预算。0.9 = cancel_download(0.3) + destroy(0.4)
@@ -84,6 +97,10 @@ CANCEL_GRACE: Final = 0.3
 DESTROY_TIMEOUT: Final = 0.4
 # 配置 IPC 的读超时。startup 钩子里只剩这一件 I/O，冷盘时它决定钩子墙钟。
 CONFIG_DUMP_TIMEOUT: Final = 3.0
+# ``ctx.images.upload`` 的超时（秒）。宿主默认 3s **含解码**，大图（1~2 MiB 的 PNG）
+# 在慢盘/软解压机器上会擦线超时 → 表现成"明明能上传，插件却总走落盘降级"（A1898 ⑦）。
+# 10s 是"够解码 + 不把入口拖死"的折中；上传失败只降级不报错，所以宁可给宽一点。
+UPLOAD_TIMEOUT: Final = 10.0
 
 # 允许从配置里读的键（白名单：配置是外部输入，不整包透传）。
 # 后两个键（连接配置名 / 连接 extras）由 `CompanionService.handle_reconnect()` 与
@@ -131,7 +148,6 @@ class ArknightsNekoCompanion(NekoPluginBase):
         self._service: CompanionService | None = None
         self._config: dict[str, Any] = {}
         self._store = _StoreBridge(getattr(self, "store", None))
-        self._last_progress: int | None = None
         # 驱动协程（``_bootstrap_and_connect``）的引用。**必须持引用**：事件循环对 task 只持
         # 弱引用，不存就可能被 GC 掉（表现是"引导跑到一半就没了"）；关停时也要能取消它。
         self._driver_task: asyncio.Task[None] | None = None
@@ -160,8 +176,20 @@ class ArknightsNekoCompanion(NekoPluginBase):
         ``state`` + ``last_error``，由 ``arknights_status`` 呈现。
         """
         try:
-            self._config = await self._read_config()
-            self._config_ready = True
+            config = await self._read_config()
+            if config is None:
+                # **读失败不固化** ``_config_ready``（A1898 ③）：下发成 True 之后
+                # ``_boot_steps`` 就再也不会重读，``{}`` 会被固化成"用户什么都没配"，
+                # 于是 ``adb_address`` 变空、重连回"没告诉我地址"—— 而根因只是一次 IPC 抖动。
+                # 保持 False，下一次入口（:meth:`_boot_steps`）会再试一次。
+                logger.warning(
+                    "config unreadable at startup; keeping current values (%s keys) "
+                    "and retrying on the next entry",
+                    len(self._config),
+                )
+            else:
+                self._config = config
+                self._config_ready = True
         except Exception:  # noqa: BLE001 - 钩子绝不能把异常交给宿主
             logger.exception("config read failed at startup; plugin stays degraded")
         return Ok(self._startup_data())
@@ -190,16 +218,19 @@ class ArknightsNekoCompanion(NekoPluginBase):
         mode: str = "temporary",
         **_: Any,
     ) -> Any:
-        """宿主热更新配置时**重读配置**（``host.py:748-773`` 以 kwargs 调 handler）。
+        """宿主热更新配置：**直接用宿主递过来的 ``new_config``**（``host.py:1103`` 以关键字调用）。
 
         这一钩子解决的是"A1865 ③"：旧版只在 ``startup`` 读一次配置，于是在插件设置页改了
         ``adb_address`` 之后，``arknights_reconnect`` 仍然拿旧值去连 —— 用户会认为"改了没用"。
 
-        三条纪律：
+        四条纪律：
 
+        * **不重读 IPC**（A1898 ③）：宿主已经把**深合并后的** ``_effective_config`` 放在
+          ``new_config`` 里递进来了，再 ``config.dump()`` 一次是白吃一次 IPC —— 而且
+          ``dump()`` 失败时旧实现会拿 ``{}`` 把整份配置清空（用户所有设置一起丢）；
         * **永不抛错**：handler 抛错宿主会**回滚配置**并把本次更新判失败
           （``host.py:764-770``）；一次磁盘抖动不该让用户刚改的设置被撤销；
-        * **只重读，不重建**：runtime / service 都不重建。``adb_*`` 与两个派生配置
+        * **只换配置，不重建**：runtime / service 都不重建。``adb_*`` 与两个派生配置
           （``verbose_diagnostics`` / ``max_inline_image_mb``）在 service 侧都是**现读**
           ``config_get()`` 的（``CompanionService._verbose_now`` / ``._inline_limit_bytes``），
           所以这里改一次 ``self._config`` 就全线生效；重建 service 反而会丢掉
@@ -207,20 +238,45 @@ class ArknightsNekoCompanion(NekoPluginBase):
         * **不承诺落盘**：``mode="permanent"`` 的持久化宿主还没实现（``host.py:775-792``
           直接回 ``permanent_not_implemented``），我们只回报"这个进程里已生效"。
 
-        **直接改 ``plugin.toml`` 不会走这里** —— 那条路是重载插件（进程重启，``startup``
-        重读）。README 的配置段已写明这个区别。
+        **``new_config`` 是深合并结果，不是增量**：整体删掉的键**不会**从 ``new_config``
+        里消失（宿主把 manifest 默认值、用户配置、本次增量合在一起），所以"删掉一个配置项"
+        这种改动**只能靠重载插件**（进程重启 → ``startup`` 重读）。README 的配置段写明这条。
 
         ``old_config`` / ``new_config`` / ``mode`` 是按宿主签名收下的：宿主**以关键字**传入，
         少一个参数就直接 ``TypeError``（那会被宿主记成 handler 失败并回滚配置）。
         """
+        applied = False
         try:
-            self._config = await self._read_config()
-            self._config_ready = True
+            if isinstance(new_config, Mapping):
+                incoming = _config_from_dump(new_config)
+                if not incoming and self._config:
+                    # 空表 + 我们手上还有值 → 当作"载荷不可用"，**不覆盖**。
+                    # 深合并语义下这不可能是"用户清空了所有项"（那些键会带着旧值过来），
+                    # 所以只可能是宿主/替身没给全 —— 这一条就是"别用空字典清空配置"的守门。
+                    logger.warning(
+                        "config_change: new_config yields no whitelisted keys; keeping current "
+                        "values (mode=%s)",
+                        mode,
+                    )
+                else:
+                    self._config = incoming
+                    self._config_ready = True
+                    applied = True
+            else:
+                # 拿不到可用载荷（老宿主/替身）时**保持现状**：宁可这次改动不生效，
+                # 也不能把用户已有的配置换成空字典。
+                logger.warning(
+                    "config_change: no usable new_config (%s); keeping current values (mode=%s)",
+                    type(new_config).__name__,
+                    mode,
+                )
         except Exception:  # noqa: BLE001 - 钩子抛错会让宿主回滚配置
             logger.warning(
-                "config_change: re-read failed; keeping previous config (mode=%s)", mode, exc_info=True
+                "config_change: applying new_config failed; keeping previous config (mode=%s)",
+                mode,
+                exc_info=True,
             )
-        return Ok({"config_keys": sorted(self._config), "mode": mode})
+        return Ok({"config_keys": sorted(self._config), "mode": mode, "applied": applied})
 
     @lifecycle(id="shutdown")
     async def on_shutdown(self, **_: Any) -> Any:
@@ -578,19 +634,31 @@ class ArknightsNekoCompanion(NekoPluginBase):
         所以锁与使用者同循环 —— 这正是必须离开 startup 的一次性循环的原因。
         """
         if not self._config_ready:
-            # startup 正常路径已经读过；走到这里说明钩子/startup 顺序异常（老宿主）。
+            # startup 正常路径已经读过；走到这里说明钩子/startup 顺序异常（老宿主）或
+            # startup 那次读**失败**了（A1898 ③：失败不固化 ready，这里就是重试点）。
             # 关于耗时（A1865 ⑬-4 的复核结论）：``config.dump()`` 走的是宿主**进程内**读
             # （``context.py::_get_local_config_payload``：先读缓存 ``_effective_config``，
             # 再读本地配置），只有本地读失败/形状不对才退化到 IPC
             # （``_send_request_and_wait_async``）。所以正常路径**不碰下行通道**，
             # 这里的墙钟是毫秒级；最坏情况是"本地配置读坏了"多等一次
             # ``CONFIG_DUMP_TIMEOUT``（3s）——而那一刻走 IPC 兜底本来就是想要的。
-            self._config = await self._read_config()
-            self._config_ready = True
+            config = await self._read_config()
+            if config is not None:
+                self._config = config
+                self._config_ready = True
+            else:
+                # 读不到就**用当前值继续**（首次为空表），且不置 ready：下一次入口再试。
+                logger.warning(
+                    "config unreadable during boot; continuing with current values (%s keys)",
+                    len(self._config),
+                )
 
         data_dir = Path(self.data_path())
         engine_root = Path(self.data_path("maa"))     # 唯一权威位置（不探测别处）
         cache_dir = Path(self.cache_path("maa"))
+        # 绝对路径**只进日志**（A1898 ②/⑧）：entry 的 ``data`` 是模型读得到的地方，
+        # 而这里带出用户名与目录结构。用户侧"包该放哪"由 service 的错误文案负责说。
+        logger.info("arknights engine root: %s", engine_root)
 
         # `use_env_proxy`（A1865 ④）：是否沿用 `HTTP(S)_PROXY`/`ALL_PROXY` 下载引擎。
         # **必须能力探测**：runtime 的构造签名一旦没有这个形参，硬传就是 TypeError →
@@ -698,6 +766,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
                         task.exception()
                 if runtime.download_task is task:
                     break
+            # **装载超时后的"晚到成功"要有人接手**（A1898 ⑦ 的另一半）：`_run_provision`
+            # 在 load 等待超时（60s）后**立刻结束**——线程仍会跑完并自己把状态推到
+            # `loaded`/`failed`，但那时本协程已经跳出 while 循环，于是"装好了却永远不连"，
+            # 用户停在 `unpacked` 直到手动点一次修复。
+            # 位置不可挪到循环里：那个窗口正是循环**结束之后**才出现的。
+            await self._settle_load(runtime)
             if _state_value(runtime) in ("loaded", "ready"):
                 await self._connect_quietly(runtime)
         except asyncio.CancelledError:
@@ -705,6 +779,49 @@ class ArknightsNekoCompanion(NekoPluginBase):
             raise
         except Exception:  # noqa: BLE001 - 驱动协程不许把异常留给 GC
             logger.warning("bootstrap driver failed", exc_info=True)
+
+    async def _settle_load(self, runtime: MaaRuntime) -> None:
+        """装载还在飞时**再等一次**：``state=unpacked`` + ``load_inflight`` → 等它落定。
+
+        为什么需要（A1898 ⑦）：装载等待有 60s 上限（``LOAD_TIMEOUT``），超时只是**放弃
+        等待**，``maa-load`` 线程会继续跑完并把状态推到 ``loaded`` / ``failed``。而
+        ``_run_provision`` 一超时就返回，驱动协程随即跳出 while 循环 —— **"晚到的成功"
+        没人接手**，用户停在 ``unpacked``（磁盘上齐备、就是没连）直到手动点修复。
+
+        四条纪律：
+
+        * **纯观测**：``wait_load_settled`` 不推状态、不发 C 调用、不自己 connect；
+        * **能力探测**（与 ``connect_forced`` / ``purge`` 同一套纪律）：老 runtime / 测试
+          替身没有这个方法就跳过 —— 硬调是 ``AttributeError``，会把"晚到的成功"变成
+          "驱动协程挂了"；
+        * **必须有界**：``timeout=LOAD_SETTLE_BUDGET``。``timeout=None`` 是永久挂住；
+          而且这个方法必须能**被取消**（关停走 ``_cancel_driver``），它对 ``wait_for``
+          的包装做了 shield，所以取消我们不会误伤那条装载线程；
+        * **失败不在这里报**：真因已由 runtime 公布进 ``state`` / ``last_error``，
+          这里只等"落定"这个事实，醒不醒得来都不影响下一入口读快照。
+        """
+        if _state_value(runtime) != "unpacked" or not getattr(runtime, "load_inflight", False):
+            return
+        settle = getattr(runtime, "wait_load_settled", None)
+        if settle is None:
+            logger.info("runtime has no wait_load_settled; leaving load to publish its own state")
+            return
+        if not _accepts_kwarg(settle, "timeout"):
+            # **不能**退化成就地 ``await settle()``：没有 timeout 形参的实现默认无限等，
+            # 那等于拿驱动协程换一次可能永不返回的等待（清单里"不要 timeout=None"的同一条）。
+            logger.warning(
+                "wait_load_settled has no timeout parameter; skipping settle wait "
+                "(state=%s stays observable via arknights_status)",
+                _state_value(runtime),
+            )
+            return
+        settled = await settle(timeout=LOAD_SETTLE_BUDGET)
+        if not settled:
+            logger.warning(
+                "load still in flight after %.0fs; leaving state=%s for the next entry",
+                LOAD_SETTLE_BUDGET,
+                _state_value(runtime),
+            )
 
     async def _connect_quietly(self, runtime: MaaRuntime) -> None:
         """启动期连接：失败只记日志（``state`` 留在 ``loaded``，不是 ``failed``）。
@@ -729,8 +846,13 @@ class ArknightsNekoCompanion(NekoPluginBase):
         except EngineError as exc:
             logger.info("startup connect not established: %s", exc)
 
-    async def _read_config(self) -> dict[str, Any]:
+    async def _read_config(self) -> dict[str, Any] | None:
         """读配置。业务段可能是 ``[arknights]``，也可能平铺；两种都认，只取白名单键。
+
+        **失败返回 ``None``，不返回 ``{}``**（A1898 ③）。这是本轮最要紧的一处语义：
+        ``{}`` 与"用户把每一项都清空了"不可区分，而旧实现的 ``except`` 把它当成功，
+        于是 dump 超时一次就把整份配置清空（``adb_address`` 变空、重连回"没告诉我地址"）。
+        调用方的契约是：``None`` → **保留旧值**（并记 warning），不是"回落空配置"。
 
         ``dump()`` 显式传 ``timeout=3.0``：它是 startup 钩子里**唯一**的 I/O，宿主那边
         等的是"钩子结果"而不是"配置回来没有"，所以这条超时就是钩子墙钟的上限。
@@ -738,49 +860,76 @@ class ArknightsNekoCompanion(NekoPluginBase):
         try:
             dumped = await self.config.dump(timeout=CONFIG_DUMP_TIMEOUT)
         except Exception:  # noqa: BLE001 - 配置 IPC 抖动不该连坐整个插件启动
-            logger.warning("config.dump() failed; using defaults", exc_info=True)
-            return {}
+            logger.warning("config.dump() failed; keeping previous config", exc_info=True)
+            return None
         if not isinstance(dumped, Mapping):
-            return {}
-        section = dumped.get("arknights")
-        source = section if isinstance(section, Mapping) else dumped
-        return {key: source[key] for key in _CONFIG_KEYS if source.get(key) is not None}
+            logger.warning(
+                "config.dump() returned %s, not a mapping; keeping previous config",
+                type(dumped).__name__,
+            )
+            return None
+        return _config_from_dump(dumped)
 
     def _on_progress(self, percent: int, message: str) -> None:
-        """``progress_sink``：只记录 + 记日志。
+        """``progress_sink``：**只记日志**，不留状态。
 
         **不调 ``report_status``**：该 API 的签名与可用时机在本仓没有核实过，
         宁可少一次上报，也不猜着调（猜错的表现是 startup 期间一条莫名异常）。
         真正的进度呈现走 ``arknights_status`` → ``runtime.download_progress``。
+
+        这里原本还有一个 ``self._last_progress = percent``：**全仓无人读**，而它让
+        "进度到底有没有到用户面前"看起来像已经接好了 —— 实际数字只停在入口快照里
+        （A1898 ⑦）。所以删掉，不接线：要接就接到 ``report_status``，那需要先核实签名，
+        在核实之前"没有这个字段"才是诚实的形态。
         """
-        self._last_progress = percent if isinstance(percent, int) else None
         logger.debug("engine progress %s%% %s", percent, message)
 
     async def _upload_image(self, data: bytes, mime: str) -> Mapping[str, Any]:
-        """``ctx.images.upload`` 的薄包装。**只在 entry 路径上被调用**（钩子里不可用）。"""
-        return await self.ctx.images.upload(data, mime=mime)
+        """``ctx.images.upload`` 的薄包装。**只在 entry 路径上被调用**（钩子里不可用）。
+
+        ``timeout=UPLOAD_TIMEOUT``（10s，A1898 ⑦）：宿主默认 3s **含解码**，1~2 MiB 的图
+        在慢盘上会擦线超时，而超时在 service 侧等价于"上传失败 → 落盘降级"，用户看到的是
+        "图没进聊天窗"。**能力探测**是必须的：老 SDK 的 ``upload`` 没有这个形参，硬传就是
+        ``TypeError``，同样被吞成"上传失败"——比"沿用 3s 默认值"糟得多（那是必然失败而非偶发）。
+        """
+        kwargs: dict[str, Any] = {"mime": mime}
+        if _accepts_kwarg(self.ctx.images.upload, "timeout"):
+            kwargs["timeout"] = UPLOAD_TIMEOUT
+        return await self.ctx.images.upload(data, **kwargs)
 
     def _startup_data(self) -> dict[str, Any]:
-        """startup 的返回载荷：只回**结构化**字段，不回文案、不回路径细节。
+        """startup / status 的兜底载荷：只回**结构化**字段，不回文案、不回路径。
 
-        **本方法自己绝不能再抛**：``on_startup`` 的 ``try`` 包住的是 ``_boot()``，
-        而本方法在 ``try`` **之外**执行 —— 如果这里因为 ``data_path()`` 不可用而抛，
-        那个异常会越过钩子直接落到宿主，结果就是 ``startup-failed``。
-        这正是"钩子永不抛错"最容易被绕过的一条缝。
+        **不含 ``engine_root``**（A1898 ②/⑧）：它是绝对路径，而 ``data`` 是模型读得到的
+        地方（会带出用户名与目录结构）。引擎位置只进日志（:meth:`_boot_steps`），
+        用户侧"包该放哪"由 service 的错误文案说。
+
+        **本方法自己绝不能再抛**：``on_startup`` 的 ``try`` 包住的是配置读取，
+        而本方法在 ``try`` **之外**执行 —— 这里一旦抛出，异常会越过钩子直接落到宿主，
+        结果就是 ``startup-failed``。这正是"钩子永不抛错"最容易被绕过的一条缝。
+        所以它只读**已经在内存里的属性**（``_runtime`` / ``_service`` / ``_config`` /
+        ``_boot_error``），**不调用任何宿主 API**（``data_path()`` 那类会抛）
+        —— 原先那个 ``data_path("maa")`` 调用是跟着 ``engine_root`` 字段一起删掉的。
         """
         runtime = self._runtime
-        try:
-            engine_root = str(Path(self.data_path("maa")))
-        except Exception:  # noqa: BLE001 - 宿主 API 不可用时只丢这个字段
-            logger.warning("data_path('maa') unavailable while reporting startup", exc_info=True)
-            engine_root = ""
         return {
             "state": _state_value(runtime),
-            "engine_root": engine_root,
             "service_ready": self._service is not None,
             "config_keys": sorted(self._config),
             "boot_error": self._boot_error,
         }
+
+
+def _config_from_dump(dumped: Mapping[str, Any]) -> dict[str, Any]:
+    """从**宿主给的配置字典**里挑出白名单键（业务段 ``[arknights]`` 或平铺，两种都认）。
+
+    单独抽成函数是为了让"从 ``config.dump()`` 读"与"用宿主递进来的 ``new_config``"
+    走**同一份过滤规则**（A1898 ③）：两份白名单迟早分叉，而分叉的表现是"设置页改了
+    某一项，热更新之后它自己消失了"——这种 bug 极难归因。
+    """
+    section = dumped.get("arknights")
+    source = section if isinstance(section, Mapping) else dumped
+    return {key: source[key] for key in _CONFIG_KEYS if source.get(key) is not None}
 
 
 def _as_bool(value: Any, default: bool) -> bool:

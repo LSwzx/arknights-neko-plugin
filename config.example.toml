@@ -41,8 +41,8 @@ verbose_diagnostics = false
 # 不影响 ADB 连接。需要旧版 runtime 时这个键不生效（`__init__.py` 会做能力探测，不会报错）。
 use_env_proxy = true
 
-# 内联图片上限（MB）。超过就先走 ctx.images.upload 推图；上传也不可用时落盘，
-# 文案只说"已存到缓存目录"（**不给绝对路径**）。
+# 内联图片上限（MB）。超过就先走 ctx.images.upload 推图；上传不可用时落盘，
+# 文案只说"已存到缓存目录"（**不给绝对路径**）。推送被拒时入口**返回失败**（图没送到）。
 # 注意：它还要和**宿主消息预算**取 min —— 整条信封 ≤512 KiB、图片按 base64 膨胀 4/3，
 # 所以原图超过 320 KiB 一律走上传（这个键调大也突破不了宿主上限）。
 max_inline_image_mb = 2
@@ -50,7 +50,8 @@ max_inline_image_mb = 2
 # --- 以下键**故意不存在**，不要加（加了也不会生效，且会让人以为能改） ---
 # resource_dir / maa_log_dir / maa_root：引擎路径只有 data_path("maa") 一个权威位置，
 #   运行时不会探测 winget / 注册表 / 环境变量 / 本机已装的 MAA。
-#   要手动放置引擎，把 MAA Release 解压进 data_path("maa") 的**真实**路径
-#   （从 arknights_status 的 data.engine_root 读），再调 arknights_engine_repair。
+#   要手动放置引擎，把 MAA Release 解压进 data_path("maa")（宿主分配的插件数据目录下的
+#   maa/）；这个绝对路径**不进任何入口的 data**，只写在插件日志里（启动时的
+#   "arknights engine root: …" 一行），排障时引擎报错文案也会直接给出该位置。
 # engine_url / mirror / download_source：下载地址与 SHA256 是硬编码常量
 #   （maa/provision.py 的 KNOWN_RELEASES），换源必须改常数并发版 —— 这是安全边界。

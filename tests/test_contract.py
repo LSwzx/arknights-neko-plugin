@@ -31,11 +31,13 @@ import logging
 import os
 import re
 import shutil
+import ssl
 import sys
 import tempfile
 import threading
 import time
 import types
+import urllib.error
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -5420,6 +5422,171 @@ async def test_r26_progress_never_regresses_and_reaches_100():
             "`state is DOWNLOADING`，于是三次调用全变成 no-op —— 进度永久冻结在 55"
         )
 
+    # ------------------------------------------------------------------ #
+    # 扩展（A1898 ⑦）：「用户**可见**的进度」—— 上面三条测的是 sink 序列，
+    # 而用户真正读的是 `status_snapshot()`。sink 里有 100、快照里恒 None，
+    # 就是"内部推进了、用户看不见"，两条断言必须分开存在。
+    #
+    # 采样有两个来源，缺一不可：
+    #   * **只读钩子**（包 `_set_state` / `_apply_progress`，delegate 给真方法）：
+    #     `verify` 这一段只有一次 sha256（本包的样本是几 KB，微秒级），
+    #     纯轮询会**采样不到**它 —— 那会变成一条时灵时不灵的假红；
+    #   * **真轮询**（任务未完成时每 5ms 抓一次 `status_snapshot()`）：
+    #     慢解压撑开 0.3s 窗口，证明"用户此刻点状态页确实看得到进度"。
+    # 两个来源抓的都是**公开 API**，所以不会把内部字段当成用户可见性。
+    # ------------------------------------------------------------------ #
+    provisioning = {"downloading", "verified", "unpacked"}
+    allowed_phases = {"download", "verify", "unpack", "commit", "finalize"}
+
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        samples: list[tuple[str, int | None, str | None, str]] = []
+        sink_messages: list[str] = []
+
+        def _slow_extract(archive, target_dir):
+            """慢解压：先把 `unpack` 阶段的窗口撑到 0.3s，再走真 `safe_extract`。"""
+            time.sleep(0.3)
+            return _provision_mod().safe_extract(archive, target_dir, spec)
+
+        def _sink(percent: int, message: str) -> None:
+            sink_messages.append(str(message))
+
+        rt2 = _runtime(
+            env,
+            spec,
+            fetcher=_fetcher_ok(payload),
+            extractor=_slow_extract,
+            progress_sink=_sink,
+        )
+
+        def _snap(source: str) -> None:
+            snapshot = rt2.status_snapshot()
+            assert "progress_phase" in snapshot, (
+                "`status_snapshot()` 里没有 `progress_phase` —— 数字与'在干什么'必须"
+                "一起可见，否则用户只看到一个百分比却不知道是在下载还是在校验"
+            )
+            samples.append(
+                (
+                    snapshot["state"],
+                    snapshot["download_progress"],
+                    snapshot["progress_phase"],
+                    source,
+                )
+            )
+
+        original_state = rt2._set_state
+        original_progress = rt2._apply_progress
+
+        def _recorded_state(new: Any) -> Any:
+            result = original_state(new)          # ← 被测的门原样执行
+            _snap("hook")
+            return result
+
+        def _recorded_progress(percent: int, **kwargs: Any) -> None:
+            result = original_progress(percent, **kwargs)
+            _snap("hook")
+            return result
+
+        rt2._set_state = _recorded_state
+        rt2._apply_progress = _recorded_progress
+
+        async def _poll_while_running() -> None:
+            task = rt2.download_task
+            while task is not None and not task.done():
+                _snap("poll")
+                await asyncio.sleep(0.005)
+
+        try:
+            assert await rt2.bootstrap() is M.EngineState.DOWNLOADING, (
+                "缺引擎时 bootstrap() 应返回 DOWNLOADING（扩展段前置条件不成立）"
+            )
+            poller = asyncio.create_task(_poll_while_running())
+            try:
+                await _await_download(rt2)
+            finally:
+                await asyncio.wait_for(poller, 20)
+        finally:
+            rt2._set_state = original_state
+            rt2._apply_progress = original_progress
+            await rt2.destroy()
+
+        assert samples, "一个快照样本都没采到 —— 扩展段整段失效（先修采样，不是改断言）"
+
+        # ① 可观测性（核心）：校验阶段与解压/换入阶段都能看到"有数字的进度"
+        verify_visible = [
+            (state, progress, phase)
+            for state, progress, phase, _src in samples
+            if phase == "verify" and progress is not None and progress >= 55
+        ]
+        assert verify_visible, (
+            "没有任何一条样本满足 `phase=='verify' 且进度>=55`；"
+            f"采到的 phases={sorted({phase for _s, _p, phase, _x in samples if phase})}、"
+            f"样本数={len(samples)} —— 校验（295 MB 重读）是最长的两段之一，"
+            "整段没有用户可见的百分比，用户看到的就是'下载完就没动静了'"
+        )
+        later_visible = [
+            (state, progress, phase)
+            for state, progress, phase, _src in samples
+            if phase in ("unpack", "commit", "finalize")
+            and progress is not None
+            and progress >= 60
+        ]
+        assert later_visible, (
+            "没有任何一条样本满足 `phase in (unpack,commit,finalize) 且进度>=60`；"
+            f"采到的 phases={sorted({phase for _s, _p, phase, _x in samples if phase})} —— "
+            "解压（≈1 GB 落盘）与换入是最长的一段，这整段必须是'看得见的推进'"
+        )
+        # 轮询必须**真的**采到推进态的样本：否则"用户此刻点状态页看得到"这句话
+        # 只是钩子里的一次瞬时值，慢解压那 0.3s 窗口等于没被验证（假保证）。
+        polled_progress = [
+            (state, progress, phase)
+            for state, progress, phase, src in samples
+            if src == "poll" and phase is not None and progress is not None
+        ]
+        assert polled_progress, (
+            f"轮询 {len([1 for *_rest, src in samples if src == 'poll'])} 次，"
+            "却一次都没采到'有阶段且有百分比'的快照 —— "
+            "这说明用户在那个窗口里点状态页看到的是 None/无阶段"
+        )
+
+        # ② 单向不变式：**不在三态就一定没有百分比**。
+        #    刻意不写双向（"在三态就一定有值"）：取消/失败那一瞬可能出现
+        #    "状态还在三态、进度已清"，双向会变成时灵时不灵的假红。
+        for state, progress, _phase, _src in samples:
+            if state not in provisioning:
+                assert progress is None, (
+                    f"state={state!r} 不在三态里，`download_progress` 却是 {progress!r} —— "
+                    "非下载态报百分比会让用户以为还在搬引擎"
+                )
+
+        # ③ 同生同灭：`progress_phase is None` ⇔ 不在三态；且取值域封闭
+        for state, _progress, phase, _src in samples:
+            if phase is None:
+                assert state not in provisioning, (
+                    f"state={state!r} 是推进态，`progress_phase` 却是 None —— "
+                    "快照会变成'有数字没阶段'（用户不知道在下载还是在校验）"
+                )
+            else:
+                assert state in provisioning, (
+                    f"state={state!r} 不是推进态，`progress_phase` 却是 {phase!r} —— "
+                    "快照会变成'有阶段没数字'，与 `download_progress` 自相矛盾"
+                )
+                assert phase in allowed_phases, (
+                    f"`progress_phase` 出现了未定义值 {phase!r}（允许 {sorted(allowed_phases)}）"
+                )
+
+        # ④ 文案随阶段变：旧实现整条链只报"下载引擎中…"
+        assert len(set(sink_messages)) >= 5, (
+            f"progress_sink 只收到 {len(set(sink_messages))} 种文案（期望 ≥5）："
+            f"{list(dict.fromkeys(sink_messages))!r} —— "
+            "整条链只说一句'下载引擎中…'，等于把校验/解压的几十秒藏起来"
+        )
+        joined = "|".join(dict.fromkeys(sink_messages))
+        assert "校验" in joined and "解压" in joined, (
+            f"进度文案里没有'校验'/'解压'字样：{joined!r} —— "
+            "用户分不清'在下 295 MB'与'在读 295 MB 做哈希'"
+        )
+
 
 # --------------------------------------------------------------------------- #
 # R27 / R28 · 下载重试与续传（真回环 server）
@@ -5514,6 +5681,21 @@ def test_r27_download_retries_only_what_is_retryable():
          这条是云远修掉的既有归因错误：`TimeoutError`/`ConnectionError` 是 `OSError`
          子类，落进裸 `OSError` 那一档会被报成"写盘失败"，用户会去查磁盘权限，
          而真因是断流。
+
+    扩展（A1898 ④，⑥–⑩）—— TLS 两族必须**分开**处置，且不许抢走本地写盘归因：
+
+      ⑥ 读流中 `ssl.SSLEOFError`（**类型**判据）→ 3 次、`NETWORK`、
+         `detail.startswith("tls=interrupted")`、无 `.part`/dest 残留；
+      ⑦ 读流中 `SSLCertVerificationError`（**安全结论**）→ 1 次、
+         `detail.startswith("tls=cert_verify")`、无残留；
+      ⑧ 反向守卫：`OSError(EACCES)` → 仍是 `WRITE_ERROR`、且 **不带** `tls=` 标记
+         —— 为 TLS 加的 `except ssl.SSLError` 若写成 `except OSError`，所有本地
+         权限/磁盘问题都会被改判成"网络"，用户被推去查代理；
+      ⑨ 握手期：`URLError(SSLEOFError)` → 3 次；`URLError(CertVerificationError)` → 1 次
+         （守 `_is_retryable` 对 `URLError.reason` 的拆解）；
+      ⑩ `_commit` 的**第一次** `os.replace`（把旧引擎目录挪开）抛 `PermissionError` →
+         `EngineUnpackFailed(WRITE_ERROR)`、detail 含"旧引擎目录"、state 落 `absent`、
+         旧目录仍在（不许既没换上新版、又弄丢旧版）。
     """
     E = _errors_mod()
     payload = _engine_zip()
@@ -5594,6 +5776,182 @@ def test_r27_download_retries_only_what_is_retryable():
             "归错档会把用户推去查磁盘权限，而真因是网络断流"
         )
         assert len(opener.calls) == 3, f"请求 {len(opener.calls)} 次（期望 3）"
+
+    # ------------------------------------------------------------------ #
+    # 扩展（A1898 ④）：TLS 两族必须**分开**处置 + 不许抢走本地写盘归因
+    # ------------------------------------------------------------------ #
+    # ⑥ 读流中 `ssl.SSLEOFError`（`_TLS_INTERRUPTED_TYPES` 的**类型**判据，不看报文）
+    with _tmpdir() as tmp:
+        opener = _POpener(
+            factory=lambda: _PResp(
+                payload,
+                raise_after=0,
+                exc=ssl.SSLEOFError("EOF occurred in violation of protocol"),
+            )
+        )
+        kind, value, dest, part_exists, lock_exists = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error", f"TLS 中途关流竟然被当成成功：{value!r}"
+        assert isinstance(value, E.EngineDownloadFailed), type(value).__name__
+        assert len(opener.calls) == 3, (
+            f"`ssl.SSLEOFError` 只尝试了 {len(opener.calls)} 次（期望 3）—— "
+            "它是'对端把 TLS 流关了'，靠续传就能补完，属于最该重试的一类"
+        )
+        assert value.kind is E.DownloadFailure.NETWORK, (
+            f"kind={value.kind}（期望 NETWORK）—— `ssl.SSLError` 是 `OSError` 子类，"
+            "漏判就会落进裸 OSError 那档被报成'写盘失败'"
+        )
+        detail = str(getattr(value, "detail", ""))
+        assert detail.startswith("tls=interrupted"), (
+            f"detail 没有以 'tls=interrupted' 开头：{detail[:120]!r} —— "
+            "稳定标记是排障唯一能把'证书不行'与'对端关流'分开的字段"
+        )
+        assert not part_exists and not lock_exists and not dest.exists(), (
+            f"失败后残留：.part={part_exists} .lock={lock_exists} dest={dest.exists()}"
+        )
+
+    # ⑦ 读流中证书校验失败（安全结论）→ 1 次，且标记不同
+    with _tmpdir() as tmp:
+        opener = _POpener(
+            factory=lambda: _PResp(
+                payload,
+                raise_after=0,
+                exc=ssl.SSLCertVerificationError(
+                    ssl.SSL_ERROR_SSL,
+                    "certificate verify failed: unable to get local issuer certificate",
+                ),
+            )
+        )
+        kind, value, dest, part_exists, lock_exists = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error", f"证书失败竟然被当成成功：{value!r}"
+        assert len(opener.calls) == 1, (
+            f"证书校验失败重试了 {len(opener.calls)} 次（期望 1）—— "
+            "重试只会再被拒一次，还把'可能有人在中间'拖成'网络抖了'"
+        )
+        detail = str(getattr(value, "detail", ""))
+        assert detail.startswith("tls=cert_verify"), (
+            f"detail 没有以 'tls=cert_verify' 开头：{detail[:120]!r} —— "
+            "与 'tls=interrupted' 混用，排障就分不清'该重试'与'别重试'"
+        )
+        assert not part_exists and not lock_exists and not dest.exists()
+
+    # ⑧ 反向守卫：本地写盘失败**不许**被 TLS 分支抢走
+    with _tmpdir() as tmp:
+        opener = _POpener(
+            factory=lambda: _PResp(
+                payload, raise_after=0, exc=OSError(errno.EACCES, "denied (case injected)")
+            )
+        )
+        kind, value, _dest, _part, _lock = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error"
+        assert isinstance(value, E.EngineDownloadFailed), type(value).__name__
+        assert value.kind is E.DownloadFailure.WRITE_ERROR, (
+            f"EACCES 的 kind={value.kind}（期望 WRITE_ERROR）—— "
+            "为 TLS 加的 `except ssl.SSLError` 若写成 `except OSError`，"
+            "所有本地权限/磁盘问题都会被改判成'网络'，用户被推去查代理"
+        )
+        assert "tls=" not in str(getattr(value, "detail", "")), (
+            f"本地写盘失败被贴上了 TLS 标记：{getattr(value, 'detail', '')!r}"
+        )
+
+    # ⑨ 握手期：TLS 失败被 urllib 包成 `URLError(reason=<ssl 异常>)`
+    with _tmpdir() as tmp:
+        opener = _RaisingOpener(
+            urllib.error.URLError(ssl.SSLEOFError("EOF occurred in violation of protocol"))
+        )
+        kind, value, _dest, _part, _lock = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error", f"握手期 TLS 关流竟然被当成成功：{value!r}"
+        assert len(opener.calls) == 3, (
+            f"握手期 `URLError(SSLEOFError)` 只尝试了 {len(opener.calls)} 次（期望 3）—— "
+            "`_is_retryable` 必须拆到 `reason` 这一层才分得清'证书不行'与'对端关流'"
+        )
+        assert value.kind is E.DownloadFailure.NETWORK, f"kind={value.kind}（期望 NETWORK）"
+
+    with _tmpdir() as tmp:
+        opener = _RaisingOpener(
+            urllib.error.URLError(
+                ssl.SSLCertVerificationError(
+                    ssl.SSL_ERROR_SSL, "certificate verify failed: (case injected)"
+                )
+            )
+        )
+        kind, value, _dest, _part, _lock = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error"
+        assert len(opener.calls) == 1, (
+            f"握手期证书失败重试了 {len(opener.calls)} 次（期望 1）—— "
+            "`URLError.reason` 里的证书错误必须被判成'不重试'"
+        )
+        assert value.kind is E.DownloadFailure.NETWORK, f"kind={value.kind}（期望 NETWORK）"
+
+    # ⑩ `_commit` 的**第一次** `os.replace`（把旧引擎目录挪开）失败：
+    #    必须归 `EngineUnpackFailed(WRITE_ERROR)`，而不是被兜底写成"下载失败"。
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        # 预置一个**存在但不可用**的 engine_root（只有 resource/、没有核心库）：
+        #   * layout 不完整 → `bootstrap()` 会走下载；
+        #   * 但它确实存在 → `_commit()` 会走"先把旧目录改名"那一跳（正是要打的分支）。
+        # 刻意**不**用 `_install_layout()`：那会造出一套合法引擎，bootstrap 直接 LOADED，
+        # ⑩ 就变成一条空转用例。
+        (env.engine_root / "resource").mkdir(parents=True, exist_ok=True)
+        (env.engine_root / "resource" / "config.json").write_bytes(
+            b'{"name":"old-neko-engine"}'
+        )
+        spec2 = _release(payload)
+        rt2 = _runtime(env, spec2, fetcher=_fetcher_ok(payload))
+        real_replace = os.replace
+        touched: list[Path] = []
+
+        def _replace(src, dst, *a, **kw):
+            source = Path(src)
+            touched.append(source)
+            if source == env.engine_root:
+                # 只打在"把旧目录挪开"那一跳：fetch 的 `.part → dest` 也走 os.replace，
+                # 全局掐掉会变成"测我的注入"，而不是测 `_commit` 的归因。
+                raise PermissionError(errno.EACCES, "denied (case injected)")
+            return real_replace(src, dst, *a, **kw)
+
+        M = _runtime_mod()
+        M.os.replace = _replace                   # `M.os` 就是全局 os：收尾必须还原
+
+        async def _chain() -> None:
+            assert await rt2.bootstrap() is M.EngineState.DOWNLOADING, (
+                "缺引擎时 bootstrap() 应返回 DOWNLOADING（⑩ 前置条件不成立）"
+            )
+            await _await_download(rt2)
+
+        try:
+            try:
+                asyncio.run(_chain())             # R27 是同步用例：自己起一次循环
+            finally:
+                M.os.replace = real_replace
+            err = rt2.last_error
+            state_after = rt2.status_snapshot()["state"]
+            old_root_still_there = (env.engine_root / "resource").is_dir()
+        finally:
+            asyncio.run(rt2.destroy())
+
+        assert touched.count(env.engine_root) == 1, (
+            f"注入没打到'把旧引擎目录挪开'那一跳（命中 {touched.count(env.engine_root)} 次，"
+            f"共 {len(touched)} 次 os.replace）—— 这条用例会变成空转"
+        )
+        assert isinstance(err, E.EngineUnpackFailed), (
+            f"last_error 是 {type(err).__name__}（期望 EngineUnpackFailed）—— "
+            "旧实现只包住第二次 os.replace，第一次失败会裸着漏出去，"
+            "被 `_run_provision` 的兜底写成 `EngineDownloadFailed(WRITE_ERROR)`"
+        )
+        assert err.kind is E.UnpackFailure.WRITE_ERROR, (
+            f"kind={err.kind}（期望 WRITE_ERROR）"
+        )
+        assert "旧引擎目录" in str(getattr(err, "detail", "")), (
+            f"detail 没指向'旧引擎目录动不了'：{getattr(err, 'detail', '')!r} —— "
+            "用户会照着'下载引擎包失败，先看看网络或代理'去查网络，真因是那个目录被占用"
+        )
+        assert state_after == "absent", (
+            f"失败后 state={state_after!r}（期望 absent）—— "
+            "停在 verified/unpacked 会让 `ensure_ready` 以为磁盘上有可用的引擎"
+        )
+        assert old_root_still_there, (
+            "旧引擎目录在失败后被搬走了/删了 —— 用户会既没换上新版、又弄丢旧版"
+        )
 
 
 @case("R28", "provision", "download", "resume")
@@ -5721,6 +6079,345 @@ def test_r28_download_resumes_from_existing_part():
             "断流后没有续传，等于一次抖动就要重下整个包"
         )
         assert dest.read_bytes() == payload, "续传拼出来的内容不对"
+
+
+# --------------------------------------------------------------------------- #
+# R29 / R30 · TLS 归因 与 "用户可见的 100%"（A1898 ④⑥）
+# --------------------------------------------------------------------------- #
+@case("R29", "provision", "download", "tls")
+def test_r29_tls_interruption_retries_but_cert_failure_does_not():
+    """R29 · `ssl.SSLError` 中途断流 ⇒ **重试** 且归因 `NETWORK`；证书失败 ⇒ **不重试**。
+
+    真实故障（A1898 ④）：`ssl.SSLError` 是 `OSError` 的子类，而 `_stream_to_part` 的
+    重试白名单里没有它 → 它直接落进 `atomic_download` 的**裸 `OSError`** 那一档 →
+    `kind=WRITE_ERROR`（"本地写盘失败"），**而且一次都不重试**。用户被推去查磁盘权限，
+    真因却是对端在 TLS 层把流关了；本来靠 Range 续传就能补完的一次抖动，变成整包失败。
+
+    两段（都走假 opener，离线；`raise_after=0` = 第一读就抛，模拟中途断流）：
+
+      ① 裸 `ssl.SSLError("EOF occurred in violation of protocol")` —— 老解释器/自定义
+         `SSLContext` 上就是这种形态（没有 `SSLEOFError` 子类，只能看报文）：
+         **3 次尝试**（重试到上限）+ `kind=NETWORK`（**不是** `WRITE_ERROR`）；
+      ② `ssl.SSLCertVerificationError` —— 证书链不符是**安全结论**：
+         **1 次尝试**（不许重试）+ 归因仍不是 `WRITE_ERROR`（不许把证书问题说成磁盘问题）。
+         重试它只会再被拒一次，还会把"可能有人在中间"拖成"网络有点抖"。
+    """
+    E = _errors_mod()
+    payload = _engine_zip()
+
+    # ① 传输被打断（裸 SSLError + EOF 报文）→ 可重试、NETWORK
+    with _tmpdir() as tmp:
+        exc = ssl.SSLError(ssl.SSL_ERROR_EOF, "EOF occurred in violation of protocol")
+        opener = _POpener(factory=lambda: _PResp(payload, raise_after=0, exc=exc))
+        kind, value, _dest, part_exists, lock_exists = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error", f"中途 TLS 断流竟然被当成成功：{value!r}"
+        assert isinstance(value, E.EngineDownloadFailed), (
+            f"抛的是 {type(value).__name__}（期望 EngineDownloadFailed —— 裸异常会穿透成 500）"
+        )
+        assert len(opener.calls) == 3, (
+            f"TLS 中途断流只尝试了 {len(opener.calls)} 次（期望 3=重试到上限）—— "
+            "`ssl.SSLError` 不在重试白名单里，一次网络抖动就要整包重下"
+        )
+        assert value.kind is not E.DownloadFailure.WRITE_ERROR, (
+            f"TLS 断流被归成 WRITE_ERROR（{value.kind}）—— "
+            "用户会去查磁盘权限/清盘，而真因是对端关掉了 TLS 流"
+        )
+        assert value.kind is E.DownloadFailure.NETWORK, (
+            f"TLS 断流耗尽后 kind={value.kind}（期望 NETWORK）"
+        )
+        assert not part_exists and not lock_exists, (
+            f"失败后残留：.part={part_exists} .lock={lock_exists} —— "
+            "失败不留垃圾是这条下载基元的既有契约"
+        )
+
+    # ② 证书校验失败（安全结论）→ 不重试、不是 WRITE_ERROR
+    with _tmpdir() as tmp:
+        exc = ssl.SSLCertVerificationError(
+            ssl.SSL_ERROR_SSL,
+            "certificate verify failed: unable to get local issuer certificate",
+        )
+        opener = _POpener(factory=lambda: _PResp(payload, raise_after=0, exc=exc))
+        kind, value, dest, part_exists, lock_exists = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error", f"证书失败竟然被当成成功：{value!r}"
+        assert isinstance(value, E.EngineDownloadFailed), type(value).__name__
+        assert len(opener.calls) == 1, (
+            f"证书校验失败重试了 {len(opener.calls)} 次（期望 1：这是安全结论，重试无意义）—— "
+            "把'可能有人在中间'拖成'网络有点抖'，只会让用户一直重试"
+        )
+        assert value.kind is not E.DownloadFailure.WRITE_ERROR, (
+            f"证书失败被归成 WRITE_ERROR（{value.kind}）—— "
+            "把安全结论说成'写盘失败'，排障方向彻底错"
+        )
+        assert value.kind is E.DownloadFailure.NETWORK, (
+            f"证书失败 kind={value.kind}（期望 NETWORK：与握手期同一种事件的归类保持一致）"
+        )
+        assert not part_exists and not lock_exists, "证书失败后留下了 .part / .lock"
+        assert not dest.exists(), "证书失败后归档仍然存在"
+
+
+@case("R30", "runtime", "progress")
+async def test_r30_progress_reaches_100_on_the_public_surface():
+    """R30 · 校验/解压阶段**用户看得见** 100%（不是只在 sink 里）；两种 `None` 仍可区分。
+
+    真实故障（A1898 ⑥）有两个层次：
+      * R26 只压了 `progress_sink`（内部回调）—— 而用户读到的是
+        `status_snapshot()["download_progress"]` / `arknights_status` 的文案。
+        `download_progress` 当时写死"只在 `DOWNLOADING` 时有值"，于是
+        `_apply_progress(60/90/100)` 即使在 VERIFIED/UNPACKED 阶段推进了，
+        **对外一律是 `None`**：sink 里的 100 用户永远看不见；
+      * 修这一条最省事的错法是"干脆永远返回 `_progress`"，那会把
+        **"不在下载"（没有百分比）** 与 **"下载中但还没报上来"** 混成同一个值。
+
+    三段：
+      ① 全链跑完，**每次状态迁移 / 每次进度推进之后**抽样 `status_snapshot()`：
+         `verified` / `unpacked` 两态下的 `download_progress` **非 None**，
+         且公开面上出现过的最大值是 **100** —— "推进到 100"必须在公开面上成立
+         （判决只认 `status_snapshot()`，不认 `progress_sink`）；
+      ② 反向：从未 bootstrap 的实例 → `state != "downloading"` 且 `download_progress is None`
+         （"不在下载"不该渲染成 0%）；开始下载后 → `state == "downloading"`
+         且快照 `(state, progress)` 与 ② 的**不同**（两者可区分）；下载中初始进度是 0；
+      ③ 文案层：`downloading + None` 必须说"进度还没报上来"、且**不许**渲染 0%；
+         非下载态的同一条文案**不许**出现"还没报上来"（那是下载态专属的说法）。
+    """
+    M = _runtime_mod()
+    payload = _engine_zip()
+    spec = _release(payload)
+
+    # ① 公开面：校验/解压阶段都看得见进度，且公开面能出现 100
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        observed: list[tuple[str, int | None]] = []
+        rt = _runtime(env, spec, fetcher=_fetcher_ok(payload))
+
+        def _sample() -> None:
+            snapshot = rt.status_snapshot()
+            observed.append((snapshot["state"], snapshot["download_progress"]))
+
+        original_state = rt._set_state
+        original_progress = rt._apply_progress
+
+        def _recorded_state(new: Any) -> Any:
+            result = original_state(new)   # ← 被测的门原样执行
+            _sample()
+            return result
+
+        def _recorded_progress(percent: int, **kwargs: Any) -> None:
+            result = original_progress(percent, **kwargs)
+            _sample()
+            return result
+
+        rt._set_state = _recorded_state
+        rt._apply_progress = _recorded_progress
+        try:
+            assert await rt.bootstrap() is M.EngineState.DOWNLOADING, (
+                "缺引擎时 bootstrap() 应返回 DOWNLOADING（前置条件不成立）"
+            )
+            await _await_download(rt)
+        finally:
+            await rt.destroy()
+
+        by_state: dict[str, list[int | None]] = {}
+        for state, progress in observed:
+            by_state.setdefault(state, []).append(progress)
+
+        for state in ("verified", "unpacked"):
+            assert state in by_state, (
+                f"整条链没经过 {state}（实际 {sorted(by_state)}）—— 抽样点不成立，"
+                "这条断言就失效了"
+            )
+            assert all(value is not None for value in by_state[state]), (
+                f"{state} 阶段的 `download_progress` 是 None（抽样：{by_state[state]!r}）—— "
+                "校验（295 MB 重读）与解压（≈1 GB 落盘）是最长的两段，"
+                "而公开面无条件返回 None，用户在状态页/`arknights_status` 里看不到任何进度"
+            )
+        provisioning = {"downloading", "verified", "unpacked"}
+        visible = [value for state, value in observed if state in provisioning and value is not None]
+        assert visible, "公开面从头到尾一个百分比都没有（`download_progress` 恒 None）"
+        assert max(visible) == 100, (
+            f"公开面上出现过的最大进度是 {max(visible)}%（期望 100；抽样 {observed!r}）—— "
+            "`_apply_progress(100)` 只发给了 `progress_sink`，用户看到的永远不是'完成'"
+        )
+        assert any(
+            state == "unpacked" and value == 100 for state, value in observed
+        ), (
+            "100% 从未出现在'解压/换入'阶段（抽样："
+            f"{[pair for pair in observed if pair[1] == 100]!r}）—— "
+            "这恰恰是最长的一段，用户在那一段里必须看得到推进"
+        )
+
+    # ② 两种 None 可区分：不在下载 vs 已经在下（进度有值）
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        rt2 = _runtime(env, spec, fetcher=_fetcher_ok(payload))
+        try:
+            absent = rt2.status_snapshot()
+            assert absent["state"] == "absent", f"前置不成立：{absent['state']!r}"
+            assert absent["download_progress"] is None, (
+                f"还没开始下载，`download_progress` 却是 {absent['download_progress']!r} —— "
+                "把'不在下载'渲染成 0% 会让用户以为卡在起跑线"
+            )
+
+            assert await rt2.bootstrap() is M.EngineState.DOWNLOADING
+            running = rt2.status_snapshot()
+            assert running["state"] == "downloading", f"bootstrap 后状态={running['state']!r}"
+            assert (running["state"], running["download_progress"]) != (
+                absent["state"],
+                absent["download_progress"],
+            ), (
+                "'不在下载' 与 '下载中' 在公开面上完全同形："
+                f"absent={absent['state']}/{absent['download_progress']!r} "
+                f"running={running['state']}/{running['download_progress']!r}"
+            )
+            assert running["download_progress"] is not None, (
+                "已经在 DOWNLOADING，`download_progress` 却是 None —— "
+                "这与'不在下载'无法区分（状态页只能显示同一个死值）"
+            )
+        finally:
+            await rt2.cancel_download()
+            await rt2.destroy()
+
+    # ③ 文案层：同一个 None，两种状态必须说不同的话
+    downloading_text = await _status_text({"state": "downloading", "download_progress": None})
+    assert "进度还没报上来" in downloading_text, (
+        f"下载中但还没有百分比时，文案没说明'还没报上来'：{downloading_text!r} —— "
+        "用户只会看到一个不动的进度条，以为卡死"
+    )
+    assert "0%" not in downloading_text, (
+        f"下载中的 None 被渲染成了 0%：{downloading_text!r} —— "
+        "'还没报上来'不等于'零进度'"
+    )
+    idle_text = await _status_text({"state": "unpacked", "download_progress": None})
+    assert "进度还没报上来" not in idle_text, (
+        f"非下载态（unpacked）的文案在说'进度还没报上来'：{idle_text!r} —— "
+        "那是下载态专属的说法，出现在这里等于把两种状态混成一句"
+    )
+
+
+class _SnapRuntime:
+    """只回一份固定快照的 runtime 替身（R30 ③ 只为压 service 的文案分档）。"""
+
+    def __init__(self, snapshot: dict[str, Any]) -> None:
+        self._snapshot = dict(snapshot)
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return dict(self._snapshot)
+
+
+async def _status_text(snapshot: dict[str, Any]) -> str:
+    """用**真** `CompanionService.handle_status` 渲染一句用户可见的文案。"""
+    _plugin_module()      # 先把插件包注册好：子模块的相对 import 要靠它
+    service_mod = importlib.import_module(f"{_PLUGIN_PKG}.companion.service")
+    logic_mod = importlib.import_module(f"{_PLUGIN_PKG}.companion.logic")
+    with _tmpdir() as tmp:
+        service = service_mod.CompanionService(
+            runtime=_SnapRuntime(snapshot),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **_: {"submitted": True},   # 同步、只回报成功
+            cache_dir=tmp / "cache",
+            data_dir=tmp / "data",
+        )
+        outcome = await service.handle_status()
+    return outcome.user_text
+
+
+@case("S23", "infra", "wiring", "paths")
+def test_s23_entry_data_has_no_engine_root_and_carries_progress_phase():
+    """S23 · entry 的两条 `data` 出口都**不含** `engine_root`；status 还要带 `progress_phase`。
+
+    为什么单独一条（A1898 ②/⑦）：`data` 是**模型读得到**的地方。`engine_root` 是绝对路径，
+    会带出用户名与目录结构；而"包该放哪"这句话由 `render_error` 的错误文案负责说
+    （那是用户主动触发的排障文本，不是随时可读的 data）。这条守的是**出口键集**，
+    不是某个字段的值 —— 值万一为空，键在就等于声明"这里有一个路径字段"。
+
+    三段：
+      ① `_startup_data()`（startup / status 的兜底载荷）键集**恰好**四个，
+         `engine_root` 不在里面，序列化后扫不出任何绝对路径；
+      ② `status` 的 `data`（`_snapshot()` 的白名单出口）同样**不含** `engine_root` /
+         `library_path`（喂给 runtime 的原始快照里**故意塞了**两条真路径，证明确实被过滤，
+         而不是"恰好没值"），且**含有** `download_progress` 与 `progress_phase`
+         —— 没这两格，用户在最长的那两段（校验/解压）看不到任何推进（⑦）；
+      ③ `_snapshot()` 已经是**无参**的：旧开关 `include_engine_root=` 必须 `TypeError`
+         （留着参数就等于留着"有人能重新打开路径出口"的可能）。
+
+    为什么放在 `test_contract.py` 而不是 `test_service.py`：① 段要真跑一遍 `__init__.py`
+    （接线层），而 S 组刻意只造 `__path__` 占位包、从不执行接线层 —— 把插件根加载塞进
+    S 组会破坏它自己的边界。②③ 段与它同属"entry 出口"，放一起才是一条完整断言。
+    """
+    plugin_module = _plugin_module()
+
+    # ① `_startup_data()`：键集封闭 + 不含路径
+    with _tmpdir() as tmp:
+        plugin = plugin_module.ArknightsNekoCompanion(SDK.FakeCtx(tmp))
+        result = asyncio.run(plugin.on_startup())
+        assert isinstance(result, SDK.Ok), f"startup 没返回 Ok：{result!r}"
+        data = result.value
+        assert isinstance(data, dict), f"startup 的 Ok 载荷不是 dict：{type(data).__name__}"
+        expected_keys = {"state", "service_ready", "config_keys", "boot_error"}
+        assert set(data) == expected_keys, (
+            f"`_startup_data()` 的键集是 {sorted(data)}（期望恰好 {sorted(expected_keys)}）—— "
+            "多出来的键会直接进模型上下文；`engine_root` 就是被这条赶出去的"
+        )
+        blob = json.dumps(data, ensure_ascii=False, default=str)
+        assert "engine_root" not in blob, f"startup 载荷里出现了 engine_root：{blob!r}"
+        assert str(Path(tmp)) not in blob and ":\\" not in blob, (
+            f"startup 载荷里出现了绝对路径：{blob!r} —— "
+            "`data` 是模型读得到的地方，绝对路径会带出用户名与目录结构"
+        )
+
+    # ② + ③ status 的 `data`：真路径被过滤、进度两格都在、`_snapshot()` 无参
+    with _tmpdir() as tmp:
+        service_mod = importlib.import_module(f"{_PLUGIN_PKG}.companion.service")
+        logic_mod = importlib.import_module(f"{_PLUGIN_PKG}.companion.logic")
+        raw_snapshot = {
+            "state": "downloading",
+            "download_progress": 42,
+            "progress_phase": "verify",
+            # 下面两条是**故意塞进来的真路径**：证明白名单真的在过滤，而不是"恰好没值"
+            "engine_root": r"C:\Users\me\secret\maa",
+            "library_path": r"C:\Users\me\secret\maa\MaaCore.dll",
+        }
+        service = service_mod.CompanionService(
+            runtime=_SnapRuntime(raw_snapshot),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **_: {"submitted": True},
+            cache_dir=tmp / "cache",
+            data_dir=tmp / "data",
+        )
+        outcome = asyncio.run(service.handle_status())
+        data = outcome.to_entry_dict()
+        assert data.get("engine_root") is None and "engine_root" not in data, (
+            f"status 的 data 里有 engine_root：{data.get('engine_root')!r} —— "
+            "绝对路径会带出用户名与目录结构"
+        )
+        assert "library_path" not in data, (
+            f"status 的 data 里有 library_path：{data.get('library_path')!r}"
+        )
+        blob = json.dumps(data, ensure_ascii=False, default=str)
+        assert "secret" not in blob and ":\\" not in blob, (
+            f"status 的 data 里能扫出绝对路径：{blob!r}"
+        )
+        assert data.get("download_progress") == 42, (
+            f"status 的 data 丢了 download_progress：{data.get('download_progress')!r}"
+        )
+        assert data.get("progress_phase") == "verify", (
+            f"status 的 data 丢了 progress_phase（实际 {data.get('progress_phase')!r}）—— "
+            "只给百分比不给阶段，用户分不清'在下 295 MB'与'在读 295 MB 做哈希'（⑦）"
+        )
+        phases = getattr(service_mod, "PROGRESS_PHASES", None)
+        assert phases, "`companion.service` 没有公开 `PROGRESS_PHASES`（阶段词表至少要有单一来源）"
+        assert raw_snapshot["progress_phase"] in phases, (
+            f"用例喂的阶段 {raw_snapshot['progress_phase']!r} 不在 PROGRESS_PHASES {sorted(phases)} 里"
+        )
+        try:
+            service._snapshot(include_engine_root=True)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(
+                "`_snapshot()` 仍接受 `include_engine_root=` —— 那个开关一存在，"
+                "就有人能把绝对路径重新接回 entry 的 data；旧口径是'唯一保留的路径'，"
+                "本轮已裁决为'出口不含任何绝对路径'"
+            )
 
 
 @case("X01", "infra")
@@ -6967,6 +7664,24 @@ class _POpener:
         if self._factory is not None:
             return self._factory()
         return self._resp
+
+
+class _RaisingOpener:
+    """`open()` 直接抛错的 opener：R27 ⑨ 用它模拟**握手期**的 TLS 失败。
+
+    为什么需要单独一个类：`_POpener.open` 只负责返回响应，切换不了"在连接阶段就炸"。
+    握手期抛的是 `urllib.error.URLError(<ssl 异常>)`（TLS 失败被 urllib 包了一层），
+    与"读流中途抛"走的是下载器里**两条不同**的 except 分支 —— 只测其中一条，
+    另一条的重试判据（`_is_retryable` 对 `reason` 的拆解）就永远没有覆盖。
+    """
+
+    def __init__(self, exc: BaseException) -> None:
+        self.calls: list[str] = []
+        self.exc = exc
+
+    def open(self, req=None, timeout=None):
+        self.calls.append(getattr(req, "full_url", str(req)))
+        raise self.exc
 
 
 def _p_dl(tmp: Path, data: bytes, *, sha=None, size=None, resp=None, opener=None,

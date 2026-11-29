@@ -50,6 +50,7 @@ import logging
 import os
 import random
 import shutil
+import ssl
 import stat
 import sys
 import threading
@@ -123,6 +124,35 @@ _TRANSIENT_ERRNOS: Final[frozenset[int]] = frozenset({
     errno.EHOSTUNREACH,
     errno.EAGAIN,
 })
+_TLS_INTERRUPTED_TYPES: Final[tuple[type[BaseException], ...]] = (
+    ssl.SSLEOFError,         # 对端在 TLS 层直接关流（"EOF occurred in violation of protocol"）
+    ssl.SSLZeroReturnError,  # 收到 close_notify：连接被静默关掉
+    ssl.SSLWantReadError,
+    ssl.SSLWantWriteError,
+)
+"""**传输被中途打断**的 TLS 错误类型：重试有意义（下一趟通常靠 Range 续传补完）。
+
+为什么不把 ``ssl.SSLError`` 整族当可重试：它的子类里有
+``SSLCertVerificationError`` —— 证书链/主机名不符是**安全结论**，重试只会再被拒一次，
+还会把"有人在中间"拖成"网络有点抖"。所以判据是类型白名单 + 报文标记，不是基类。
+"""
+
+_TLS_INTERRUPTED_MARKERS: Final[tuple[str, ...]] = (
+    "EOF OCCURRED IN VIOLATION OF PROTOCOL",
+    "UNEXPECTED_EOF_WHILE_READING",
+    "TLS/SSL CONNECTION HAS BEEN CLOSED",
+    "SSL_ERROR_SYSCALL",
+)
+"""老解释器/自定义 ``SSLContext`` 上会**只**抛裸 ``ssl.SSLError``（没有子类），
+这时只能看报文。标记全部大写，比较前统一 ``upper()``。"""
+
+_TLS_CERT_MARKERS: Final[tuple[str, ...]] = (
+    "CERTIFICATE_VERIFY_FAILED",
+    "CERTIFICATE VERIFY FAILED",
+)
+"""证书校验失败的报文标记。**只在**"拿不到具体子类"时兜底用（见
+:func:`_is_tls_cert_failure`）：判据的第一顺位永远是 ``isinstance``。"""
+
 PROGRESS_INTERVAL: Final = 0.2  # 进度节流（秒）：295 MB 不节流会把 UI 打爆
 STALE_LOCK_SECONDS: Final = 300.0
 PROVISION_PEAK_BYTES: Final = 1536 * 1024 * 1024
@@ -568,18 +598,64 @@ def _dl_context(
     return f"proxy={proxy}, attempt={attempt}/{attempts}, resumed_from={resumed_from}"
 
 
+def _is_tls_cert_failure(exc: BaseException) -> bool:
+    """``exc`` 是否"证书链/主机名不符"这一类**安全结论**（永不重试）。
+
+    第一顺位判 ``isinstance``（3.7+ 有 ``SSLCertVerificationError``）；只有拿不到
+    具体子类（老代码把证书失败包成一个裸 ``ssl.SSLError``）时才看报文标记。
+    **绝不**因为有 ``ssl.SSLError`` 就当成"传输抖动"—— 那条路会让一次可能的中间人
+    攻击被重试三次然后报成"网络错误"。
+    """
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    if not isinstance(exc, ssl.SSLError):
+        return False
+    text = f"{getattr(exc, 'verify_message', '') or ''} {exc}".upper()
+    return any(marker in text for marker in _TLS_CERT_MARKERS)
+
+
+def _is_tls_interruption(exc: BaseException) -> bool:
+    """``exc`` 是否 TLS **传输被中途打断**（对端关流 / 握手中断）—— 这一类可以重试。
+
+    与 :func:`_is_tls_cert_failure` 的关系是"先排除安全结论，再看是不是抖动"：
+    两个判据合起来才能把 ``ssl.SSLError`` 这两族拆开，缺一个就会出现
+    "证书失败被重试 3 次"或"对端关流被报成写盘失败"。
+    """
+    if isinstance(exc, _TLS_INTERRUPTED_TYPES):
+        return True
+    if not isinstance(exc, ssl.SSLError) or _is_tls_cert_failure(exc):
+        return False
+    text = f"{getattr(exc, 'reason', '') or ''} {exc}".upper()
+    return any(marker in text for marker in _TLS_INTERRUPTED_MARKERS)
+
+
 def _is_retryable(exc: BaseException) -> bool:
     """**只**对"再试一次可能就好了"的错误返回真。
 
     刻意排除的几类，理由都是"重试无意义或有害"：
       * ``4xx``（含 403/429）：被拒/被限流，重试只会放大；
-      * 证书/域名/白名单类 ``URLError``：策略结论，不是抖动；
+      * 证书/域名/白名单类：是策略结论（"有人在中间"/"地址不对"），不是抖动；
       * ``ENOSPC``／权限：本地问题，重试三次只会让用户多等 6 秒。
+
+    **TLS 必须在通用分支之前判（A1898 ④）**：``ssl.SSLError`` 是 ``OSError`` 的子类，
+    漏判时它会被当成"本地写盘失败"或干脆不重试，两种都是错的归因。判据拆成
+    "安全结论（不重试）"与"传输被打断（可重试）"两条，见上面两个函数。
     """
+    if _is_tls_cert_failure(exc):
+        return False
+    if _is_tls_interruption(exc):
+        return True
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in _RETRYABLE_HTTP_STATUS
     if isinstance(exc, urllib.error.URLError):
         reason = getattr(exc, "reason", None)
+        if isinstance(reason, BaseException):
+            # 握手期的 TLS 失败会被 urllib 包成 URLError(reason=<ssl 异常>)：
+            # 只有拆到 reason 这一层才分得清"证书不行"与"对端关流"。
+            if _is_tls_cert_failure(reason):
+                return False
+            if _is_tls_interruption(reason):
+                return True
         if isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead)):
             return True
         return isinstance(reason, OSError) and reason.errno in _TRANSIENT_ERRNOS
@@ -979,6 +1055,10 @@ def atomic_download(
                     http.client.IncompleteRead,
                     urllib.error.HTTPError,
                     urllib.error.URLError,
+                    # ④：**中途**（`resp.read()`）的 TLS 失败此前无人拦，直落 `except OSError`
+                    # 被报成 WRITE_ERROR 且不重试。这里只把它接进"重试判据"，能不能重试
+                    # 仍由 `_is_retryable` 说（对端关流可重试 / 证书失败不可重试）。
+                    ssl.SSLError,
                 ) as exc:
                     # 重试判据只有一处（`_is_retryable`）：不可重试的立刻上抛，
                     # 由外层那几档 `except` 按老口径翻译成 kind。
@@ -1063,6 +1143,27 @@ def atomic_download(
                 target=target,
                 kind=DownloadFailure.NETWORK,
                 detail=f"{type(exc).__name__}: {exc}（{context}）",
+            ) from exc
+        except ssl.SSLError as exc:
+            # ④：TLS 层失败。必须**在** ``except OSError`` 之前 —— ``ssl.SSLError`` 是
+            # ``OSError`` 子类，落进那一档会被写成 `WRITE_ERROR`（用户被推去查磁盘权限），
+            # 而它从来不是本地写盘问题。
+            #
+            # kind 仍落 `NETWORK`（与握手期同一事件的 ``URLError`` 分支保持一致：
+            # 同一个证书问题不该因为"发生在握手还是读流中"换一个错误档），但 detail
+            # 里带**稳定标记** `tls=cert_verify` / `tls=interrupted`：
+            # 前者是安全结论（**没有**重试过），后者是抖动（已重试到上限）。
+            if _is_tls_cert_failure(exc):
+                tls_marker = "tls=cert_verify（安全结论，不重试）"
+            elif _is_tls_interruption(exc):
+                tls_marker = "tls=interrupted（已重试到上限）"
+            else:
+                tls_marker = "tls=error"
+            raise EngineDownloadFailed(
+                url=url,
+                target=target,
+                kind=DownloadFailure.NETWORK,
+                detail=f"{tls_marker}: {type(exc).__name__}: {exc}（{context}）",
             ) from exc
         except OSError as exc:
             # 裸 OSError 绝不许逃出本模块：runtime 只 except EngineError，

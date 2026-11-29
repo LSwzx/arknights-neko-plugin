@@ -1055,8 +1055,12 @@ class MaaAdapter:
 > `data` 是**模型读得到的**（工具返回值），所以它只允许白名单键：`error_code` / `state` /
 > `progress` / `shape` / `missing` / `allowlist` 一类。**`url` 永不出现在任何面向模型的字段**——
 > 带 SAS token 的签名 URL 泄漏的是**限时凭据**（要轮换），比路径（隐私）严重一档。
-> 唯一刻意保留的绝对路径是 `engine_root`（status / repair 的 `data`）：那是用户必须知道"把包放哪"的
-> 真实路径，**由我们决定显示**，而不是异常字符串顺手带出来的。
+> **entry 的 `data` 一个绝对路径都不带**（A1898 ②/⑧）：连过去"刻意保留"的 `engine_root`
+> 也拿掉了 —— 它进 `data` 就等于把 `C:\Users\<名字>\…` 交给模型上下文。引擎位置现在走
+> **两个非 `data` 的出口**：① 启动时一行日志 `arknights engine root: …`；
+> ② 引擎报错文案（`engine.layout_invalid` / `engine.load_failed` 的 `{engine_root}`）——
+> 后者是用户主动点修复/排查时才出现的排障文本，目的是让他把包放对地方，
+> 与"随时可读的 entry `data`"不是一类。
 
 #### 3.3.7 分辨率事件契约：`ResolutionGot` / `ResolutionError`，以及"顺序不是契约"
 
@@ -1281,7 +1285,8 @@ class HealthSnapshot:
     device: DeviceProfile | None
     resolution: Resolution | None        # 三态；None 表示还没连过
     image_size: tuple[int, int] | None
-    download_progress: int | None        # 0–100；不在下载时为 None
+    download_progress: int | None        # 0–100；下载/校验/解压三态有值，其余 None（A1898 ⑦）
+    progress_phase: str | None           # download/verify/unpack/commit/finalize；与上者同窗口
     error_code: str | None
     error_context: dict[str, Any]
     adapter_stats: dict[str, int]
@@ -1410,7 +1415,13 @@ class MaaRuntime:
     """当前后台引导任务（``None`` 或已完成）。**只读**，供健康快照与测试断言用。"""
     @property
     def download_progress(self) -> int | None: ...
-    """0–100；不在下载时为 ``None``。派生自后台任务，**不是**独立存储字段。"""
+    """引擎就绪度 0–100，覆盖**整条引导链**：下载 0–49 → 校验 55 → 解压/换入 60–100。
+    只在 Downloading/Verified/Unpacked 三态有值，其余 ``None``（A1898 ⑦）。
+    ``None`` 从不等于 0%。"""
+    @property
+    def progress_phase(self) -> str | None: ...
+    """进度所处阶段（``download`` / ``verify`` / ``unpack`` / ``commit`` / ``finalize``）。
+    与 ``download_progress`` 同窗口；分开给是因为"55%"在下载与校验里是两件事。"""
     async def cancel_download(self) -> None: ...
     """取消后台引导任务并 **await 其收尾**（清理 ``.part`` / ``.unpacking-<random>``），
     然后 ``state → ABSENT``。
@@ -1532,6 +1543,19 @@ class MaaRuntime:
     """
     async def purge(self) -> None: ...
     """删除引擎文件（只在 arknights_engine_repair --clean 时显式调用）。"""
+    # --- 装载观测面（A1898 ⑦，驱动协程用，**只读/只等**） ---
+    @property
+    def load_inflight(self) -> bool: ...
+    """是否还有一条 ``maa-load`` 线程在飞。**不碰磁盘、不碰事件循环**（对比 status_snapshot
+    每次都要探三处核心库，拿它当 20ms 轮询信号等于拿 I/O 换确定性）。"""
+    async def wait_load_settled(self, *, timeout: float | None = None) -> bool: ...
+    """等"当前这条装载线程"落定。只观测：不推状态、不连接、不发任何 C 调用。
+
+    存在的理由：``LOAD_TIMEOUT``（60s）到了只是**放弃等待**，线程仍会跑完并把状态推到
+    ``loaded`` / ``failed``，而 ``_run_provision`` 那时早已返回 —— "晚到的成功"没人接手。
+    返回 ``True`` = 已落定（成功/失败/本来没在飞都算）、``False`` = 到 timeout 还没落定。
+    **失败不在这里抛**（真因在 ``state`` / ``last_error``）；``timeout=None`` 会永久挂住，
+    调用方（``__init__._settle_load``）必须给有限值。"""
 ```
 
 #### 3.4.4 为什么 `bootstrap()` 不抛错、而 `load_library()` 抛
@@ -1588,6 +1612,8 @@ class RuntimePort(Protocol):
     def state(self) -> Any: ...              # 只读 .value 字符串，不比较枚举成员
     @property
     def download_progress(self) -> int | None: ...
+    @property
+    def progress_phase(self) -> str | None: ...
     def status_snapshot(self) -> Mapping[str, Any]: ...
     async def bootstrap(self, *, force: bool = False) -> Any: ...
     async def ensure_ready(self) -> None: ...
@@ -2008,7 +2034,7 @@ sequenceDiagram
 
     Host->>Entry: @lifecycle(id="startup") on_startup()
     Entry->>Entry: await self.config.dump()  (失败→空配置)
-    Note over Entry: 构造 runtime（注入 data_path/cache_path/<br/>progress_sink=report_status）与 service<br/>钩子内**不调用** ctx.images.upload
+    Note over Entry: 构造 runtime（注入 data_path/cache_path/<br/>progress_sink=_on_progress，**只记日志**）与 service<br/>钩子内**不调用** ctx.images.upload
     Entry->>RT: bootstrap()
     RT->>RT: RuntimeLayout.resolve(engine_root=data_path("maa"))<br/>只查 根/、bin/、lib/ 三处<br/>**不探测任何其他位置**
     alt 三件套齐全（核心库 + resource/ + engine.json，或标记可补写）
@@ -2146,12 +2172,12 @@ sequenceDiagram
 | entry id | 双注册 `llm_tool` | 入参 | 出参（`Ok` 的 data） | `timeout` | `ctx.images.upload()` | 失败形状 |
 |---|---|---|---|---|---|---|
 | `arknights_capture` | ✅ `arknights_capture` | `save: bool = False` | `{width, height, format, path?, too_large_for_inline?, pushed}`；`path` **只在 `save=true` 时出现** | 30 | **✅ 会**（超过内联预算时走 upload；失败降级为落盘，**文案只说"存到缓存目录"，不给路径**） | `Err(SdkError(user_text))` |
-| `arknights_status` | ✅ `arknights_status`（**只读**：查进度/查卡点；`reconnect`/`repair` 故意不注册） | — | `{state, connected, version, resolution:{status,width,height,reason}, download_progress, image_size, error_code, engine_root, diagnostics}`（`verbose_diagnostics=true` 时另加 `instance_option_keys`：只有选项名） | 30 | ❌ 不会（纯文本） | 恒 `Ok`（不可用也是 `Ok` + `state`，因为"查状态"本身成功了） |
+| `arknights_status` | ✅ `arknights_status`（**只读**：查进度/查卡点；`reconnect`/`repair` 故意不注册） | — | `{state, connected, version, resolution:{status,width,height,reason}, download_progress, progress_phase, image_size, error_code, diagnostics}`（`verbose_diagnostics=true` 时另加 `instance_option_keys`：只有选项名）。**不含 `engine_root`**（A1898 ②/⑧：绝对路径不进 `data`） | 30 | ❌ 不会（纯文本） | 恒 `Ok`（不可用也是 `Ok` + `state`，因为"查状态"本身成功了） |
 | `arknights_analyze_stage` | ✅ `arknights_analyze_stage` | `stage: str = ""`, `concern: str = ""` | `{stage, tips, ocr_ok, ocr_error_code, pushed}` | 60 | ❌ 不会（**完全不碰设备**：OCR 未接线，不给 `stage` 时**不截图**，直接 `ocr.not_wired`） | `Err(user_text)`；显式给了 `stage` 时成功与否与设备无关 |
 | `arknights_roguelike_advice` | ✅ `arknights_roguelike_advice` | `theme: str = ""`, `current_operators: list[str] \| str = []`, `hope: int \| None`, `layer: int \| None` | `{theme, advice: [str]}`（≤3 条） | 30 | ❌ 不会（纯静态知识，无 I/O） | 恒 `Ok` |
 | `arknights_memory` | ❌ | — | `{operators_cache, depot_cache, last_stage, state}`（**只有 `last_stage` 有写入方**；另两个恒 `None`） | 不声明（同上） | ❌ 不会 | 恒 `Ok`（读失败回落 `None`） |
 | `arknights_reconnect` | ❌ | — | `{state, connected, device, resolution}` | 45 | ❌ 不会 | `Err(user_text)` |
-| `arknights_engine_repair` | ❌ | `clean: bool = False` | `{state, steps: [...], error_code, progress, engine_root}` | 280 | ❌ 不会 | `Err(user_text)`；语义已由主理人裁决为**"重试 / 强制重下 / 卡住时恢复"**（首启自动下载由 `on_startup` 的后台任务负责，不靠这个入口）。**不接受 URL / 路径参数**（C8）。进度由**后台任务**上报，本 entry 只负责 kick 与回报快照 |
+| `arknights_engine_repair` | ❌ | `clean: bool = False` | `{state, steps: [...], error_code, progress}`（**不含 `engine_root`**，同 A1898 ②/⑧） | 280 | ❌ 不会 | `Err(user_text)`；语义已由主理人裁决为**"重试 / 强制重下 / 卡住时恢复"**（首启自动下载由 `on_startup` 的后台任务负责，不靠这个入口）。**不接受 URL / 路径参数**（C8）。进度由**后台任务**上报，本 entry 只负责 kick 与回报快照 |
 
 > `timeout` 取值口径：`[FACT]` `[plugin_runtime].timeout` 有硬约束 `0 < timeout <= 300`（plugin-toml 文档）；**entry 级 `@plugin_entry(timeout=...)` 的硬上限文档未说明**，故 280 是"贴着 300 留余量"的经验值而非引用值。不显式声明时会落到宿主默认值（旧实现注释记录为 10s，本轮未在文档中核实 → 见 §7 G8）。
 >
@@ -2159,7 +2185,12 @@ sequenceDiagram
 >
 > **`arknights_engine_repair` 的入参只有 `clean: bool`**，**不接受 URL、不接受路径、不接受"用哪个版本"**。这不是"暂时没加"，是接口级约束：它让"让模型诱导插件从任意地址下载"这件事在签名上就不存在（安全侧 C8 的门禁项，review 时按"签名里出现 str 型地址参数即打回"执行）。想换源只能改 `KNOWN_RELEASES` 常量表并发版。
 >
-> **手动放置的唯一口径**：`arknights_status` 与 `arknights_engine_repair` 的 `data` 里**必须**带 `engine_root`（= 真实 `data_path("maa")` 的绝对路径），文案里直接引用这个值，**不许**写"去找你本机的 MAA 目录"这种让用户自己猜的话（D6）。用户放进去了，下一次 `bootstrap()` 补写 `engine.json` 即完成 —— 不需要任何"导入路径"入口。
+> **手动放置的唯一口径**：引擎只有一个权威位置 `data_path("maa")`，而**它的绝对路径只出现在
+> 两个非 `data` 的出口**（A1898 ②/⑧）：① 启动日志 `arknights engine root: <绝对路径>` 一行；
+> ② 引擎报错文案（`engine.layout_invalid` / `engine.load_failed` 的 `{engine_root}`，用户点修复
+> 或截图/连接失败时才看得到）。文案里直接引用这个值，**不许**写"去找你本机的 MAA 目录"这种
+> 让用户自己猜的话（D6）；**entry 的 `data` 里不带**（那是模型随时可读的字段）。
+> 用户放进去了，下一次 `bootstrap()` 补写 `engine.json` 即完成 —— 不需要任何"导入路径"入口。
 
 ### 5.3 `on_startup` / `on_shutdown` 的边界
 
@@ -2173,8 +2204,14 @@ sequenceDiagram
   钩子**不得** await 下载 / 装载 / 连接；钩子缺失时由入口的 `_ensure_bootstrapped()` 兜底
   （代价：第一个入口前不预下载）。
 - **自动连接在驱动协程里**：`await bootstrap()` → 用 `asyncio.wait({task})` **只观测**下载任务
-  （不 `await task`，否则 repair 的 `cancel()` 会传进驱动协程）→ 结束后若 `loaded/ready` 则
-  `_connect_quietly()`（`force=False`）。
+  （不 `await task`，否则 repair 的 `cancel()` 会传进驱动协程）→ **循环结束之后再等一次装载落定**
+  （`_settle_load()`：`state=unpacked` 且 `load_inflight` 时 `await wait_load_settled(timeout=120)`
+  —— 装载等待（60s）超时只是"放弃等待"，线程会自己把状态推到 `loaded`/`failed`，
+  不等这一次就等于"晚到的成功没人接手"，用户停在 `unpacked` 直到手动点修复）
+  → 若 `loaded/ready` 则 `_connect_quietly()`（`force=False`）。
+  两处都走**能力探测**（`getattr` + `_accepts_kwarg`）：老 runtime / 测试替身没有
+  `wait_load_settled` 或它没有 `timeout` 形参时**跳过**而不是硬调（硬调是 `AttributeError`
+  或永久挂住，两种都比"这次不自动连"糟）。
 - **`on_shutdown`**：`cancel_download(grace=0.3)` → `destroy()`，外层 `wait_for(..., 0.9)` 总闸
   （宿主只有 1.5s，且钩子内部无超时）。超闸或异常时走 `destroy_nowait()`：不等待地把
   `Stop→Destroy` 丢给 daemon 线程、状态落 `ABSENT`，而不是把 C 线程留给宿主 `terminate()`。
@@ -2231,6 +2268,14 @@ sequenceDiagram
 - (+) 可测：`_render_error(code)` 可以用「码 → 是否含路径」做断言，`test_service.py` 能守住"绝不泄漏绝对路径"。
 - (+) 日志与聊天分离：日志拿 `exc.to_dict()`（完整诊断），聊天拿模板（已脱敏）。
 - (−) 新增一个异常码必须同时改两处（`ErrorCode` + 映射表）。为此加契约测试：遍历 `ErrorCode` 断言每个码都在映射表里有条目、且映射表的键集合与 `ErrorCode` 完全相等——**漏一个就红灯**。
+
+**这条边界同样管"进度文案"**（A1898 ⑦ 的落地口径）：`maa/runtime.py` 的 `_PROVISION_PHASE_TEXT`
+是**喂宿主进度回调/日志**的（`"下载引擎中…"`，带省略号、语气不完整）；用户可见的半句在
+`companion/service.py::_PROGRESS_PHASE_TEXT`（`"正在下载引擎"` / `"引擎包下好了，正在校验"` …），
+由 `_state_line` 拼成 `"…喵，已经 55% 了。"`。**两处各留一份"词"，不留逻辑** ——
+runtime 不知道宿主的语气与媒介（ADR-003 的背景原话），service 不该去解析 sink 的自由文本。
+反面例子就是直接复用：`"下载引擎中…喵，已经 55% 了。"` 是病句，而病句在文案层最容易
+被当成"实现细节"放过去。
 
 ---
 

@@ -68,6 +68,7 @@ from ..maa.errors import (
     ErrorCode,
     UnpackFailure,
 )
+from .knowledge import looks_like_stage_code
 from .logic import AdviceBundle, CompanionLogic, PlayerContext
 
 logger = logging.getLogger(__name__)
@@ -524,6 +525,31 @@ STATE_LABEL: Final[Mapping[str, str]] = {
 
 为什么不复用 ``STATE_TEXT``：那是整句，嵌进句子会变成
 "引擎还在 正在搬引擎 阶段"这种病句。两张表各司其职，改一张不会污染另一张。
+"""
+
+PROGRESS_PHASES: Final[frozenset[str]] = frozenset(
+    {"download", "verify", "unpack", "commit", "finalize"}
+)
+"""``progress_phase`` 的**封闭词表**（与 ``maa/runtime.py::_PROGRESS_PHASE_TEXT`` 同源）。
+
+在这里再挡一次的理由：runtime 给的阶段键会进 ``data`` 与用户文案，而它是 runtime 的
+自由字段 —— 万一将来上游加了一个"带路径/带自由文本"的阶段值，白名单外的值一律丢弃，
+比"信任上游永远只给这五个"安全（与 ``_snapshot`` 的逐键白名单同一套纪律）。
+"""
+
+_PROGRESS_PHASE_TEXT: Final[Mapping[str, str]] = {
+    "download": "正在下载引擎",
+    "verify": "引擎包下好了，正在校验",
+    "unpack": "正在解压引擎",
+    "commit": "正在落定引擎文件",
+    "finalize": "引擎包就绪，正在装载",
+}
+"""阶段键 → **用户可见**的半句（``_state_line`` 用）。
+
+为什么不直接复用 runtime 的 ``_PROGRESS_PHASE_TEXT``（那边是"下载引擎中…"这类
+**进度回调**文案）：它带省略号、面向宿主进度条/日志，嵌进 `"…喵，已经 55% 了。"`
+会变成 `"下载引擎中…喵，已经 55% 了。"` —— 标点与语气都不对。用户文案归本层
+（ADR-003），sink 文案归 runtime，两边各留一份**词**（不是各留一份逻辑）。
 """
 
 _KIND_DOMAINS: Final[Mapping[ErrorCode, Any]] = {
@@ -1251,6 +1277,64 @@ def _normalize_push_reason(raw: Any) -> str:
     return "transport_error"
 
 
+_PUSH_RETRY_ADVICE: Final[Mapping[str, str]] = {
+    "backpressure": "聊天窗这会儿有点挤，过一会儿再发一次就成了",
+    "transport_error": "消息通道打了个嗝，过一会儿再发一次就成了",
+    "transport_unavailable": "现在没有可用的消息通道，等它回来再发一次",
+    # 确定性失败：**不能**建议"再发一次"。这条一个字节都没上线，原样重发必然同样被拒，
+    # 唯一出路是让这张图变小（换更小的画面/分辨率再截，或干脆用 save 要文件）。
+    "payload_too_large": "这条整条超了宿主上限，重发没用 —— 得让这张图变小（截个更小的画面再试）",
+}
+"""``submitted=False`` 的四个稳定码 → **给用户**的一句处置建议（A1898 ①）。
+
+与 :data:`_PUSH_REJECT_HINT` 的分工：那张表只进日志/诊断（"这条为什么被拒"），
+这张表**进聊天文案**（"那我现在能做什么"）。两者不可合并 —— 诊断说的是宿主侧原因，
+用户侧要的是可执行动作，而且其中 ``payload_too_large`` 的动作恰好是"别重试"。
+"""
+
+_RETRYABLE_PUSH_REASONS: Final[frozenset[str]] = frozenset(
+    {"backpressure", "transport_error", "transport_unavailable"}
+)
+"""**重发可能成功**的三个原因码。``payload_too_large`` 故意不在里面（确定性失败）。
+
+``retryable`` 只进 diagnostics：它是给维护者/未来重试策略看的，
+**不进**聊天文案（用户不需要知道我们内部分了几类码）。
+"""
+
+
+def _is_retryable_push_reason(reason: str | None) -> bool:
+    """推送被拒的原因是否"过一会儿重发可能成"。白名单外一律 ``False``（不承诺）。"""
+    return reason in _RETRYABLE_PUSH_REASONS
+
+
+def _push_failed_text(
+    head: str,
+    reason: str | None,
+    *,
+    saved: Path | None,
+    save_requested: bool,
+) -> str:
+    """推送被拒时的聊天文案：**说清"图没送到" + 处置建议 + 本地是否有副本**。
+
+    为什么要单独成函数（A1898 ①）：这与"没图可发"是**两种**失败，措辞也必须不同 ——
+    "没图可发"是"我一张图都没拼出来"，这里是"图拼好了、但整条消息没上线"。
+    混成一句会让用户以为插件连截图都没截到。
+
+    ``saved`` 只用来**说有没有副本**，绝不拼路径（A1865 ⑧ 的口径：
+    路径只在 ``save=True`` 的 ``data["path"]`` 里出现）。
+    """
+    advice = _PUSH_RETRY_ADVICE.get(reason or "", _PUSH_RETRY_ADVICE["transport_error"])
+    text = f"{head}，可是这条没上线，图没送到喵 —— {advice}。"
+    if saved is not None:
+        # 只说"有没有副本"，**不拼路径**；也不要在这里写 markdown（聊天窗按纯文本渲染）。
+        text += (
+            "另外按你说的另存了一份在缓存目录里（不在这条对话里）。"
+            if save_requested
+            else "我这边缓存里留了一份，聊天窗里没有。"
+        )
+    return text
+
+
 _OPERATOR_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[,，、;；/|\s]+")
 """干员名单的分隔符集合（中英文逗号、顿号、分号、斜杠、竖线、空白）。"""
 
@@ -1353,8 +1437,17 @@ class CompanionService:
           2. 大图 → ``await upload_image(...)``，把**宿主返回的 part 原样**放进 parts；
           3. upload 不可用/失败 → 落盘并在文案里说"已存到缓存目录"（**不说绝对路径**）。
 
+        **``delivered`` 的判据是"图真的到了那条消息里"，不是"拼出了 image part"**
+        （A1898 ①）：``(有图 part) and pushed``。``_push`` 返回 ``submitted=False``
+        （backpressure / transport_error / payload_too_large）时图一个字节都没上线，
+        这条必须是 ``ok=False`` —— 否则 ``_reply`` 把它映射成 ``Ok``，用户看到"截好了喵"
+        而聊天窗空白，只会反复重试。两种"没送到"的原因分开说：
+        "没图可发"（上传失败且落盘）与"发了但没上线"（推送被拒，可能可重试）。
+
         ``save=True`` 只**额外**落一份盘（用户要的是文件），并且**只有这种情况**才把路径
         放进 entry 的 ``data["path"]``（见 :attr:`CaptureOutcome.path_visible`）。
+        **``save=True`` 不会把"没上线"变成成功**：文件在缓存里、图不在聊天窗，仍是 ``Err``，
+        只是文案里如实说"另存了一份"。
         """
         diagnostics: dict[str, Any] = {"save": bool(save)}
         try:
@@ -1414,7 +1507,10 @@ class CompanionService:
             saved = saved or self._save_bytes(data, "capture")
 
         delivered = bool(image_parts)
-        head = f"博士，画面拿到啦喵～ {width}×{height}"
+        # ``base_head`` 只陈述**已经成立的事实**（尺寸）。"让宿主压一下再发"这类**承诺**
+        # 不能写在这里：推送被拒时那句话会变成假话（A1898 ① 的文案口径）。
+        base_head = f"博士，画面拿到啦喵～ {width}×{height}"
+        head = base_head
         if delivered and too_large:
             # 走的是宿主的 upload（它会转 JPEG、长边压到 ≤2048），如实说一句，
             # 别让用户以为聊天窗里那张就是原图。
@@ -1443,10 +1539,11 @@ class CompanionService:
             diagnostics.update(
                 {"width": width, "height": height, "bytes": len(data),
                  "pushed": pushed, "reason": reason,
-                 "delivered": False, "upload_failed": upload_failed}
+                 "delivered": False, "undelivered": "no_image",
+                 "retryable": False, "upload_failed": upload_failed}
             )
             logger.info(
-                "capture undelivered: %dx%d %d bytes pushed=%s",
+                "capture undelivered (no image part): %dx%d %d bytes pushed=%s",
                 width, height, len(data), pushed,
             )
             return CaptureOutcome(
@@ -1476,9 +1573,43 @@ class CompanionService:
             priority=4,
         )
 
+        if not pushed:
+            # **有图 part 但推送被拒 = 图没送到**（A1898 ①）：``_push`` 的
+            # ``submitted=False`` 意味着这条消息一个字节都没上线，聊天窗里什么都没有。
+            # 判据必须包含这一项，否则"交付失败返回 Err"只覆盖了"没图可发"那一半。
+            text = _push_failed_text(base_head, reason, saved=saved, save_requested=bool(save))
+            diagnostics.update(
+                {"width": width, "height": height, "bytes": len(data),
+                 "pushed": False, "reason": reason,
+                 "delivered": False, "undelivered": "push_rejected",
+                 "retryable": _is_retryable_push_reason(reason)}
+            )
+            logger.info(
+                "capture undelivered (push rejected): %dx%d %d bytes reason=%s",
+                width, height, len(data), reason,
+            )
+            return CaptureOutcome(
+                ok=False,
+                image=data,
+                width=width,
+                height=height,
+                image_format="png",
+                parts=tuple(parts),
+                pushed=False,
+                push_failure_reason=reason,
+                # ``save=True`` 时"文件确实在缓存里"是**事实**，保留在 outcome 里
+                # （``path_visible`` 决定它只进 data 的 ``path``，不进聊天文案）。
+                saved_path=saved,
+                too_large_for_inline=too_large,
+                error=None,
+                user_text=text,
+                diagnostics=diagnostics,
+                path_visible=bool(save),
+            )
+
         diagnostics.update(
             {"width": width, "height": height, "bytes": len(data),
-             "pushed": pushed, "reason": reason, "delivered": True}
+             "pushed": True, "reason": None, "delivered": True}
         )
         logger.info(
             "capture ok: %dx%d %d bytes saved=%s pushed=%s",
@@ -1510,8 +1641,9 @@ class CompanionService:
         state = str(snapshot.get("state") or self._state_value())
         progress = snapshot.get("download_progress", self._download_progress())
         progress_int = progress if isinstance(progress, int) and not isinstance(progress, bool) else None
+        phase = snapshot.get("progress_phase") or self._progress_phase()
 
-        lines = [self._state_line(state, progress_int)]
+        lines = [self._state_line(state, progress_int, phase)]
         device = snapshot.get("device")
         if isinstance(device, Mapping):
             lines.append(self._device_line(device))
@@ -1526,7 +1658,7 @@ class CompanionService:
 
         parts: list[MessagePart] = [_text("\n".join(line for line in lines if line))]
         user_text = "；".join(line for line in lines if line)
-        dedupe = f"status:{state}:{progress_int}:{error_code}"
+        dedupe = f"status:{state}:{phase or '-'}:{progress_int}:{error_code}"
         pushed, _reason = await self._push(
             parts,
             source="arknights_status",
@@ -1535,7 +1667,7 @@ class CompanionService:
             priority=2,
             dedupe_key=dedupe,
         )
-        diagnostics = {"pushed": pushed, "state": state, "progress": progress_int}
+        diagnostics = {"pushed": pushed, "state": state, "progress": progress_int, "phase": phase}
         return StatusOutcome(
             ok=True,
             snapshot=snapshot,
@@ -1557,7 +1689,14 @@ class CompanionService:
         全仓无人读，且只 ``except EngineError``（非 EngineError 会越过本层变成入口异常）。
         """
         stage_text = (stage or "").strip()
-        diagnostics: dict[str, Any] = {"stage": stage_text, "concern": bool(concern)}
+        # ``stage_shaped`` 只进 diagnostics（给维护者看"这个输入像不像代号"），
+        # 原文**不进** diagnostics：``stage`` 是模型可控文本，本层与 ``concern`` 同一口径
+        # （只做归类，不回显。见 ``_reply_concern``）。
+        diagnostics: dict[str, Any] = {
+            "stage_len": len(stage_text),
+            "stage_shaped": looks_like_stage_code(stage_text),
+            "concern": bool(concern),
+        }
         ocr_ok = False
         ocr_error: str | None = None
         ocr_text = ""     # OCR 结果回收未接（v1），所以这里恒为空；不假装有内容。
@@ -1577,8 +1716,11 @@ class CompanionService:
         ).stage
 
         # 陪玩记忆的**唯一**写点（A1865 ⑤）：只记"最近分析过的关卡"。
+        # **只写真正命中库里的代号**（A1898 ⑤）：``resolved_stage`` 在"形状合规但库里没有"
+        # 时也是非空的（如 ``H7-4``），把它写进记忆等于让"我分析过的关卡"这个字段
+        # 记住一堆我根本没有资料的东西 —— 下次读记忆的人会以为我分析过它。
         # 干员/仓库识别本轮没接，那两格缓存就一直是 null —— 不伪造。
-        if resolved_stage:
+        if resolved_stage and self._logic.knowledge.stage(resolved_stage) is not None:
             await self._set_store("last_stage", resolved_stage)
 
         lines = [advice.summary, *advice.tips]
@@ -2048,7 +2190,17 @@ class CompanionService:
             return progress
         return None
 
-    def _snapshot(self, *, include_engine_root: bool = False) -> dict[str, Any]:
+    def _progress_phase(self) -> str | None:
+        """``download`` / ``verify`` / ``unpack`` / ``commit`` / ``finalize``，其余为 ``None``。
+
+        与 :meth:`_download_progress` 同一套写法（``getattr`` + 形状校验），理由也一样：
+        老 runtime / 测试替身没有这个属性时只丢这个字段，不要让入口炸。
+        **白名单外的值一律丢弃**（见 :data:`PROGRESS_PHASES`）：这个值会进用户文案与 ``data``。
+        """
+        phase = getattr(self._runtime, "progress_phase", None)
+        return phase if isinstance(phase, str) and phase in PROGRESS_PHASES else None
+
+    def _snapshot(self) -> dict[str, Any]:
         """取一份**白名单**状态快照，可直接进 entry 的 ``data``（模型读得到）。
 
         **不是** ``dict(runtime.status_snapshot())``。原始快照里有四类绝不能出模型的东西：
@@ -2059,9 +2211,11 @@ class CompanionService:
           * ``target`` / ``archive`` / ``root`` —— 同上。
 
         所以这里**逐键白名单重建**：只挑封闭词表的标量（``state`` / ``kind`` / ``shape``
-        / ``progress`` …）。``engine_root`` 是唯一刻意保留的绝对路径，且只给
-        ``arknights_status`` / ``arknights_engine_repair`` 两个入口（用户必须知道把包放哪），
-        所以它由 ``include_engine_root`` 显式开关，不当默认值。
+        / ``progress`` …）。**出口不含任何绝对路径**（A1898 ②/⑧）：原先那个
+        ``include_engine_root=True`` 开关**全仓没有调用方**（``config.example.toml`` 却写着
+        "从 ``data.engine_root`` 读"，于是文档描述了一条不存在的路径），本轮直接删掉这个
+        参数；引擎位置改为只进日志，用户侧"包该放哪"由 ``render_error`` 的错误文案说
+        （那是用户主动触发的排障文本，不是随时可读的 ``data``）。
 
         白名单而不是黑名单，是因为新增字段的人只会往"看起来有用"的方向加：
         黑名单每漏一次就是一次泄漏，白名单每漏一次只是少给一个字段。
@@ -2080,6 +2234,15 @@ class CompanionService:
         else:
             # 键一定存在，值可以是 None —— "不在下载"与"还没报上来"必须可区分。
             safe["download_progress"] = None
+
+        # 进度**阶段**（A1898 ⑦）：``download`` / ``verify`` / ``unpack`` / ``commit`` /
+        # ``finalize``，封闭词表。与 ``download_progress`` 成对读才有意义
+        # （``55 + verify`` = "校验中 55%"），所以一起进白名单。
+        # 过一遍白名单而不是直接透传：这个键是 runtime 的自由字段，将来加一个带路径/自由文本
+        # 的阶段值时，这里会自动把它挡掉（与整份快照"逐键重建"同一条纪律）。
+        phase = raw.get("progress_phase")
+        if isinstance(phase, str) and phase in PROGRESS_PHASES:
+            safe["progress_phase"] = phase
 
         # release_version 是版本串（如 "6.22.0"），不是路径，可以给。
         version = raw.get("release_version")
@@ -2145,25 +2308,42 @@ class CompanionService:
                         )
                 safe["instance_option_keys"] = option_keys
 
-        if include_engine_root:
-            safe["engine_root"] = str(self._engine_root)
-
         return safe
 
-    def _state_line(self, state: str, progress: int | None) -> str:
+    def _state_line(self, state: str, progress: int | None, phase: str | None = None) -> str:
         """七态 + 进度 → 一句人话。进度播报**节流**（同百分比不重复推）。
 
-        ``progress is None`` 时**不许**渲染成 0%：None 的意思是"进度还没报上来"，
-        说成 0% 会让用户以为卡住了，实际可能只是后台任务还没跑到第一次回调。
+        **判据是 ``progress is not None``，不是"状态等于 downloading"**（A1898 ⑦）：
+        runtime 已经把进度窗口放宽到"下载 / 校验 / 解压换入"三态（``verified`` 55%、
+        ``unpacked`` 60–100 都算），再按状态卡一次就等于把数字挡在门外 —— 用户在最长的
+        那一段（295 MB 重读校验 + ≈1 GB 落盘解压）看到的是"没动静"。
+
+        **措辞按 ``phase`` 选，不写死"下载"**：``state=verified`` 的 ``STATE_TEXT`` 是
+        "引擎包下好了、校验通过"，直接拼上"已经 55% 了"会自相矛盾（通过了怎么才 55%）。
+        所以有 phase 时用它作句子主干（"正在校验喵，已经 55% 了"），没有才退回状态文案。
+
+        ``progress is None`` 时**不许**渲染成 0%：None 的意思是"进度还没报上来"
+        （`downloading` 开头的那个瞬间）或"确实没有进度可报"（非推进态），
+        说成 0% 会让用户以为卡住了。
         """
         label = STATE_TEXT.get(state, f"未知阶段（{state}）")
-        if state == "downloading":
-            if progress is None:
-                return f"{label}喵（进度还没报上来，先别急着以为卡住了）。"
-            key = f"progress:{progress}"
+        phase_label = _PROGRESS_PHASE_TEXT.get(phase or "")
+        head = phase_label or label
+
+        if progress is not None:
+            # 节流键带上 phase：同一个百分比在**不同阶段**是两件不同的事
+            # （49% 下载 vs 55% 校验），只按数字去重会把后一段的首报吞掉。
+            key = f"progress:{phase or state}:{progress}"
             if not self._claim_notice(key):
-                return f"{label}喵，还是 {progress}%。"
-            return f"{label}喵，已经 {progress}% 了。"
+                return f"{head}喵，还是 {progress}%。"
+            return f"{head}喵，已经 {progress}% 了。"
+        if state == "downloading":
+            return f"{head}喵（进度还没报上来，先别急着以为卡住了）。"
+        if phase_label:
+            # 有阶段、没数字：照实说阶段，**不编一个百分比**。
+            # 措辞刻意避开"进度还没报上来"—— 那句是 `downloading` 专有的（任务刚起、
+            # 第一次回调还没到），两种"没有数字"的原因不同，混用会让排障看错方向。
+            return f"{phase_label}喵（这一刻还没有具体百分比，别当成 0% 就行）。"
         return f"{label}喵。"
 
     def _device_line(self, device: Mapping[str, Any]) -> str:

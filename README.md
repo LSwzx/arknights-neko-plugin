@@ -186,8 +186,10 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 1. **失败不是永久失败。** 下载 / 校验 / 解压任一步失败，状态都只回 `absent`（可重试），
    不会把插件困在 `failed`。下次启动会自动重试；也可以立刻点 `arknights_engine_repair`。
    `failed` 只留给"装载失败 / 核心库命中多份"这类必须有人动手的情况。
-2. **要手动放置，路径只从 `arknights_status` 的 `data.engine_root` 读。** 不要照抄任何
-   文档里写死的路径——那个位置取决于宿主的用户数据目录，`data.engine_root` 是**真实绝对路径**。
+2. **要手动放置，路径看插件日志里的 `arknights engine root: …` 那一行。** 不要照抄任何
+   文档里写死的路径——那个位置取决于宿主的用户数据目录。**它不在任何入口的 `data` 里**
+   （绝对路径会带出用户名与目录结构，而 `data` 是模型读得到的地方）；引擎报
+   `engine.layout_invalid` / `engine.load_failed` 时，错误文案会把该目录直接写给你。
 3. **别放两份同名 `MaaCore.dll`。** 这是新版真正的坑（旧版是"只放单个文件会失败"，
    这条在新版已经不成立了）：`engine_root/`、`engine_root/bin/`、`engine_root/lib/`
    三处只允许命中**一份**，命中两份直接判 `engine.layout_invalid`——
@@ -250,8 +252,10 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
   并记一条 warning；以 `{` 开头却解析失败的串**不会**被当成路径硬塞给 MAA——
   那会表现成"连上了但截图很怪"，比"没配 extras"难查得多。
 - **引擎路径不可配置。** 没有 `resource_dir` / `maa_root` 这类键（旧版有，已删除）。
-  引擎只有 `data_path("maa")` 一个位置；这个真实路径会出现在 `arknights_status` 与
-  `arknights_engine_repair` 返回的 `data.engine_root` 里，手动放置时照着它放。
+  引擎只有 `data_path("maa")` 一个位置。这个**绝对路径不会出现在任何入口的 `data` 里**
+  （`data` 是模型读得到的地方，路径会带出用户名与目录结构）：插件启动时会把它记进日志
+  （`arknights engine root: …`），而"包该放哪"这句话由引擎报错时的文案说出来
+  （`engine.layout_invalid` / `engine.load_failed` 那两条会直接给出位置）。
 
 **资源加载范围：只支持国服官服。** MaaCore 没有任何 C API 能查询"当前连的是哪个客户端"
 （客户端类型是识别阶段模板匹配出来的内部状态），所以插件把范围写成**声明**：
@@ -263,17 +267,20 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 
 | 改法 | 生效时机 | 说明 |
 |---|---|---|
-| 插件设置页的配置项 | **立即**（无需重载） | 宿主发 `CONFIG_UPDATE` → 插件 `config_change` 钩子重读配置；`adb_*` 与两个派生项（`verbose_diagnostics` / `max_inline_image_mb`）都是**现读**的，下一次入口调用就用新值 |
+| 插件设置页的配置项 | **立即**（无需重载） | 宿主发 `CONFIG_UPDATE` → 插件 `config_change` 钩子直接用宿主递进来的**深合并后配置**（不再自己去读一次，省一次 IPC，也避免"读失败就把配置清空"）；`adb_*` 与两个派生项（`verbose_diagnostics` / `max_inline_image_mb`）都是**现读**的，下一次入口调用就用新值 |
 | 直接编辑 `plugin.toml` | **需要重载插件**（重载会重启插件进程） | 手动改文件不会触发 `config_change`，`startup` 只在进程启动时读一次 |
+| **删掉**某个配置项 | **需要重载插件** | 热更新传过来的是"深合并"结果：被删的键仍带着上一份值，钩子看不到"它没了"。想让默认值回来，只能重载（或重载后在设置页显式填默认值） |
 
 一个边角：宿主当前的"永久保存"模式还没实现（会返回 `permanent_not_implemented`），
 所以设置页的改动只保证**当前进程内**生效；重启进程后以 `plugin.toml` 为准。
+另外**读配置失败不再等于"配置全空"**：读不到时插件保留上一份值并记一条 warning，
+第一次入口调用还会再试一次 —— 用户不会因为一次 IPC 抖动就丢掉所有设置。
 
 ## 7 个入口
 
 | 入口 ID | 功能 | 超时预算 | 说明 |
 |---|---|---|---|
-| `arknights_capture` | 截图 | 30 s | 小图内联进聊天窗，大图先上传；上传不可用时落盘并只说"已存到缓存目录"。`save=true` 另存一份，**此时才**在 `data.path` 里给绝对路径（不进聊天窗） |
+| `arknights_capture` | 截图 | 30 s | 小图内联进聊天窗，大图先上传（上传超时 10 s）；上传不可用时落盘并只说"已存到缓存目录"。**只有图真的进了聊天窗才算成功**：推送被拒（`backpressure` / `transport_error` / `payload_too_large`）时入口返回失败并区分"没图可发"与"发了没上线"，后者会告诉你"过一会儿再发一次"或"只能把图变小"。`save=true` 另存一份，**此时才**在 `data.path` 里给绝对路径（不进聊天窗） |
 | `arknights_status` | 引擎状态 | SDK 默认 | 七态 / 下载进度 / 设备连接 / 最近故障码。**恒成功**——查状态本身不会失败。同时注册了 `llm_tool`，模型可直接查进度 |
 | `arknights_analyze_stage` | 关卡分析 | 60 s | 给了 `stage`（如 `1-7` / `第1章 1-7` / `CE-5`）就做纯文本分析，不依赖设备；**不给不会截图**（OCR 未接线），只回通用建议 + `ocr_error_code="ocr.not_wired"` |
 | `arknights_roguelike_advice` | 肉鸽建议 | 30 s | 集成战略的启发式建议，最多三条。**纯静态知识，不联网、不读设备** |
@@ -318,7 +325,9 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 
 **Q2：我想手动放置引擎（或下载一直失败）。**
 
-1. 调一次 `arknights_status`，看 `data.engine_root` 的真实路径；
+1. 找路径：插件启动时会往日志里写一行 `arknights engine root: <绝对路径>`；若之前已经报过
+   `engine.layout_invalid` / `engine.load_failed`，那条错误文案里也直接给了这个目录。
+   （它**不会**出现在任何入口的 `data` 里——`data` 是模型读得到的地方，绝对路径会带出用户名。）
 2. 从 MAA 官方 Release 下载 `MAA-v6.22.0-win-x64.zip` 并**解压到那个目录**，
    也就是让目录里直接出现 `MaaCore.dll` 和 `resource/`（`MaaCore.dll` 放在
    `engine_root/`、`engine_root/bin/` 或 `engine_root/lib/` 都可以，但**只能有一份**）；
@@ -359,25 +368,41 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 - `arknights_capture(save=true)` 的另存副本写到 `cache_path("maa")`，可随时整体清理。
 - 记忆只有三个键值：`operators_cache` / `depot_cache` / `last_stage`，由宿主 `store` 持久化
   （`plugin.toml` 里 `[plugin.store] enabled = true` 已开启）。**本轮只有 `last_stage` 有
-  写入方**（关卡分析成功时），另外两个要等干员 / 仓库识别接上，现在恒为 `null`。
-  读写失败一律回落 `None`，不影响入口成败。
+  写入方**（关卡分析且**该关卡真的在内置表里**时；库外的代号不记），另外两个要等干员 /
+  仓库识别接上，现在恒为 `null`。读写失败一律回落 `None`，不影响入口成败。
 - 仓库里**不含**任何引擎二进制或 `resource/`（见 `.gitignore`）；`data/` / `cache/` /
   `resource/` / `*.zip` / `*.dll` 全部不入库。
 
 ### 权限需求
 
-如实列四类真实能力（就这四类，**不只写"需要网络"这种笼统说法**）：
+真实能力清单（就这几条，不写"需要网络"这种笼统说法）：
 
-1. **外网下载引擎**：用 `urllib` 访问 `github.com` / `objects.githubusercontent.com` /
-   `release-assets.githubusercontent.com` 拉 MAA 官方 Release（约 295 MB），默认沿用系统代理；
-2. **`ctypes` 加载 DLL**：从 `data_path("maa")` 加载 `MaaCore.dll` 及其随包依赖；
-3. **写插件数据目录**：`data_path("maa")`（引擎本体、MAA 日志）与 `cache_path("maa")`
-   （截图另存 / 校验归档），不写系统目录、不写源码目录；
-4. **读用户配置**：`config.dump()` 读 `[arknights]` 段里的 7 个白名单键（不整包透传）。
+1. **外网下载引擎**：`urllib` 只访问 `github.com` / `objects.githubusercontent.com` /
+   `release-assets.githubusercontent.com`（https；白名单写死在 `maa/provision.py:ALLOWED_HOSTS`），
+   跟随 302 到资产主机。默认沿用系统代理，因此会读 `HTTP(S)_PROXY` / `ALL_PROXY`
+   （`use_env_proxy = false` 可关掉）。
+2. **`ctypes` 加载 DLL**：从 `data_path("maa")` 加载 `MaaCore.dll` 及其随包依赖。
+   静态扫描把它记为 `native_loader` 盲点——**宿主词表里没有"加载本机库"这个权限 id，声明不了**，
+   这一条只能靠盘外手段约束（见下）。
+3. **写插件自己的数据目录**：`data_path("maa")`（引擎本体、MAA 日志）与 `cache_path("maa")`
+   （截图 / 校验归档）。这两处都在宿主的插件存储目录内，属免声明范围
+   （`system.fs:write` 的语义是"写插件数据目录**以外**的文件"，本插件不写那里）。
+4. **读用户配置**：走宿主 `config.dump()` 读 `[arknights]` 段的 7 个白名单键（不整包透传），
+   不是文件读，同样不需要 `system.fs:read`。
+
+清单里声明了三项（`system.network:connect`、`system.env:read`、
+`plugin_sdk.main_agent.messages:push`，均写清 reason；网络带三个 hosts）。
+**这套声明今天不拦截任何调用**：宿主的两道执行开关（`capability_gate.REFUSES_CALLS`、
+`system_audit.REFUSES_SYSTEM_USES`）都还是 `False`。当前的实际效力只有三条：
+`neko-plugin check` / 市场 CI 的"声明 vs 扫描"比对（明确用到却没声明是 error）、
+隐私面板里"声明了没用到 / 用了没声明"的比对与 `system_use` 审计留痕、
+以及将来门禁打开时"未声明 = 拒绝"。**声明是为了可审计、为了门禁一开就正确，不是今天就挡住了谁。**
+
+**真正的兜底是另外两件事，而且它们今天就在生效**：下载包的 `sha256` 固定值校验
+（哈希不符当场删包）与 `https + 主机白名单`（表外主机直接 `REJECTED_SCHEME`，
+不降级、不重试、不跟随到白名单外）。
 
 它不需要管理员权限、不注册服务、不监听端口。
-**清单里不写 `[permissions.require.*]`**：宿主当前没有这套权限词表，写了只是"安全剧场"
-——真正能约束行为的只有代码本身（本仓的判据是"接口签名里不出现 URL/路径参数"这类结构约束）。
 
 ## 已知限制
 

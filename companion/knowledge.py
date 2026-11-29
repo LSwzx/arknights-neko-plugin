@@ -30,6 +30,7 @@ __all__ = [
     "BaseSkillFact",
     "GlossaryTerm",
     "KnowledgeBase",
+    "looks_like_stage_code",
     "BASE_ROOMS",
 ]
 
@@ -223,6 +224,31 @@ _SETTLEMENT_KEYWORDS: Final[tuple[str, ...]] = (
 # 只剥"章节前缀"，**不剥尾随字符** —— 尾随词（``1-7关卡``）交给 fullmatch 自然判失败，
 # 因为"从一串更长的文本里抠出一个像代号的子串"正是假匹配的来源（见 _normalize_stage_token）。
 _CHAPTER_PREFIX_RE: Final = re.compile(r"^第\s*[0-9一二三四五六七八九十]+\s*章\s*")
+
+# 关卡代号的**形状**（长度 + 字符集）：``1-7`` / ``12-20`` / ``CE-5`` / ``PR-A-2`` / ``S3-1``。
+# 每段 1~4 个字母数字，最多三段，用 ``-`` 连接 —— 这覆盖了方舟目前所有代号形态
+# （主线 ``N-M``、资源关 ``XX-N``、芯片关 ``PR-X-N``、突袭/活动 ``S3-1`` / ``WD-8``）。
+# 为什么必须判形状（A1898 ⑤）：``stage`` 是**模型传进来的**字符串，原先会被原样回显到
+# 聊天文案（``「…」这关我这边没有记录喵``）并写进 store；``concern`` 早就做了"只按关键词
+# 归类、原文绝不回显"，``stage`` 没做 —— 同一份输入口径不一致，等于留了一条"上游文本
+# 直接搬进模型上下文/持久化"的通道。形状合规的代号回显是安全的（有界字符集与长度）。
+_STAGE_CODE_SHAPE: Final = re.compile(r"[A-Za-z0-9]{1,4}(?:-[A-Za-z0-9]{1,4}){0,2}")
+_STAGE_CODE_MAX_LEN: Final = 12
+"""代号长度上限。库内最长的是 ``PR-A-2`` / ``12-20``（5~6 字符），12 留了一倍余量。"""
+
+
+def looks_like_stage_code(text: str) -> bool:
+    """``text`` 是否"**像一个**关卡代号"（形状判定，**不做库匹配**）。
+
+    只回答"这个字符串的形状像不像代号"，不回答"这关存不存在"——后者是
+    :meth:`KnowledgeBase.stage` 的事。两条分开的理由是文案要分档：
+    形状不像 → "这个代号看着不像关卡名"（不回显原文）；
+    形状像但库里没有 → "这关我这边没有记录"（回显是安全的，它已经过形状校验）。
+    """
+    candidate = (text or "").strip()
+    if not candidate or len(candidate) > _STAGE_CODE_MAX_LEN:
+        return False
+    return _STAGE_CODE_SHAPE.fullmatch(candidate) is not None
 
 
 def _normalize_stage_token(text: str) -> str | None:
@@ -478,14 +504,30 @@ class KnowledgeBase:
             # 有代号、没资料：**只说这件事**，不要"可能是你看错了"。
             # 措辞里刻意保留"没有记录"四个字：它是这条文案的**稳定语义**（"我的库没有"），
             # 下行（测试断言、未来的规则匹配）按它认这一档；数字按实际表算，不写死。
-            highlights.append(
-                f"「{resolved}」这关我这边没有记录喵"
-                f"（我只收录了 {len(self._stages)} 关的章节信息），打法和掉落我说不准。"
-            )
+            if looks_like_stage_code(resolved):
+                highlights.append(
+                    f"「{resolved}」这关我这边没有记录喵"
+                    f"（我只收录了 {len(self._stages)} 关的章节信息），打法和掉落我说不准。"
+                )
+            else:
+                # **形状不合规就不回显原文**（A1898 ⑤）：stage 是模型/上游可控文本，
+                # 超长或带中文/标点的串原样搬进聊天文案，等于把上游文本透传进模型上下文。
+                # 与 ``concern`` 同一口径（:meth:`_reply_concern` 只按关键词归类，原文不回显）。
+                highlights.append(
+                    "这个代号看着不像关卡名喵，给我像 1-7 / CE-5 这样的代号我就能说得更准。"
+                )
         else:
             highlights.append("还没认出是哪一关喵，给我代号（比如 1-7）我就能说得更准。")
 
         concern_reply = self._reply_concern(concern)
+
+        if fact is None and resolved and not looks_like_stage_code(resolved):
+            # 形状不合规的代号**不向下游传播**（A1898 ⑤）：``stage`` 还会进 summary、
+            # ``data.stage``、``last_stage`` —— 三处都是"模型或持久化读得到"的地方。
+            # 文案那一档已经换成"不像关卡名"，这里把值本身也清掉，
+            # 让"用户没报代号"与"报了一个怪串"在下游同形（都是"还不知道是哪一关"）。
+            resolved = ""
+
         return StageAdvice(
             stage=resolved,
             ocr_ok=bool(resolved),

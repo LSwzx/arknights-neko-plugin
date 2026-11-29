@@ -2102,6 +2102,32 @@ def _slow_create(factory: Any, delay: float, *, fail_with: BaseException | None 
     return factory
 
 
+def _slow_fail_create(factory: Any, delay: float, exc: BaseException) -> Any:
+    """`create_instance`：**先真发 `AsstCreateEx`、拖一会儿、再抛**。
+
+    与 `_slow_create(fail_with=…)` 的区别是关键：那个是**立刻**抛，于是"超时"永远
+    发生在失败**之后**，`_load_engine` 走的是"线程已结束"那条分支 —— 而 ⑩ c 要压的
+    正是"超时占位先写下、真因**随后**才到"的顺序（`_publish_load_failure` 必须用真因
+    **覆盖**占位，而不是被占位挡住）。
+    """
+    inner = factory.wrapper_factory
+
+    def make(**kwargs: Any) -> Any:
+        wrapper = inner(**kwargs)
+        real_create = wrapper.create_instance
+
+        def create(*args: Any, **kw: Any) -> Any:
+            real_create(*args, **kw)      # 可观测：AsstCreateEx 真的发出去了
+            time.sleep(delay)
+            raise exc
+
+        wrapper.create_instance = create
+        return wrapper
+
+    factory.wrapper_factory = make
+    return factory
+
+
 def _maa_load_threads() -> int:
     return len([t for t in threading.enumerate() if t.name == "maa-load"])
 
@@ -2118,9 +2144,12 @@ def test_l17_load_timeout_is_not_failure_and_never_double_loads():
 
       ① **超时语义**：`create_instance` 慢 0.6s、`load_timeout=0.2` →
          超时那一刻 `state == "unpacked"`（**不是** failed）、`last_error` 是
-         `EngineLoadFailed` 且 `reason` 含 `still running`、`load_inflight is True`；
+         `EngineLoadFailed` 且 `reason` 含 `still running`、`load_inflight is True`、
+         `snapshot['load_wait_timed_out'] is True`；
          线程跑完后 `load_inflight is False` 且 `state == "loaded"`
-         （"它随后成功会自己把状态推上去"——这句是 ① 的另一半，不能只测前半）。
+         （"它随后成功会自己把状态推上去"——这句是 ① 的另一半，不能只测前半），
+         **并且** `last_error is None` / `snapshot['error'] is None`（占位 error 被清），
+         而 `load_wait_timed_out` 仍为 True（"等超时过"是事实留痕，不是错误状态）。
       ② **单飞**：装载中再走一次 `bootstrap(force=True)`（= repair 路径）→
          `AsstCreateEx` 仍为 1、`maa-load` 线程 ≤1。
          没有单飞时两条线程各 `create_instance()`，后完成者覆盖 `_handle`/`_adapter`，
@@ -2128,11 +2157,22 @@ def test_l17_load_timeout_is_not_failure_and_never_double_loads():
       ③ **反向守卫**：让 `create_instance` 立刻抛 `EngineLoadFailed` →
          `state == "failed"` 且 `last_error` 是**真因**，不是超时文案
          （超时文案会把"dlopen 缺依赖"永久掩埋）。
+      ④ **反面守卫（晚到失败）**：先超时占位、**随后**线程才失败 →
+         `last_error` 必须被**真因覆盖**（`_publish_load_failure` 在 UNPACKED 上落 FAILED），
+         `snapshot['error']` 有结构化故障码，`load_wait_timed_out` 仍是 True。
+         没有这一段，"成功后清 error"会退化成"任何成功都清"，把真实故障抹掉。
+      ⑤ **`wait_load_settled`**：无 flight → True（立刻）；飞行中 `timeout=0.05` → False；
+         落定 → True；且 await 前后 `state` 与 `AsstCreateEx` 计数**完全不变**（纯观测）。
+      ⑥ **驱动接手**：`state=unpacked` + `load_inflight=True` 时驱动协程**不许退出**；
+         落定（loaded）后自动连接，`runtime.connect` 与 fake lib 的 `AsstAsyncConnect`
+         都**恰好 1 次**（0 = 没接手；>1 = 和 repair 抢实例）。
 
     为什么 ② 里不断言 `state` / `last_error`：`bootstrap(force=True)` 会先
     `cancel_download()`（那是 repair 的真实语义），它会改写 `last_error`；两件事混在
     一条断言里，"状态不对"到底是装载的问题还是取消的问题就说不清了。
     """
+    _P()      # 先跑一遍插件根加载：`arknights_neko_plugin.maa.errors` 要靠它注册包
+              # （否则单跑 `--id L17` 会 `ModuleNotFoundError`；全量跑时被前面的用例挡住）
     E = importlib.import_module(f"{PKG}.maa.errors")
 
     # ① 超时语义
@@ -2169,6 +2209,7 @@ def test_l17_load_timeout_is_not_failure_and_never_double_loads():
                 seen["state_at_timeout"] = _state(rt)
                 seen["inflight_at_timeout"] = rt.status_snapshot()["load_inflight"]
                 seen["error_at_timeout"] = rt.last_error
+                seen["timed_out_flag"] = rt.status_snapshot().get("load_wait_timed_out")
                 await _until(
                     lambda: rt.status_snapshot()["load_inflight"] is False,
                     timeout=15.0,
@@ -2176,6 +2217,10 @@ def test_l17_load_timeout_is_not_failure_and_never_double_loads():
                 )
                 seen["state_after"] = _state(rt)
                 seen["creates_after"] = factory.fake.calls_of("AsstCreateEx")
+                # ⑩ b：**晚到的成功**必须把那条占位 error 清掉，但"我等到超时了"要留痕
+                seen["error_after"] = rt.last_error
+                seen["snapshot_error_after"] = rt.status_snapshot().get("error")
+                seen["timed_out_flag_after"] = rt.status_snapshot().get("load_wait_timed_out")
 
             exc = _run_phase(lambda: asyncio.run(phase()))
             assert exc is None, f"① 阶段抛异常：{_fail_text(exc)}"
@@ -2208,6 +2253,30 @@ def test_l17_load_timeout_is_not_failure_and_never_double_loads():
             )
             assert seen["creates_after"] == 1, (
                 f"整段跑完 AsstCreateEx 共 {seen['creates_after']} 次（应 1 次）"
+            )
+            # ⑩ a：超时**这件事本身**必须留痕（否则"我等到超时了"与"装载失败"混成一种）
+            assert seen["timed_out_flag"] is True, (
+                "超时那一刻 `status_snapshot()['load_wait_timed_out']` 不是 True —— "
+                "状态页无法区分'等超时了但线程还在跑'与'真失败了'"
+            )
+            # ⑩ b：晚到的成功 → 占位 error 清掉，但留痕不消失
+            assert isinstance(seen["error_at_timeout"], E.EngineLoadFailed), (
+                "前置不成立：超时那一刻应当留下一条占位 error"
+            )
+            assert "still running" in str(getattr(seen["error_at_timeout"], "reason", "")), (
+                "前置不成立：占位 error 的 reason 应含 'still running'"
+            )
+            assert seen["error_after"] is None, (
+                f"装载线程成功之后 `last_error` 仍是 {seen['error_after']!r} —— "
+                "用户会看到'引擎装好了'同时挂着一条 `engine.load_failed`，"
+                "然后去点修复/重下，而引擎此刻是可用的"
+            )
+            assert seen["snapshot_error_after"] is None, (
+                f"成功后 `status_snapshot()['error']` 仍非空：{seen['snapshot_error_after']!r}"
+            )
+            assert seen["timed_out_flag_after"] is True, (
+                "成功后 `load_wait_timed_out` 被清掉了 —— 它是**事实留痕**（确实等超时过），"
+                "不是错误状态；清掉就等于把'这次为什么慢'从诊断里删了"
             )
 
     # ② 单飞：装载中再走一次 repair 路径
@@ -2299,6 +2368,218 @@ def test_l17_load_timeout_is_not_failure_and_never_double_loads():
                 f"真因被'超时'文案覆盖了：{reason!r}"
             )
 
+    # ④ ⑩ c · **反面守卫**：超时占位之后线程**失败** → 真因必须覆盖占位
+    #
+    # 没有这一段，"成功后清 error"会退化成"任何 LOADED/任何成功都清" ——
+    # 一次真实的 dlopen 失败会被后到的成功抹掉，用户永远查不到原因。
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp,
+            fetcher=_instant_fetcher(),
+            overrides={"load_timeout": 0.2},
+            home="home-latefail",
+        ) as (plugin, factory):
+            real_cause = E.EngineLoadFailed(
+                library_path=_engine_root(plugin) / "MaaCore.dll",
+                symbol="AsstCreateEx",
+                reason="dlopen failed: missing libc++ (case injected, late)",
+            )
+            _slow_fail_create(factory, 0.6, real_cause)
+            late: dict[str, Any] = {}
+
+            async def phase4() -> None:
+                await plugin._on_command_loop_start()
+                rt = plugin._runtime
+                assert rt is not None
+                await _until(
+                    lambda: rt.status_snapshot().get("load_wait_timed_out") is True,
+                    timeout=15.0,
+                    what="超时占位已写下（load_wait_timed_out=True）",
+                )
+                late["placeholder"] = rt.last_error
+                await _until(
+                    lambda: _state(rt) in ("failed", "loaded"),
+                    timeout=20.0,
+                    what="晚到的失败落定",
+                )
+                late["state"] = _state(rt)
+                late["error"] = rt.last_error
+                late["snapshot_error"] = rt.status_snapshot().get("error")
+                late["timed_out_flag"] = rt.status_snapshot().get("load_wait_timed_out")
+
+            exc = _run_phase(lambda: asyncio.run(phase4()))
+            assert exc is None, f"④ 阶段抛异常：{_fail_text(exc)}"
+            assert isinstance(late["placeholder"], E.EngineLoadFailed) and "still running" in str(
+                getattr(late["placeholder"], "reason", "")
+            ), (
+                "前置不成立：超时那一刻应当先写一条 'still running' 的**占位** error，"
+                f"实际 {late['placeholder']!r}"
+            )
+            assert late["state"] == "failed", (
+                f"线程真失败后 state={late['state']!r}（应为 failed）—— "
+                "停在 unpacked 会让状态页永远说'还在装'"
+            )
+            assert isinstance(late["error"], E.EngineLoadFailed), (
+                f"last_error 是 {type(late['error']).__name__}（期望 EngineLoadFailed）"
+            )
+            reason = str(getattr(late["error"], "reason", ""))
+            assert "case injected, late" in reason, (
+                f"占位 error 没有被真因覆盖（reason={reason!r}）—— "
+                "`_publish_load_failure` 必须在 UNPACKED 上落 FAILED 并写下真因，"
+                "否则'缺少 libc++'这类问题会被'我等到超时了'永久掩埋"
+            )
+            assert "still running" not in reason, (
+                f"留给用户/诊断的还是占位文案：{reason!r}"
+            )
+            snapshot_error = late["snapshot_error"]
+            assert isinstance(snapshot_error, dict) and snapshot_error.get("code"), (
+                f"`status_snapshot()['error']` 没有结构化故障码：{snapshot_error!r} —— "
+                "状态页会说'失败了'但说不出失败在哪一段"
+            )
+            assert late["timed_out_flag"] is True, (
+                "失败覆盖占位时把 `load_wait_timed_out` 也清了 —— "
+                "它是事实留痕，不是错误状态"
+            )
+
+    # ⑤ ⑩ d · `wait_load_settled`：三种返回 + **只观测**
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp,
+            fetcher=_instant_fetcher(),
+            overrides={"load_timeout": 0.2},
+            home="home-settle",
+        ) as (plugin, factory):
+            _slow_create(factory, 1.0)
+            settle: dict[str, Any] = {}
+
+            async def phase5() -> None:
+                await plugin._on_command_loop_start()
+                rt = plugin._runtime
+                assert rt is not None
+                # ① 从来没有 flight 的 runtime → 立刻 True
+                bare = factory(
+                    engine_root=_engine_root(plugin),
+                    user_dir=_engine_root(plugin),
+                    data_dir=plugin.data_path(),
+                    cache_dir=_cache_root(plugin),
+                    release=_spec(),
+                )
+                try:
+                    settle["no_flight"] = await bare.wait_load_settled(timeout=0.05)
+                finally:
+                    await bare.destroy()
+                await _until(
+                    lambda: rt.status_snapshot()["load_inflight"] is True,
+                    timeout=15.0,
+                    what="装载线程起飞（settle 段）",
+                )
+                # 基线必须等 `AsstCreateEx` **真的发出**之后再取：线程起飞与"调进 C"
+                # 之间有一个几十微秒的窗口，在窗口里取基线会把线程自己的推进
+                # 误判成"wait_load_settled 触发了 C 调用"（实测过一次假红）。
+                await _until(
+                    lambda: factory.fake.calls_of("AsstCreateEx") == 1,
+                    timeout=15.0,
+                    what="AsstCreateEx 已发出（settle 段基线）",
+                )
+                # ② 未落定 → False；且**只观测**：state 与 C 调用数都不许动
+                before_state = _state(rt)
+                before_creates = factory.fake.calls_of("AsstCreateEx")
+                settle["not_settled"] = await rt.wait_load_settled(timeout=0.05)
+                settle["state_unchanged"] = _state(rt) == before_state
+                settle["creates_unchanged"] = (
+                    factory.fake.calls_of("AsstCreateEx") == before_creates
+                )
+                # ③ 落定 → True
+                settle["settled"] = await rt.wait_load_settled(timeout=20.0)
+                settle["state_after"] = _state(rt)
+
+            exc = _run_phase(lambda: asyncio.run(phase5()))
+            assert exc is None, f"⑤ 阶段抛异常：{_fail_text(exc)}"
+            assert settle["no_flight"] is True, (
+                "没有在飞的装载时 `wait_load_settled` 返回了 "
+                f"{settle['no_flight']!r}（应 True）—— 调用方会白等一个永远不来的信号"
+            )
+            assert settle["not_settled"] is False, (
+                "线程还在飞时 `wait_load_settled(timeout=0.05)` 返回了 "
+                f"{settle['not_settled']!r}（应 False）—— "
+                "'超时未落定'与'已落定'混成一个值，调用方就无法决定要不要继续等"
+            )
+            assert settle["state_unchanged"] is True, (
+                "`wait_load_settled` 改了 state —— 它必须是**纯观测**"
+            )
+            assert settle["creates_unchanged"] is True, (
+                "`wait_load_settled` 触发了 `AsstCreateEx` —— 它不许发任何 C 调用"
+            )
+            assert settle["settled"] is True, (
+                f"线程落定后 `wait_load_settled` 仍返回 {settle['settled']!r}"
+            )
+            assert settle["state_after"] == "loaded", (
+                f"落定后 state={settle['state_after']!r}（应为 loaded）"
+            )
+
+    # ⑥ ⑩ e · 驱动协程必须**接手晚到的成功**：unpacked+inflight 时不退出，
+    #    落定后自动连接，且 `AsstAsyncConnect` 恰好 1 次。
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp,
+            fetcher=_instant_fetcher(),
+            overrides={"load_timeout": 0.2},
+            home="home-driver",
+        ) as (plugin, factory):
+            _slow_create(factory, 1.0)
+            driven: dict[str, Any] = {}
+
+            async def phase6() -> None:
+                await plugin._on_command_loop_start()
+                rt = plugin._runtime
+                assert rt is not None
+                await _until(
+                    lambda: rt.status_snapshot()["load_inflight"] is True,
+                    timeout=15.0,
+                    what="装载线程起飞（驱动段）",
+                )
+                await _until(
+                    lambda: _state(rt) == "unpacked",
+                    timeout=10.0,
+                    what="装载等待超时后停在 unpacked",
+                )
+                driver = plugin._driver_task
+                assert driver is not None, "钩子没留下驱动协程句柄"
+                driven["driver_alive"] = not driver.done()
+                driven["state_when_alive"] = _state(rt)
+                driven["inflight_when_alive"] = rt.status_snapshot()["load_inflight"]
+                await _until(
+                    lambda: _state(rt) == "loaded",
+                    timeout=25.0,
+                    what="晚到的成功把状态推到 loaded",
+                )
+                await asyncio.wait_for(asyncio.shield(driver), 30.0)
+                driven["driver_done"] = driver.done()
+                driven["connects"] = len(factory.connect_calls)
+                driven["c_connects"] = factory.fake.calls_of("AsstAsyncConnect")
+
+            exc = _run_phase(lambda: asyncio.run(phase6()))
+            assert exc is None, f"⑥ 阶段抛异常：{_fail_text(exc)}"
+            assert driven["state_when_alive"] == "unpacked", (
+                f"超时后 state={driven['state_when_alive']!r}（应为 unpacked）"
+            )
+            assert driven["inflight_when_alive"] is True, (
+                "超时那一刻 load_inflight 不是 True —— 前置不成立"
+            )
+            assert driven["driver_alive"] is True, (
+                "`state=unpacked` + `load_inflight=True` 时驱动协程已经退出 —— "
+                "晚到的成功没人接手，用户停在 unpacked 直到手动点一次修复"
+            )
+            assert driven["driver_done"] is True, "落定后驱动协程应当自己结束"
+            assert driven["connects"] == 1, (
+                f"落定后 `runtime.connect` 被调了 {driven['connects']} 次（应 1 次）—— "
+                "0 次 = 没接手；>1 次 = 重复连接（会和 repair 路径抢实例）"
+            )
+            assert driven["c_connects"] == 1, (
+                f"fake lib 的 `AsstAsyncConnect` 调用数是 {driven['c_connects']}（应 1 次）—— "
+                "这条是交叉校验：只靠 `connect` 的观测层可能自己撒谎"
+            )
+
 
 # --------------------------------------------------------------------------- #
 # L18 · `config_change`：重读配置 + 派生字段跟着变（loop2 内，按宿主方式调用）
@@ -2341,15 +2622,19 @@ def test_l18_config_change_rereads_and_refreshes_derived_fields():
 
     断言（loop2 内，因为 `_connect_lock` 的循环归属在这里天然满足）：
       ① 钩子返回 `S.Ok`（不抛）；
-      ② `plugin._config["adb_address"]` 已是新值；
+      ② `plugin._config["adb_address"]` 已是新值，**而且** `config.dump()` 次数没变
+         —— 新值只能来自宿主递进来的 `new_config`。为此本段刻意把**替身 payload 留在旧值**：
+         若实现退回"重读 IPC"，它读到的会是旧配置，②会立刻红；
       ③ **派生字段也刷新**：`service._verbose_now` / `service._inline_limit_bytes()`
          跟着 `verbose_diagnostics` / `max_inline_image_mb` 变 ——
          这是"只加 hook 修不彻底"的那一半（构造期固化的话，改了配置永远不生效）；
       ④ `plugin._config_ready is True`（不许被复位成 False，否则下一个入口又去 dump()）；
       ⑤ 随后 `arknights_reconnect()` 真的把新地址交给 runtime。
 
-    反向守卫（另一段）：`_read_config` 抛异常 → 钩子仍返回 Ok、`_config` **保持旧值**、
-    `_config_ready` 不倒退。恢复不了就"保持现状"，绝不能把配置清空。
+    反向守卫（另一段）：把** `config.dump` 本身**打成超时 → 钩子仍返回 `Ok`、
+    `_config` **保持旧值**、`_config_ready` 不倒退、且不再多调一次 dump。
+    注意"真吞异常层"的覆盖面在 L20（startup 侧）：那段让真 `_read_config` 走到
+    `except` → `None` 分支，证明它**不回落 `{}`**、`_config_ready` 不被固化。
     """
     # ① 正常路径
     with _tmpdir() as tmp:
@@ -2368,12 +2653,15 @@ def test_l18_config_change_rereads_and_refreshes_derived_fields():
                 seen["verbose_before"] = service._verbose_now
                 seen["configured_before"] = service._configured_inline_bytes()
                 seen["budget_before"] = service._inline_limit_bytes()
+                seen["calls_before"] = plugin.ctx.config.calls
 
-                # 模拟宿主已把新配置深合并进 `_effective_config`（我们的替身就是 payload）
-                plugin.ctx.config.payload = _CFG_NEW
+                # **刻意不更新替身 payload**：它仍然是旧配置。宿主实际递的是
+                # `new_config`（深合并结果），所以"实现有没有偷偷重读 IPC"只能这样测出来：
+                # 重读 → 拿到旧值 → 下面 address 的断言红；用 new_config → 新值。
                 seen["result"] = await plugin.on_config_change(
                     old_config=_CFG_OLD, new_config=_CFG_NEW, mode="temporary"
                 )
+                seen["calls_after"] = plugin.ctx.config.calls
                 seen["address"] = plugin._config.get("adb_address")
                 seen["verbose_after"] = service._verbose_now
                 seen["configured_after"] = service._configured_inline_bytes()
@@ -2400,7 +2688,13 @@ def test_l18_config_change_rereads_and_refreshes_derived_fields():
             )
             assert seen["address"] == "10.0.0.9:5556", (
                 f"钩子之后 _config['adb_address']={seen['address']!r} —— "
-                "没重读配置，重连会继续拿旧地址（用户会认为'改了没用'）"
+                "要么没用宿主递进来的 new_config，要么又去重读了一次 IPC"
+                "（替身 payload 刻意留在旧值，重读只会读到旧地址）"
+            )
+            assert seen["calls_after"] == seen["calls_before"], (
+                f"`config.dump()` 被多调了 {seen['calls_after'] - seen['calls_before']} 次 —— "
+                "宿主已经把 `new_config` 递进来了，再读一次 IPC 是白吃一次，"
+                "而且 dump 失败时正是'拿空表覆盖用户配置'的那个入口"
             )
             assert seen["verbose_after"] is True, (
                 f"`verbose_diagnostics` 改了但 service 仍读到 {seen['verbose_after']!r} —— "
@@ -2427,7 +2721,19 @@ def test_l18_config_change_rereads_and_refreshes_derived_fields():
                 "期望新配置里的 10.0.0.9:5556"
             )
 
-    # ② 反向守卫：重读失败 → 保持旧值，不倒退
+    # ② 反向守卫：**真的把 `config.dump` 打成抛异常/超时**（不再 mock `_read_config`）
+    #
+    # 上一版这里是 `plugin._read_config = boom`（直接替换被测方法）—— 那等于测了一个
+    # **在生产里永远不会发生**的分支：真实现里 `_read_config` 自己吞掉 dump 异常并
+    # 返回 `{}`，所以"钩子 except 住了一个会抛的 `_read_config`"这条断言永远不会红，
+    # 而用户真正会遇到的"dump 超时一次 → 配置被 `{}` 清空"完全没人守（A1898 ③）。
+    #
+    # 现在只动**外部边界**（`FakeConfig.dump` 的 `error`），让插件的真代码去吞：
+    #   * dump 抛错时，钩子必须仍返回 `Ok`（宿主会回滚配置）；
+    #   * `_config` 必须是**旧值**（`adb_address` 还在）—— "恢复不了就保持现状"；
+    #   * `_config_ready` 不许倒退（下一个入口不该再白吃一次 IPC）；
+    #   * 而且**不能再重读**：dump 调用次数不变。这一条同时是"不重读 IPC"的守门 ——
+    #     若实现退回 `self._config = await self._read_config()`，dump 次数会 +1。
     with _tmpdir() as tmp:
         with _under_test(tmp, fetcher=_instant_fetcher(), config=_CFG_OLD, home="home-bad") as (
             plugin,
@@ -2437,37 +2743,51 @@ def test_l18_config_change_rereads_and_refreshes_derived_fields():
 
             async def phase_bad() -> None:
                 await plugin._on_command_loop_start()
-                before = dict(plugin._config)
-                original = plugin._read_config
-
-                async def boom(**_: Any) -> dict[str, Any]:
-                    raise RuntimeError("配置 IPC 抖了一下（用例注入）")
-
-                plugin._read_config = boom
+                kept["before"] = dict(plugin._config)
+                kept["calls_before"] = plugin.ctx.config.calls
+                # 外部边界故障注入：任何一次 `config.dump()` 都会抛（真实现里这是 IPC 超时）
+                plugin.ctx.config.error = TimeoutError(
+                    "config dump timed out（用例注入：模拟宿主侧 IPC 超时）"
+                )
                 try:
                     kept["result"] = await plugin.on_config_change(
-                        old_config=_CFG_OLD, new_config=_CFG_NEW, mode="temporary"
+                        # 老宿主/无载荷形态：宿主没递 `new_config`（只有旧字段签名时才可能）
+                        old_config=_CFG_OLD, new_config=None, mode="temporary"
                     )
                 finally:
-                    plugin._read_config = original
-                kept["before"] = before
+                    plugin.ctx.config.error = None
                 kept["after"] = dict(plugin._config)
+                kept["calls_after"] = plugin.ctx.config.calls
                 kept["ready"] = plugin._config_ready
 
             exc1 = _run_phase(lambda: asyncio.run(plugin.on_startup()))
             assert exc1 is None, f"startup 抛异常：{_fail_text(exc1)}"
             exc2 = _run_phase(lambda: asyncio.run(phase_bad()))
             assert exc2 is None, (
-                f"`_read_config` 抛错时钩子把异常漏出去了：{_fail_text(exc2)} —— "
+                f"`config.dump` 抛错时钩子把异常漏出去了：{_fail_text(exc2)} —— "
                 "宿主会回滚用户刚改的配置"
             )
-            assert isinstance(kept.get("result"), S.Ok), f"钩子没返回 Ok：{kept.get('result')!r}"
-            assert kept["after"] == kept["before"], (
-                "重读失败后 `_config` 被改了（或清空了）："
-                f"{kept['before']!r} → {kept['after']!r} —— "
-                "恢复不了就**保持现状**，清空等于把用户所有设置一起丢掉"
+            assert isinstance(kept.get("result"), S.Ok), (
+                f"钩子没返回 Ok：{kept.get('result')!r}（dump 失败也不许抛/不许回 Err）"
             )
-            assert kept["ready"] is True, "重读失败后 `_config_ready` 倒退了"
+            assert kept["before"].get("adb_address"), (
+                f"前置不成立：更新前 `_config` 里没有 adb_address：{kept['before']!r}"
+            )
+            assert kept["after"] == kept["before"], (
+                "dump 失败后 `_config` 被改了（或清空了）："
+                f"{kept['before']!r} → {kept['after']!r} —— "
+                "`_read_config` 的吞异常分支若回落 `{}`，用户所有设置会被一次 IPC 抖动清掉"
+            )
+            assert kept["after"].get("adb_address") == "127.0.0.1:5555", (
+                f"dump 失败后 adb_address={kept['after'].get('adb_address')!r}（期望旧值）—— "
+                "重连会回'没告诉我地址'，而用户什么都没改"
+            )
+            assert kept["ready"] is True, "dump 失败后 `_config_ready` 倒退了"
+            assert kept["calls_after"] == kept["calls_before"], (
+                f"`config.dump()` 被多调了 {kept['calls_after'] - kept['calls_before']} 次 —— "
+                "宿主已经把深合并后的 `new_config` 递进来了，再走一次 IPC 是白吃一次，"
+                "而且 dump 失败时正好是'拿空表覆盖用户配置'的入口"
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -2566,6 +2886,212 @@ def test_l19_analyze_then_memory_reads_back_last_stage():
                     f"{key}={after.value.get(key)!r} —— 识别链路本轮没接，"
                     "必须是'如实说没有'，塞空 list 等于假装记得"
                 )
+
+
+# --------------------------------------------------------------------------- #
+# L20 · startup 侧同形用例：`config.dump` 失败时**不固化** `_config_ready`
+#
+# 为什么必须单独成一条（A1898 ③）：L18 的反向守卫只压"钩子不抛 + 保持旧值"，
+# 而真正会伤到用户的是另一件事 —— startup 读配置失败时若把 `_config_ready` 置 True，
+# `_boot_steps` 就**再也不会重读**，`{}` 被固化成"用户什么都没配"：`adb_address` 变空、
+# 重连回"没告诉我地址"，而根因只是一次 IPC 抖动。
+# --------------------------------------------------------------------------- #
+@case("L20", "lifecycle", "config", "startup", "degrade")
+def test_l20_startup_config_dump_failure_does_not_freeze_ready_and_retries():
+    """L20 · dump 失败不固化 `_config_ready`；旧值不被清空；下一次入口真的重试。
+
+    走的全是**真代码**：`FakeConfig.dump` 抛 `TimeoutError` → 真 `_read_config` 的
+    `except` → 真 `on_startup` / `_boot_steps` 的分支。**不 mock `_read_config`** ——
+    上一版 L18 反向用例直接替换了它，等于测了一个生产里永不发生的情况（A1898 复审原话）。
+
+    三段：
+      ① startup 时 dump 超时 → 钩子返回 `Ok`、**`_config_ready is False`**、
+         `_config` 仍是初始空表、dump 真的被试过（`calls == 1`）；
+      ② 修好 dump → **下一次入口**（`_on_command_loop_start`）必须重读成功：
+         `_config_ready is True` 且 `adb_address` 拿到真值 —— 这就是"不固化"的收益；
+      ③ 另一实例：startup 成功后再让 dump 失败、并触发一次重读（把 `_config_ready`
+         摆回 False，这就是 startup 失败后 `_boot_steps` 看到的状态）→
+         `_config` **保持旧值**（`adb_address` 不为空）、`_config_ready` **仍是 False**。
+    """
+    # ① + ②：失败 → 不固化 → 下一次入口重试成功
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp, fetcher=_instant_fetcher(), config=_CFG_OLD, home="home-dumpfail"
+        ) as (plugin, _factory):
+            degraded: dict[str, Any] = {}
+
+            async def phase_fail() -> None:
+                plugin.ctx.config.error = TimeoutError(
+                    "config dump timed out（用例注入：模拟宿主侧 IPC 超时）"
+                )
+                degraded["result"] = await plugin.on_startup()
+                degraded["ready"] = plugin._config_ready
+                degraded["config"] = dict(plugin._config)
+                degraded["calls"] = plugin.ctx.config.calls
+                # 修好 IPC：下一次入口必须重读（这正是"不固化 ready"的意义）
+                plugin.ctx.config.error = None
+
+            exc1 = _run_phase(lambda: asyncio.run(phase_fail()))
+            assert exc1 is None, f"dump 失败时 startup 抛异常：{_fail_text(exc1)}"
+            assert isinstance(degraded.get("result"), S.Ok), (
+                f"dump 失败时 startup 没返回 Ok：{degraded.get('result')!r} —— "
+                "钩子抛错会被宿主判 startup-failed"
+            )
+            assert degraded["calls"] == 1, (
+                f"dump 被调用 {degraded['calls']} 次（期望 1）—— "
+                "没走到真 `_read_config` 的失败分支，这条用例就白写了"
+            )
+            assert degraded["ready"] is False, (
+                "dump 失败后 `_config_ready` 被置成了 True —— "
+                "`_boot_steps` 从此再也不会重读，`{}` 被固化成'用户什么都没配'"
+                "（adb_address 变空、重连回'没告诉我地址'）"
+            )
+
+            recovered: dict[str, Any] = {}
+
+            async def phase_recover() -> None:
+                await plugin._on_command_loop_start()
+                recovered["ready"] = plugin._config_ready
+                recovered["config"] = dict(plugin._config)
+
+            exc2 = _run_phase(lambda: asyncio.run(phase_recover()))
+            assert exc2 is None, f"恢复后引导抛异常：{_fail_text(exc2)}"
+            assert recovered["ready"] is True, (
+                "dump 修好之后 `_config_ready` 仍是 False —— 每次入口都会再读一次（白吃 IPC）"
+            )
+            assert recovered["config"].get("adb_address") == "127.0.0.1:5555", (
+                f"重试读到的 adb_address={recovered['config'].get('adb_address')!r} "
+                "（期望 127.0.0.1:5555）—— 配置永远读不回来"
+            )
+
+    # ③ 保持旧值：失败的"重读"不许把已有配置清空
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp, fetcher=_instant_fetcher(), config=_CFG_OLD, home="home-keep"
+        ) as (plugin, _factory):
+            kept: dict[str, Any] = {}
+
+            exc0 = _run_phase(lambda: asyncio.run(plugin.on_startup()))
+            assert exc0 is None, f"startup 抛异常：{_fail_text(exc0)}"
+            assert plugin._config.get("adb_address"), "前置不成立：startup 没读到配置"
+
+            async def phase_keep() -> None:
+                kept["before"] = dict(plugin._config)
+                kept["calls_before"] = plugin.ctx.config.calls
+                plugin.ctx.config.error = TimeoutError(
+                    "config dump timed out（用例注入：重读时 IPC 超时）"
+                )
+                # 摆回"startup 那次读失败"的状态：`_boot_steps` 只在 ready=False 时重读。
+                plugin._config_ready = False
+                try:
+                    await plugin._boot_steps()
+                finally:
+                    plugin.ctx.config.error = None
+                kept["after"] = dict(plugin._config)
+                kept["ready"] = plugin._config_ready
+                kept["calls_after"] = plugin.ctx.config.calls
+
+            exc = _run_phase(lambda: asyncio.run(phase_keep()))
+            assert exc is None, f"重读失败时引导抛异常：{_fail_text(exc)}"
+            assert kept["calls_after"] == kept["calls_before"] + 1, (
+                "重读没有被真的尝试（dump 次数没变）—— 这条用例没打到真实的吞异常层"
+            )
+            assert kept["after"] == kept["before"], (
+                "dump 失败后 `_config` 被改了（或清空了）："
+                f"{kept['before']!r} → {kept['after']!r} —— "
+                "`_read_config` 的失败分支若回落 `{}`，一次 IPC 抖动就把用户所有设置清空"
+            )
+            assert kept["after"].get("adb_address") == "127.0.0.1:5555", (
+                f"dump 失败后 adb_address={kept['after'].get('adb_address')!r}（期望旧值）"
+            )
+            assert kept["ready"] is False, (
+                "重读失败后 `_config_ready` 被置成 True —— "
+                "等同于把'没读到'固化成'读到了空配置'，下一次入口不再重试"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L21 · upload 接线：`ctx.images.upload` 必须按**真宿主签名**调用（mime 关键字）
+#
+# 复审原文（A1898 ①）：「只收紧了 test_service.py 里的 `_Uploader`，
+# `_fakesdk.FakeImages` 没收紧，`__init__._upload_image` 若退回位置传参，
+# 经 FakeCtx 的用例不会红」。这条就是那条会红的用例。
+# --------------------------------------------------------------------------- #
+@case("L21", "lifecycle", "upload", "sdk-signature")
+def test_l21_upload_wire_calls_host_with_keyword_only_mime():
+    """L21 · 真接线层（`__init__._upload_image` + `FakeCtx.images`）只许关键字传 `mime`。
+
+    真宿主签名（`sdk/shared/core/images.py`）::
+
+        async def upload(self, data: bytes, *, mime: str | None = None, timeout: float = 3.0)
+
+    位置传参 → 真宿主 `TypeError` → 被 `service._try_upload` 的 `except Exception`
+    吞成"上传失败" → **每次大图都静默落盘**，文案永远"我先存到缓存目录了喵"，
+    而聊天窗里从来没出现过图。假实现若接受位置传参，这条永远测不出来。
+
+    断言：
+      ① 自检：`FakeImages` 现在**真的**拒绝位置传参（TypeError 且 `calls` 为空）——
+         没有这条自检，"假实现仍然宽松"会把下面的绿变成假绿；
+      ② 真 `_upload_image(png, "image/png")` 走通：`positional_extra` 为空、
+         `calls == [(len(png), "image/png")]`；
+      ③ 能力探测生效：宿主签名有 `timeout`，所以下发的是插件自己的超时（不是宿主默认 3s）。
+    """
+    # ① 自检：假 SDK 必须与真宿主同形
+    probe = S.FakeImages()
+    probe_error: dict[str, Any] = {}
+
+    async def probe_positional() -> None:
+        try:
+            await probe.upload(b"x", "image/png")
+        except TypeError as exc:
+            probe_error["text"] = str(exc)
+
+    asyncio.run(probe_positional())
+    assert "text" in probe_error, (
+        "`_fakesdk.FakeImages.upload` 仍然接受位置传参 —— 假实现比真宿主宽松，"
+        "等于把'`_upload_image` 退回位置传参 → 每次都静默落盘'这个 bug 藏起来"
+    )
+    assert not probe.calls, "位置传参被拒绝之前就记了一次成功调用（假实现自相矛盾）"
+
+    # ② + ③ 真接线层
+    plugin_module = _P()
+    expected_timeout = float(getattr(plugin_module, "UPLOAD_TIMEOUT", 10.0))
+    png = b"\x89PNG\r\n\x1a\n" + bytes(range(64))
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_instant_fetcher(), home="home-upload") as (plugin, _f):
+            seen: dict[str, Any] = {}
+
+            async def phase() -> None:
+                # 不引导：`_upload_image` 只依赖 `ctx.images`（这正是接线层的边界）
+                seen["before_calls"] = len(plugin.ctx.images.calls)
+                seen["part"] = await plugin._upload_image(png, "image/png")
+                seen["calls"] = list(plugin.ctx.images.calls)
+                seen["timeouts"] = list(plugin.ctx.images.timeouts)
+                seen["positional_extra"] = list(plugin.ctx.images.positional_extra)
+
+            exc = _run_phase(lambda: asyncio.run(phase()))
+            assert exc is None, (
+                f"`_upload_image` 调用宿主 upload 时抛异常：{_fail_text(exc)} —— "
+                "位置传参的 TypeError 会被 `_try_upload` 吞成'上传失败'（静默落盘）"
+            )
+            assert not seen["positional_extra"], (
+                f"`_upload_image` 向宿主多传了位置参数：{seen['positional_extra']!r} —— "
+                "真宿主签名是 `upload(data, *, mime=None, timeout=3.0)`，"
+                "位置传参必然 TypeError → 图永远到不了聊天窗"
+            )
+            assert seen["calls"] == [(len(png), "image/png")], (
+                f"宿主 upload 收到的入参不对：{seen['calls']!r}"
+                f"（期望 [({len(png)}, 'image/png')]）"
+            )
+            assert seen["timeouts"] and seen["timeouts"][-1] == expected_timeout, (
+                f"下发的 timeout={seen['timeouts']!r}（期望 {expected_timeout}s）—— "
+                "宿主默认 3s 含解码，1~2 MiB 的图在慢盘上会擦线超时，"
+                "而超时在 service 侧等价于'上传失败 → 落盘降级'"
+            )
+            part = seen["part"]
+            assert isinstance(part, dict) and part.get("type") == "image", (
+                f"`_upload_image` 没把宿主返回的 part 原样交出去：{part!r}"
+            )
 
 
 if __name__ == "__main__":
