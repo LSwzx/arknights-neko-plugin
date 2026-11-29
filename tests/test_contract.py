@@ -39,6 +39,7 @@ import types
 import zipfile
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 # 路径引导是 `_bootstrap` 的 **import 期副作用**，所以它必须排在 `_fakelib` 之前；
 # 靠"下划线开头的模块名排最前"保证顺序，而不是靠运行时先调一次函数。

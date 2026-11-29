@@ -2133,7 +2133,6 @@ def test_l17_load_timeout_is_not_failure_and_never_double_loads():
     `cancel_download()`（那是 repair 的真实语义），它会改写 `last_error`；两件事混在
     一条断言里，"状态不对"到底是装载的问题还是取消的问题就说不清了。
     """
-    M = _M()
     E = importlib.import_module(f"{PKG}.maa.errors")
 
     # ① 超时语义
