@@ -26,17 +26,19 @@ name = "N.E.K.O 猫娘计划"
 recommended = ">=0.1.0,<0.2.0"
 supported = ">=0.1.0,<0.3.0"
 
-# 键值存储（self.store）：缓存干员/仓库识别结果与最近关卡。
+# 键值存储（self.store）：**只写 `last_stage`**（最近一次分析过的关卡）。
+# 干员 / 仓库识别本轮没接，那两个键恒为空——清单与 README 都按这个口径写，不承诺没有的东西。
 # 读写失败一律回落 None，不影响入口成败。
 [plugin.store]
 enabled = true
 
-# 结构化 SQLite（self.db）。本轮设计只用 store（记忆是几个小键值，不需要表）；
-# 这里按交付要求显式声明，为后续"历史记录/统计"预留。
-# TODO_VERIFY(G2)：该段除 enabled 之外的字段清单尚未在上游文档核实，
-# 所以**只写 enabled**，不凭记忆加字段（写错的字段会让宿主整段解析失败）。
+# 结构化 SQLite（self.db）。本轮**不使用**（记忆只是几个键值，走 store 足够），
+# 所以置 false —— 开着它只会在插件目录里白建一个 plugin.db。
+# 这一段**不是死配置**：宿主用 `resolve_db_config` 读 `plugin.database.enabled` /
+# `.name`（`sdk/shared/core/base_runtime.py:104-110`）来决定要不要给插件建库。
+# 以后要做"历史记录 / 统计"时把它改回 true 即可（届时按需补 `name` 等字段）。
 [plugin.database]
-enabled = true
+enabled = false
 
 # 运行方式。
 # auto_start = true 是**功能正确性**要求，不是为了好看：service/runtime 都在
@@ -72,7 +74,15 @@ adb_connect_config = "General"
 # MuMu12 的典型值："D:/Program Files/Netease/MuMuPlayer-12.0"。
 # 坏值（半截 JSON / 数组）只降级为"不传 extras" + 一条 warning，不会让启动失败。
 adb_connect_extras = ""
-# 诊断模式：true 时会在 entry 的 data 里带更多**结构化**字段（仍然不含绝对路径、不进聊天窗）。
+# 诊断模式：true 时 `arknights_status` 的 data 里会多一组 `instance_option_keys`
+# （**只有选项名**，requested / applied / rejected 三组；没有值，也就没有绝对路径），
+# 用于排查"我配的实例选项到底生效了没"。仍然不进聊天窗。
 verbose_diagnostics = false
+# 是否沿用系统的代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY）。
+# 默认 true：国内网络下几乎所有用户都要经过代理才能拿到 GitHub Release，默认关掉等于
+# "默认装不上"。它只影响**下载引擎**这一条链路（`urllib` 的 opener），不影响 ADB 连接。
+# 注：只有在 runtime 的构造签名支持 `use_env_proxy` 时才会真正下发（`__init__.py` 里做了
+# 能力探测；旧版 runtime 上没有这个形参时这个键**不生效**，也不会报错）。
+use_env_proxy = true
 # 内联图片上限（MB）。超过就先走 ctx.images.upload，上传不可用时降级落盘给路径。
 max_inline_image_mb = 2

@@ -36,8 +36,15 @@ adb_connect_extras = ""
 # （仍然不含绝对路径、不进聊天窗）。
 verbose_diagnostics = false
 
-# 内联图片上限（MB）。超过就先走 ctx.images.upload 推图，
-# 上传不可用时降级落盘并返回路径。缺省 / 非法值一律回落 2 MB。
+# 是否沿用系统的代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY）。默认 true。
+# 国内网络下没有代理基本拉不到 GitHub Release；关掉它只影响"下载引擎"这一条链路，
+# 不影响 ADB 连接。需要旧版 runtime 时这个键不生效（`__init__.py` 会做能力探测，不会报错）。
+use_env_proxy = true
+
+# 内联图片上限（MB）。超过就先走 ctx.images.upload 推图；上传也不可用时落盘，
+# 文案只说"已存到缓存目录"（**不给绝对路径**）。
+# 注意：它还要和**宿主消息预算**取 min —— 整条信封 ≤512 KiB、图片按 base64 膨胀 4/3，
+# 所以原图超过 320 KiB 一律走上传（这个键调大也突破不了宿主上限）。
 max_inline_image_mb = 2
 
 # --- 以下键**故意不存在**，不要加（加了也不会生效，且会让人以为能改） ---

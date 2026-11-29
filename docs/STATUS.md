@@ -23,7 +23,7 @@ python tests/test_smoke.py      →  smoke ok（plugin.toml 的 id/entry 自洽�
 
 | 文件 | 行数 | 状态 |
 |---|---|---|
-| `plugin.toml` | 69 | ✅ `entry = plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion`，`[plugin.store]` + `[plugin.database]` 已开 |
+| `plugin.toml` | 69 | ✅ `entry = plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion`，`[plugin.store]` 已开；`[plugin.database]` 置 **false**（本轮不用 `self.db`） |
 | `__init__.py` | 431 | ✅ 7 个 entry 纯路由 + 2 个 lifecycle + 3 个 `@llm_tool` 双注册（stub-SDK 沙箱 **20/20**） |
 | `maa/errors.py` | 737 | ✅ 18 码 + 异常族 + `RESOURCE_CODES`；`__str__` 白名单渲染（K9） |
 | `maa/wrapper.py` | 744 | ✅ 纯 ctypes，三条硬契约（父目录 / 原样 PNG / Connected 后不提前 return） |
@@ -47,8 +47,13 @@ python tests/test_smoke.py      →  smoke ok（plugin.toml 的 id/entry 自洽�
 ## 三、本轮闭合的四条缺陷（都有实测证据）
 
 1. **S04 priority 分档**：下载类失败（资产丢失 / 空间不足）回到 §3.5.1 的 4/5 档，不再与"取消"同档。
-2. **S06 未知拒绝码归一**：宿主返回非 `backpressure`/`transport_error`/`transport_unavailable` 的
-   `reason`，一律归一到 `transport_error`；判据仍只认 `result["submitted"]`。
+2. **S06 未知拒绝码归一**：`backpressure` / `transport_error` / `transport_unavailable` /
+   `payload_too_large` 之外的 `reason`，一律归一到 `transport_error`；判据仍只认
+   `result["submitted"]`。
+   > 2026-11-29 补第 4 个稳定码（A1865 ①）：`payload_too_large` 是 **SDK 本地**产生的
+   > `Literal` 成员（`sdk/shared/core/types.py:33-45`，发送前就判掉），不是宿主回的自由文本，
+   > 所以必须**原样保留**、不能折成 `transport_error` —— 后者会诱导下游"换个时机重发"，
+   > 而它是确定性失败（整条一个字节都没上线，唯一出路是变小）。
 3. **S07 `dedupe_key`**：连续失败去重；**只在 `submitted=True` 时更新 `_last_push_key`**（否则"没推成功"会被当成"推过了"）。
 4. **S08 路径折叠**（云安介入）：`_PATH_HINT_RE` 修掉五个真实缺陷 ——
    * 盘符相对补左边界：`localhost:5555` / `timeout:30` 不再被当成 `C:foo` 折掉；

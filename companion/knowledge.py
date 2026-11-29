@@ -219,6 +219,43 @@ _SETTLEMENT_KEYWORDS: Final[tuple[str, ...]] = (
     "理智",
 )
 
+# 用户/模型报代号时的"壳"：``第1章 1-7`` / ``第一章 1-7`` / ``1-7关``。
+# 只剥"章节前缀"，**不剥尾随字符** —— 尾随词（``1-7关卡``）交给 fullmatch 自然判失败，
+# 因为"从一串更长的文本里抠出一个像代号的子串"正是假匹配的来源（见 _normalize_stage_token）。
+_CHAPTER_PREFIX_RE: Final = re.compile(r"^第\s*[0-9一二三四五六七八九十]+\s*章\s*")
+
+
+def _normalize_stage_token(text: str) -> str | None:
+    """把"带壳的关卡代号"归一成库里的标准写法；**判不准就返回 ``None``（不猜）**。
+
+    与 :meth:`KnowledgeBase.extract_stage` 的分工是本模块的一条硬边界：
+
+    * ``extract_stage`` 是**从一段 OCR 文本里搜索**代号（``search``），它的输入是"一整页
+      截图文字"，命中一个子串就是它该做的事；
+    * 本函数处理的是"调用方声称这是一个代号"的输入，所以必须用 ``fullmatch`` ——
+      ``search`` 在这里会制造假匹配：实测 ``extract_stage("H7-4")`` 返回 ``"7-4"``
+      （``_MAIN_STAGE`` 的前导断言只排除数字，``H`` 不是数字），于是用户报 ``H7-4``
+      会被答成"7-4 的关卡喵" —— **比"我没存资料"更糟**，因为它是错的且看着像真的。
+
+    因此这里的顺序是：剥"第N章"壳 → 去空白 → 三条正则**逐条 fullmatch**。任何一条
+    不成立就返回 ``None``，由调用方回"这关我没存资料"。
+    """
+    if not text:
+        return None
+    candidate = _CHAPTER_PREFIX_RE.sub("", str(text).strip()).strip()
+    if not candidate:
+        return None
+    match = _CHIP_STAGE.fullmatch(candidate)
+    if match:
+        return f"{match.group(1).upper()}-{match.group(2).upper()}-{match.group(3)}"
+    match = _RES_STAGE.fullmatch(candidate)
+    if match:
+        return f"{match.group(1).upper()}-{match.group(2)}"
+    match = _MAIN_STAGE.fullmatch(candidate)
+    if match:
+        return f"{int(match.group(1))}-{int(match.group(2))}"
+    return None
+
 
 class KnowledgeBase:
     """冻结知识表 + 纯查询函数。全部同步，可直接单测，**不需要事件循环**。
@@ -393,15 +430,42 @@ class KnowledgeBase:
     ) -> StageAdvice:
         """把"一段文本 + 用户给的关卡/顾虑"变成结构化建议。**纯函数**。
 
-        ``stage`` 显式给了就优先用它；否则尝试从 ``text`` 里抠。
-        抠不到时 ``stage`` 留空、``ocr_ok=False`` —— 这是事实，不是失败。
+        解析顺序（三层，缺一不可）：
+
+          1. **精确查**：``stage`` 原样（大小写/分隔符归一已在 :meth:`stage` 里做）；
+          2. **带壳归一**：``第1章 1-7`` 这类先剥壳再 ``fullmatch``（:func:`_normalize_stage_token`），
+             **只有归一后的代号真的在库里**才采用 —— 否则会把 ``H7-4`` 报成 ``7-4``；
+          3. 都没有 → 从 ``text`` 里 ``extract_stage`` 搜（OCR 文本那条路）。
+
+        文案分两档：**拿得到代号但库里没有**（"这关我没存资料"）与**连代号都没有**
+        （"还没认出是哪一关"）。旧版第一档写的是"可能是新关卡或我看错了" —— 代号是用户
+        自己报的，这句话把"我的库太小"说成了"你报错了"，是错的。
         """
         resolved = (stage or "").strip()
-        if not resolved:
-            resolved = self.extract_stage(text) or ""
+        fact = self.stage(resolved) if resolved else None
+
+        if fact is None and resolved:
+            # 带壳归一：只有"归一结果确实在库里"才采用，否则宁可承认没资料。
+            candidate = _normalize_stage_token(resolved)
+            if candidate is not None:
+                candidate_fact = self.stage(candidate)
+                if candidate_fact is not None:
+                    resolved, fact = candidate_fact.code, candidate_fact
+
+        if fact is None:
+            found = self.extract_stage(text) or ""
+            if found:
+                found_fact = self.stage(found)
+                if found_fact is not None:
+                    resolved, fact = found_fact.code, found_fact
+                elif not resolved:
+                    resolved = found
+
+        if fact is not None:
+            # 命中后统一起用库里的写法（``ce-5`` → ``CE-5``），让 summary / data.stage 一致。
+            resolved = fact.code
 
         highlights: list[str] = []
-        fact = self.stage(resolved) if resolved else None
         if fact is not None:
             chapter = fact.chapter or "未知章节"
             highlights.append(f"{fact.code}：{chapter}的关卡喵。")
@@ -411,7 +475,13 @@ class KnowledgeBase:
             if not fact.drops:
                 highlights.append("掉落表我这边还没核实喵，别照我说的刷。")
         elif resolved:
-            highlights.append(f"{resolved} 这个代号我这边没有记录喵，可能是新关卡或我看错了。")
+            # 有代号、没资料：**只说这件事**，不要"可能是你看错了"。
+            # 措辞里刻意保留"没有记录"四个字：它是这条文案的**稳定语义**（"我的库没有"），
+            # 下行（测试断言、未来的规则匹配）按它认这一档；数字按实际表算，不写死。
+            highlights.append(
+                f"「{resolved}」这关我这边没有记录喵"
+                f"（我只收录了 {len(self._stages)} 关的章节信息），打法和掉落我说不准。"
+            )
         else:
             highlights.append("还没认出是哪一关喵，给我代号（比如 1-7）我就能说得更准。")
 

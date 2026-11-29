@@ -3,10 +3,11 @@
 本文件只允许做五件事（``docs/01-architecture.md`` §5.1）：
 
   ① ``@neko_plugin`` 类声明与 ``__init__`` 里存引用；
-  ② 两个 lifecycle 钩子（构造 / 销毁，**永不抛错**——钩子抛错会被宿主判 ``startup-failed``）；
+  ② 三个 lifecycle 钩子（构造 / 销毁 / **配置热更新**，**永不抛错**——钩子抛错会被宿主判
+     ``startup-failed``；``config_change`` 抛错还会被宿主**回滚配置**）；
   ③ 每个 entry 一行转调 ``CompanionService``；
   ④ ``Outcome → Ok/Err`` 的固定映射（:meth:`_reply`，全文件唯一一处）；
-  ⑤ 配置读取。
+  ⑤ 配置读取（``startup`` 读一次；``config_change`` 时重读，见 :meth:`on_config_change`）。
 
 **禁止**：故障归因 ``if``、用户文案字符串、``ctypes``、``EngineError`` 之外的业务 ``except``。
 判据很硬：这里出现的每一个中文字符串都只应该是"服务层没起来"这类**接线级**兜底；
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from collections.abc import Mapping
 from pathlib import Path
@@ -39,7 +41,7 @@ from plugin.sdk.plugin import (
 
 from .companion import CompanionService
 from .companion.logic import CompanionLogic
-from .companion.service import resolve_connect_params
+from .companion.service import normalize_operator_names, resolve_connect_params
 from .maa.errors import EngineError
 from .maa.provision import KNOWN_RELEASES, platform_key
 from .maa.runtime import MaaRuntime
@@ -58,6 +60,20 @@ TIMEOUT_CAPTURE: Final = 30
 TIMEOUT_RECOGNIZE: Final = 60
 TIMEOUT_RECONNECT: Final = 45
 TIMEOUT_REPAIR: Final = 280
+
+# --- 引擎自身的两个超时（秒）---
+# 这两个数不属于"入口预算"，它们是 `MaaRuntime` 的**内部**超时，但决定用户体感：
+#
+# * `LOAD_TIMEOUT`：`dlopen` + `AsstLoadResource` + `AsstCreateEx` 的整体上限。远端/被杀软
+#   扫的机器上 20s 会假失败（引擎其实在装），60s 与"装载单飞"配套（同一时刻只有一条
+#   `maa-load` 线程，超时只是**放弃等待**，线程继续跑完就落 LOADED）；
+# * `CONNECT_TIMEOUT`：一次 `AsstAsyncConnect` 的上限。15s 是"真连上但回执慢"与"端口填错
+#   要尽快说"之间的折中；30s 只会把"端口填错"变成半分钟黑屏。
+#
+# 之所以在**接线层**显式传而不是全指望 runtime 默认值：这两个数是产品口径，不是实现细节，
+# 写在这里读代码的人一眼能看到；`MaaRuntime` 的默认值与之保持一致（两边同时改）。
+LOAD_TIMEOUT: Final = 60.0
+CONNECT_TIMEOUT: Final = 15.0
 
 # --- 生命周期预算（秒）---
 # 宿主 per-plugin 优雅关停预算 1.5s（host.py:2410-2423），而**钩子内部没有任何超时**
@@ -79,6 +95,7 @@ _CONFIG_KEYS: Final = (
     "adb_connect_extras",
     "verbose_diagnostics",
     "max_inline_image_mb",
+    "use_env_proxy",
 )
 
 
@@ -115,6 +132,9 @@ class ArknightsNekoCompanion(NekoPluginBase):
         self._config: dict[str, Any] = {}
         self._store = _StoreBridge(getattr(self, "store", None))
         self._last_progress: int | None = None
+        # 驱动协程（``_bootstrap_and_connect``）的引用。**必须持引用**：事件循环对 task 只持
+        # 弱引用，不存就可能被 GC 掉（表现是"引导跑到一半就没了"）；关停时也要能取消它。
+        self._driver_task: asyncio.Task[None] | None = None
         # 引导闸：只在事件循环线程上写（单写者），所以不需要锁。
         self._booted = False
         self._config_ready = False
@@ -162,6 +182,46 @@ class ArknightsNekoCompanion(NekoPluginBase):
         except Exception:  # noqa: BLE001 - 钩子抛错只会换一个更差的失败模式
             logger.exception("boot on command loop failed; plugin stays degraded")
 
+    @lifecycle(id="config_change")
+    async def on_config_change(
+        self,
+        old_config: Any = None,
+        new_config: Any = None,
+        mode: str = "temporary",
+        **_: Any,
+    ) -> Any:
+        """宿主热更新配置时**重读配置**（``host.py:748-773`` 以 kwargs 调 handler）。
+
+        这一钩子解决的是"A1865 ③"：旧版只在 ``startup`` 读一次配置，于是在插件设置页改了
+        ``adb_address`` 之后，``arknights_reconnect`` 仍然拿旧值去连 —— 用户会认为"改了没用"。
+
+        三条纪律：
+
+        * **永不抛错**：handler 抛错宿主会**回滚配置**并把本次更新判失败
+          （``host.py:764-770``）；一次磁盘抖动不该让用户刚改的设置被撤销；
+        * **只重读，不重建**：runtime / service 都不重建。``adb_*`` 与两个派生配置
+          （``verbose_diagnostics`` / ``max_inline_image_mb``）在 service 侧都是**现读**
+          ``config_get()`` 的（``CompanionService._verbose_now`` / ``._inline_limit_bytes``），
+          所以这里改一次 ``self._config`` 就全线生效；重建 service 反而会丢掉
+          ``_last_push_key`` 这类节流状态；
+        * **不承诺落盘**：``mode="permanent"`` 的持久化宿主还没实现（``host.py:775-792``
+          直接回 ``permanent_not_implemented``），我们只回报"这个进程里已生效"。
+
+        **直接改 ``plugin.toml`` 不会走这里** —— 那条路是重载插件（进程重启，``startup``
+        重读）。README 的配置段已写明这个区别。
+
+        ``old_config`` / ``new_config`` / ``mode`` 是按宿主签名收下的：宿主**以关键字**传入，
+        少一个参数就直接 ``TypeError``（那会被宿主记成 handler 失败并回滚配置）。
+        """
+        try:
+            self._config = await self._read_config()
+            self._config_ready = True
+        except Exception:  # noqa: BLE001 - 钩子抛错会让宿主回滚配置
+            logger.warning(
+                "config_change: re-read failed; keeping previous config (mode=%s)", mode, exc_info=True
+            )
+        return Ok({"config_keys": sorted(self._config), "mode": mode})
+
     @lifecycle(id="shutdown")
     async def on_shutdown(self, **_: Any) -> Any:
         """带**总闸**的关停：``cancel_download(grace=0.3)`` → ``destroy()``，总预算 0.9s。
@@ -186,11 +246,32 @@ class ArknightsNekoCompanion(NekoPluginBase):
         except Exception:  # noqa: BLE001 - shutdown 钩子必须能返回
             logger.warning("on_shutdown failed", exc_info=True)
             self._destroy_runtime_nowait()
+        self._cancel_driver()
         self._service = None
         self._runtime = None
         self._booted = False
         self._config_ready = False
         return Ok({"state": "stopped"})
+
+    def _cancel_driver(self) -> None:
+        """取消驱动协程。**不 await、不占关停预算、跨循环安全。**
+
+        为什么不 await：``_bootstrap_and_connect`` 里 ``await runtime.download_task`` 等的是
+        **上一代事件循环**里的 task，取消后它的收尾不在本循环里跑得完；等它只会吃掉宿主
+        那 1.5s 的关停预算（真正的收尾是 ``_shutdown_inner`` 的 ``cancel_download`` +
+        ``destroy``）。
+
+        为什么要吞 ``RuntimeError``：那个 task 属于上一代循环，``cancel()`` 若需要
+        ``call_soon`` 就会撞上 ``Event loop is closed``（L06 的三代循环就是这种场景）。
+        取消是尽力而为，不是关停的成败判据。
+        """
+        driver, self._driver_task = self._driver_task, None
+        if driver is None or driver.done():
+            return
+        try:
+            driver.cancel()
+        except RuntimeError:
+            logger.debug("driver task cancel hit a closed loop", exc_info=True)
 
     def _destroy_runtime_nowait(self) -> None:
         """超闸 / 钩子异常时的兜底销毁：**不等待、不抛错、可重复调用**。
@@ -266,6 +347,14 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="引擎状态",
         description="查看引擎七态、下载进度、设备连接与最近一次故障码。**恒成功**（查状态本身不会失败）。",
     )
+    @llm_tool(
+        name="arknights_status",
+        description="查引擎现在走到哪一步（七态 / 下载进度 / 设备连接 / 最近一次故障码）。"
+        "用户问「下到哪了 / 好没好 / 为什么还用不了 / 卡在哪」时先调它。"
+        "只读：不会替你重连、不会重下引擎、不碰设备。",
+        timeout=TIMEOUT_CAPTURE,
+        parameters={"type": "object", "properties": {}},
+    )
     async def arknights_status(self, **_: Any) -> Any:
         """引擎状态：**恒成功**，即使 service 根本没起来。
 
@@ -273,6 +362,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
         回一句"引擎还没准备好"等于把原因藏起来。service 缺失时改为直接读 runtime 的
         状态快照（`state` / `last_error`）并附上 `boot_error` —— 构造失败与"还没开始"
         在 data 里必须可区分。
+
+        **[A1865 ②] 它同时是 `@llm_tool`**：模型侧只认 `@llm_tool`（宿主文档
+        `docs/zh-CN/plugins/tool-calling.md:5-11` 明确两套 API 不合并），而"查进度/查卡点"
+        恰恰是模型最需要自己做的一件事 —— 首次下载那几分钟里，不注册它，模型只能靠
+        "截一张图然后失败"间接拿到进度。`reconnect` / `engine_repair` **故意不注册**：
+        那两条会给模型"强制断链"和"重下 295 MB"的权限，与只读陪玩的边界冲突。
         """
         service = await self._ready_service()
         if service is not None:
@@ -289,17 +384,21 @@ class ArknightsNekoCompanion(NekoPluginBase):
         id="arknights_analyze_stage",
         timeout=TIMEOUT_RECOGNIZE,
         name="关卡分析",
-        description="给一个关卡代号就能分析；不给则尝试从当前画面识别（本轮识别链路未接，会如实说明）。",
+        description="给一个关卡代号就能分析（章节归属 + 我的知识边界）；不给代号只能给通用建议。"
+        "**本轮没有接画面识别**，不会截图。",
     )
     @llm_tool(
         name="arknights_analyze_stage",
         description="分析某一关怎么打、卡在哪。用户提到具体关卡（如 1-7）或说自己卡关时使用。"
-        "只读，不会代打。",
+        "只读，不会代打，也不会截图。",
         timeout=TIMEOUT_RECOGNIZE,
         parameters={
             "type": "object",
             "properties": {
-                "stage": {"type": "string", "description": "关卡代号，如 1-7 / CE-5；留空则尝试看画面。"},
+                "stage": {
+                    "type": "string",
+                    "description": "关卡代号，如 1-7 / CE-5 / PR-A-2；留空只能给通用建议（本轮没接画面识别）。",
+                },
                 "concern": {"type": "string", "description": "用户的具体顾虑，如「漏怪」「撑不住」。"},
             },
         },
@@ -338,7 +437,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
     async def arknights_roguelike_advice(
         self,
         theme: str = "",
-        current_operators: list[str] | None = None,
+        current_operators: list[str] | str | None = None,
         hope: int | None = None,
         layer: int | None = None,
         **_: Any,
@@ -348,7 +447,11 @@ class ArknightsNekoCompanion(NekoPluginBase):
             return self._no_service()
         return self._reply(await service.handle_roguelike_advice(
             theme=theme,
-            current_operators=tuple(current_operators or ()),
+            # 入参整形必须在**进 service 之前**（A1865 ⑬-1）：schema 声明的是 array，但模型
+            # 经常给一个逗号串，而 ``tuple("银灰,能天使")`` 会把 2 个干员拆成 6 个"干员"。
+            # 切分实现只有一份（`normalize_operator_names`），入口与 service 共用 ——
+            # 两份规则迟早分叉，那会让"串写法"和"list 写法"给出不同的建议。
+            current_operators=normalize_operator_names(current_operators),
             hope=hope,
             layer=layer,
         ))
@@ -359,7 +462,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
     @plugin_entry(
         id="arknights_memory",
         name="陪玩记忆",
-        description="汇总已缓存的干员 / 仓库 / 最近关卡。读失败一律回落 null，不报错。",
+        description="汇总陪玩记忆：**最近分析过的关卡**（干员 / 仓库识别本轮未接，那两个字段恒为 null）。"
+        "读失败一律回落 null，不报错。",
     )
     async def arknights_memory(self, **_: Any) -> Any:
         service = await self._ready_service()
@@ -414,7 +518,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
 
     def _no_service(self) -> Any:
         """服务层没起来的兜底（引导极早期失败时）。**只有这一句文案**。"""
-        return Err(SdkError("引擎还没准备好喵，先调一次 arknights_status 看看卡在哪。"))
+        return Err(SdkError("引擎还没准备好喵，先调一次 arknights_status（或点「引擎状态」）看看卡在哪。"))
 
     async def _ready_service(self) -> CompanionService | None:
         """取 service；还没有就先兜底引导一次。
@@ -475,12 +579,27 @@ class ArknightsNekoCompanion(NekoPluginBase):
         """
         if not self._config_ready:
             # startup 正常路径已经读过；走到这里说明钩子/startup 顺序异常（老宿主）。
+            # 关于耗时（A1865 ⑬-4 的复核结论）：``config.dump()`` 走的是宿主**进程内**读
+            # （``context.py::_get_local_config_payload``：先读缓存 ``_effective_config``，
+            # 再读本地配置），只有本地读失败/形状不对才退化到 IPC
+            # （``_send_request_and_wait_async``）。所以正常路径**不碰下行通道**，
+            # 这里的墙钟是毫秒级；最坏情况是"本地配置读坏了"多等一次
+            # ``CONFIG_DUMP_TIMEOUT``（3s）——而那一刻走 IPC 兜底本来就是想要的。
             self._config = await self._read_config()
             self._config_ready = True
 
         data_dir = Path(self.data_path())
         engine_root = Path(self.data_path("maa"))     # 唯一权威位置（不探测别处）
         cache_dir = Path(self.cache_path("maa"))
+
+        # `use_env_proxy`（A1865 ④）：是否沿用 `HTTP(S)_PROXY`/`ALL_PROXY` 下载引擎。
+        # **必须能力探测**：runtime 的构造签名一旦没有这个形参，硬传就是 TypeError →
+        # 引导整体失败（比"代理不生效"糟得多）。探测写法与 `connect_forced` / `purge` 一致。
+        extra_runtime_kwargs: dict[str, Any] = {}
+        if _accepts_kwarg(MaaRuntime, "use_env_proxy"):
+            extra_runtime_kwargs["use_env_proxy"] = _as_bool(
+                self._config.get("use_env_proxy"), True   # 读不到/非法 → 默认尊重代理
+            )
 
         runtime = MaaRuntime(
             engine_root=engine_root,
@@ -489,8 +608,11 @@ class ArknightsNekoCompanion(NekoPluginBase):
             cache_dir=cache_dir,
             release=KNOWN_RELEASES.get(platform_key()),   # 不支持的平台为 None → PlatformUnsupported
             progress_sink=self._on_progress,
+            load_timeout=LOAD_TIMEOUT,                # 装载上限 60s（见常量处的口径）
+            connect_timeout=CONNECT_TIMEOUT,          # 单次连接上限 15s
             destroy_timeout=DESTROY_TIMEOUT,          # 关停预算 0.4s（宿主只有 1.5s）
             cancel_grace=CANCEL_GRACE,                # 取消下载时等 worker 收尾的宽限
+            **extra_runtime_kwargs,
         )
         self._runtime = runtime
         # 构造失败的回退统一由 `_boot` 的 `except BaseException` 负责（清 runtime/service、
@@ -504,13 +626,17 @@ class ArknightsNekoCompanion(NekoPluginBase):
             engine_root=engine_root,
             upload_image=self._upload_image,
             store_get=self._store.get,
+            store_set=self._store.set,                # 陪玩记忆的唯一写路径（last_stage）
             config_get=lambda: self._config,
             verbose_diagnostics=bool(self._config.get("verbose_diagnostics", False)),
             max_inline_image_bytes=_inline_limit_bytes(self._config),
         )
         # 只起不 await：``bootstrap()`` 起完后台下载任务就返回，但**下载完成之后**
         # 还要 auto-connect，那是另一个可能要跑几分钟的等待，同样不能压在这里。
-        asyncio.create_task(self._bootstrap_and_connect(), name="arknights-bootstrap")
+        # **必须存引用**：事件循环对 task 只持弱引用（不存就可能被 GC 掉），关停时也靠它取消。
+        self._driver_task = asyncio.create_task(
+            self._bootstrap_and_connect(), name="arknights-bootstrap"
+        )
         # 让步**一次**，让驱动协程跑到它的第一个挂起点：``bootstrap()`` 在"缺引擎"这条
         # 路上是同步的（起完 ``create_task`` 就返回 ``DOWNLOADING``），所以这一让之后
         # ``download_task`` 已经真实存在、并且**属于当前循环**。
@@ -655,6 +781,41 @@ class ArknightsNekoCompanion(NekoPluginBase):
             "config_keys": sorted(self._config),
             "boot_error": self._boot_error,
         }
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    """配置值 → ``bool``。**只认明确的布尔语义**，其余回 ``default``。
+
+    为什么不直接 ``bool(value)``：TOML 里写成 ``use_env_proxy = "false"``（带引号）时
+    ``bool("false")`` 是 ``True`` —— 用户写了 false 却拿到 true，是典型"改了没反应"的坑。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in ("true", "1", "yes", "on"):
+            return True
+        if token in ("false", "0", "no", "off"):
+            return False
+        return default
+    if isinstance(value, int):
+        return bool(value)
+    return default
+
+
+def _accepts_kwarg(target: Any, name: str) -> bool:
+    """``target`` 的构造签名是否接受关键字 ``name``（**能力探测**）。
+
+    用于"新参数只在支持它的实现上才下发"：本文件不能假设 ``MaaRuntime`` 一定有某个形参
+    —— 硬传没有的 keyword 是 ``TypeError``，而它在引导路径上等于"插件起不来"，
+    比"功能不生效"糟得多。写法与 ``getattr(port, "connect_forced", None)`` 同一套纪律。
+
+    探测失败（内建/带装饰器的对象拿不到签名）一律返回 ``False``：宁可不生效，不许炸。
+    """
+    try:
+        return name in inspect.signature(target).parameters
+    except (TypeError, ValueError):     # pragma: no cover - 只可能是内建/动态对象
+        return False
 
 
 def _state_value(runtime: MaaRuntime | None) -> str:

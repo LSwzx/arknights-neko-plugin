@@ -494,11 +494,18 @@ _CONFIG: dict[str, Any] = {"adb_address": "127.0.0.1:5555", "adb_connect_config"
 """L 组的默认配置：**有地址**，否则 `_connect_quietly` 永远走不到"真发 Connect"。"""
 
 
-def _new_plugin(root: Path | str, *, config: Any = None, dump_delay: float = 0.0) -> Any:
+def _new_plugin(
+    root: Path | str,
+    *,
+    config: Any = None,
+    dump_delay: float = 0.0,
+    store: Any = None,
+) -> Any:
     ctx = S.FakeCtx(
         root,
         config=_CONFIG if config is None else config,
         dump_delay=dump_delay,
+        store=store,
     )
     return _P().ArknightsNekoCompanion(ctx)
 
@@ -514,6 +521,7 @@ def _under_test(
     overrides: dict[str, Any] | None = None,
     bootstrap_delay: float = 0.0,
     home: str = "home",
+    store: Any = None,
 ):
     """装上工厂 → 造插件 → 用完后**一定**还原命名空间并放行门控。"""
     plugin_module = _P()
@@ -526,7 +534,9 @@ def _under_test(
     original = plugin_module.MaaRuntime
     plugin_module.MaaRuntime = factory
     try:
-        yield _new_plugin(tmp / home, config=config, dump_delay=dump_delay), factory
+        yield _new_plugin(
+            tmp / home, config=config, dump_delay=dump_delay, store=store
+        ), factory
     finally:
         plugin_module.MaaRuntime = original
         fetcher.release()
@@ -2056,6 +2066,507 @@ def test_l16_failed_boot_is_retryable():
                 "被清掉、下一次从头构造，而不是复用"
             )
             assert plugin._service is not None, "重试成功后 `_service` 仍为空"
+
+
+# --------------------------------------------------------------------------- #
+# L17 · 装载超时 ≠ 装载失败；且同一时刻只许一条 maa-load 线程
+# --------------------------------------------------------------------------- #
+def _slow_create(factory: Any, delay: float, *, fail_with: BaseException | None = None) -> Any:
+    """把 wrapper 的 `create_instance` 换成"慢 / 立刻失败"的版本。
+
+    **只包 Python 层**：`AsstCreateEx` 仍是 fake lib 里的真调用，
+    所以 `factory.fake.calls_of("AsstCreateEx")` 依然可信（观测层不撒谎）。
+
+    慢的位置在**真调用之后**：先让 `AsstCreateEx` 真的发出去（可观测），再拖住返回。
+    反过来先 sleep 的话，"线程在飞"的那一刻 C 调用还没发生，`calls_of` 会读到 0 ——
+    那样断言的就不是"单飞"，而是"我的注入什么时候生效"。
+    """
+    inner = factory.wrapper_factory
+
+    def make(**kwargs: Any) -> Any:
+        wrapper = inner(**kwargs)
+        real_create = wrapper.create_instance
+
+        def create(*args: Any, **kw: Any) -> Any:
+            if fail_with is not None:
+                raise fail_with
+            result = real_create(*args, **kw)
+            if delay:
+                time.sleep(delay)
+            return result
+
+        wrapper.create_instance = create
+        return wrapper
+
+    factory.wrapper_factory = make
+    return factory
+
+
+def _maa_load_threads() -> int:
+    return len([t for t in threading.enumerate() if t.name == "maa-load"])
+
+
+@case("L17", "lifecycle", "load", "single-flight")
+def test_l17_load_timeout_is_not_failure_and_never_double_loads():
+    """L17 · 装载超时**不许**落 `failed`；同一时刻只许一条 `maa-load` 线程。
+
+    真实故障（A1865 ⑩）：`wait_for` 超时只放弃**等待**，加载线程照旧在跑（Python 杀不了
+    线程）。旧实现在超时处直接落 `FAILED` —— 于是"引擎其实装好了"被报成"装不起来、
+    要人介入"。用户看到的是"修复失败"，而几百毫秒后引擎其实已经能用了。
+
+    四段（每段一个 `_under_test`，每段只主张一件事）：
+
+      ① **超时语义**：`create_instance` 慢 0.6s、`load_timeout=0.2` →
+         超时那一刻 `state == "unpacked"`（**不是** failed）、`last_error` 是
+         `EngineLoadFailed` 且 `reason` 含 `still running`、`load_inflight is True`；
+         线程跑完后 `load_inflight is False` 且 `state == "loaded"`
+         （"它随后成功会自己把状态推上去"——这句是 ① 的另一半，不能只测前半）。
+      ② **单飞**：装载中再走一次 `bootstrap(force=True)`（= repair 路径）→
+         `AsstCreateEx` 仍为 1、`maa-load` 线程 ≤1。
+         没有单飞时两条线程各 `create_instance()`，后完成者覆盖 `_handle`/`_adapter`，
+         先那个实例**永远不会 AsstDestroy**（C 侧三条线程留在进程里）。
+      ③ **反向守卫**：让 `create_instance` 立刻抛 `EngineLoadFailed` →
+         `state == "failed"` 且 `last_error` 是**真因**，不是超时文案
+         （超时文案会把"dlopen 缺依赖"永久掩埋）。
+
+    为什么 ② 里不断言 `state` / `last_error`：`bootstrap(force=True)` 会先
+    `cancel_download()`（那是 repair 的真实语义），它会改写 `last_error`；两件事混在
+    一条断言里，"状态不对"到底是装载的问题还是取消的问题就说不清了。
+    """
+    M = _M()
+    E = importlib.import_module(f"{PKG}.maa.errors")
+
+    # ① 超时语义
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp, fetcher=_instant_fetcher(), overrides={"load_timeout": 0.2}
+        ) as (plugin, factory):
+            _slow_create(factory, 0.6)
+            seen: dict[str, Any] = {}
+
+            async def phase() -> None:
+                await plugin._on_command_loop_start()
+                rt = plugin._runtime
+                assert rt is not None, "钩子没把 runtime 建出来"
+                await _until(
+                    lambda: rt.status_snapshot()["load_inflight"] is True,
+                    timeout=15.0,
+                    what="装载线程起飞（load_inflight=True）",
+                )
+                await _until(
+                    lambda: factory.fake.calls_of("AsstCreateEx") == 1,
+                    timeout=15.0,
+                    what="AsstCreateEx 真的发出去了（create 已开始）",
+                )
+                seen["creates_during"] = factory.fake.calls_of("AsstCreateEx")
+                seen["threads_during"] = _maa_load_threads()
+                seen["inflight_during"] = rt.status_snapshot()["load_inflight"]
+                await _until(
+                    lambda: rt.last_error is not None
+                    and "still running" in str(getattr(rt.last_error, "reason", "")),
+                    timeout=10.0,
+                    what="`_load_engine` 超时并记下 'still running'",
+                )
+                seen["state_at_timeout"] = _state(rt)
+                seen["inflight_at_timeout"] = rt.status_snapshot()["load_inflight"]
+                seen["error_at_timeout"] = rt.last_error
+                await _until(
+                    lambda: rt.status_snapshot()["load_inflight"] is False,
+                    timeout=15.0,
+                    what="装载线程结束（load_inflight=False）",
+                )
+                seen["state_after"] = _state(rt)
+                seen["creates_after"] = factory.fake.calls_of("AsstCreateEx")
+
+            exc = _run_phase(lambda: asyncio.run(phase()))
+            assert exc is None, f"① 阶段抛异常：{_fail_text(exc)}"
+
+            assert seen["state_at_timeout"] == "unpacked", (
+                f"装载超时那一刻 state={seen['state_at_timeout']!r}（应为 unpacked）—— "
+                "落 failed 等于把'还在装'报成'装不起来'，用户会去点修复/重下，"
+                "而几百毫秒后它其实已经好了"
+            )
+            assert isinstance(seen["error_at_timeout"], E.EngineLoadFailed), (
+                f"last_error 是 {type(seen['error_at_timeout']).__name__}，期望 EngineLoadFailed"
+            )
+            assert "still running" in str(getattr(seen["error_at_timeout"], "reason", "")), (
+                "超时留下的 last_error 没说明'线程还在跑'："
+                f"{getattr(seen['error_at_timeout'], 'reason', None)!r}"
+            )
+            assert seen["inflight_at_timeout"] is True, (
+                "超时那一刻 load_inflight 不是 True —— 状态页无法区分"
+                "'还在装，别催'与'装不动了'"
+            )
+            assert seen["creates_during"] == 1, (
+                f"装载期间 AsstCreateEx 被调了 {seen['creates_during']} 次（应 1 次）"
+            )
+            assert seen["threads_during"] <= 1, (
+                f"装载期间有 {seen['threads_during']} 条 maa-load 线程（应 ≤1）"
+            )
+            assert seen["state_after"] == "loaded", (
+                f"线程跑完后 state={seen['state_after']!r}（应为 loaded）—— "
+                "装载线程成功后必须自己把状态推上去，否则用户得再点一次修复"
+            )
+            assert seen["creates_after"] == 1, (
+                f"整段跑完 AsstCreateEx 共 {seen['creates_after']} 次（应 1 次）"
+            )
+
+    # ② 单飞：装载中再走一次 repair 路径
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp, fetcher=_instant_fetcher(), overrides={"load_timeout": 0.15}, home="home-sf"
+        ) as (plugin, factory):
+            _slow_create(factory, 1.0)
+            got: dict[str, Any] = {}
+
+            async def phase2() -> None:
+                await plugin._on_command_loop_start()
+                rt = plugin._runtime
+                assert rt is not None
+                await _until(
+                    lambda: rt.status_snapshot()["load_inflight"] is True,
+                    timeout=15.0,
+                    what="装载线程起飞（单飞段）",
+                )
+                got["inflight_before"] = rt.status_snapshot()["load_inflight"]
+                await rt.bootstrap(force=True)      # = `handle_engine_repair` 走的那条路
+                # **等飞行落定再取数**：慢 wrapper 的 `create_instance` 此刻还没被调到，
+                # 在"超时返回那一瞬"取样会把"还没开始"读成 "0 → 1"，
+                # 于是断言看起来像"又建了一个"（实测三分之一的概率假红）。
+                await _until(
+                    lambda: rt.status_snapshot()["load_inflight"] is False,
+                    timeout=20.0,
+                    what="第二次（force）之后装载落定（load_inflight=False）",
+                )
+                got["inflight_after"] = rt.status_snapshot()["load_inflight"]
+                got["creates"] = factory.fake.calls_of("AsstCreateEx")
+                got["threads"] = _maa_load_threads()
+
+            exc = _run_phase(lambda: asyncio.run(phase2()))
+            assert exc is None, f"② 阶段抛异常：{_fail_text(exc)}"
+            # 必须断**绝对次数**，不是"快照差值"：差值的分子分母都依赖取样时机。
+            assert got["creates"] == 1, (
+                f"整段跑完 AsstCreateEx 共 {got['creates']} 次（应 1 次）；"
+                f"load_inflight 时序：force 前 {got['inflight_before']!r} → 落定后 "
+                f"{got['inflight_after']!r}。>1 说明装载中又建了一个实例 —— "
+                "后完成者会覆盖 _handle/_adapter，先那个实例永远不会 AsstDestroy，"
+                "C 侧三条线程留在进程里（退出时是已知崩溃窗口）"
+            )
+            assert got["inflight_after"] is False, (
+                f"落定后 load_inflight 仍是 {got['inflight_after']!r} —— 状态页会说'还在装'"
+            )
+            assert got["threads"] <= 1, f"并发 maa-load 线程 {got['threads']} 条（应 ≤1）"
+
+    # ③ 反向守卫：立刻失败必须报真因
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp, fetcher=_instant_fetcher(), overrides={"load_timeout": 5.0}, home="home-fail"
+        ) as (plugin, factory):
+            real_cause = E.EngineLoadFailed(
+                library_path=_engine_root(plugin) / "MaaCore.dll",
+                symbol="AsstCreateEx",
+                reason="dlopen failed: missing libc++ (case injected)",
+            )
+            _slow_create(factory, 0.0, fail_with=real_cause)
+            bad: dict[str, Any] = {}
+
+            async def phase3() -> None:
+                await plugin._on_command_loop_start()
+                rt = plugin._runtime
+                assert rt is not None
+                await _until(
+                    lambda: _state(rt) in ("failed", "loaded"),
+                    timeout=15.0,
+                    what="装载收敛（落 failed 或 loaded）",
+                )
+                bad["state"] = _state(rt)
+                bad["error"] = rt.last_error
+
+            exc = _run_phase(lambda: asyncio.run(phase3()))
+            assert exc is None, f"③ 阶段抛异常：{_fail_text(exc)}"
+            assert bad["state"] == "failed", (
+                f"装载真失败时 state={bad['state']!r}（应为 failed）—— "
+                "失败被当成'还在跑'，用户永远等不到一个结论"
+            )
+            assert isinstance(bad["error"], E.EngineLoadFailed), (
+                f"last_error 是 {type(bad['error']).__name__}"
+            )
+            reason = str(getattr(bad["error"], "reason", ""))
+            assert "case injected" in reason, (
+                f"last_error 丢了真因（reason={reason!r}）—— "
+                "被超时文案覆盖等于把 dlopen 缺依赖这类问题永久掩埋"
+            )
+            assert "still running" not in reason, (
+                f"真因被'超时'文案覆盖了：{reason!r}"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L18 · `config_change`：重读配置 + 派生字段跟着变（loop2 内，按宿主方式调用）
+# --------------------------------------------------------------------------- #
+_CFG_OLD: dict[str, Any] = {
+    "arknights": {
+        "adb_address": "127.0.0.1:5555",
+        "adb_path": "adb",
+        "verbose_diagnostics": False,
+        "max_inline_image_mb": 2,
+    }
+}
+_CFG_NEW: dict[str, Any] = {
+    "arknights": {
+        "adb_address": "10.0.0.9:5556",
+        "adb_path": "adb",
+        "verbose_diagnostics": True,
+        "max_inline_image_mb": 5,
+    }
+}
+
+
+@case("L18", "lifecycle", "config", "hot-update")
+def test_l18_config_change_rereads_and_refreshes_derived_fields():
+    """L18 · 配置热更新：钩子**永不抛 + 返回 Ok**、`_config` 重读、派生字段跟着变。
+
+    宿主事实（`plugin/core/host.py:748-800`，主理人亲自核过，[FACT]）：
+
+      * handler 取自 ``events_by_type["lifecycle"]["config_change"]``，**以关键字调用**：
+        ``config_change_handler(old_config=…, new_config=ctx._effective_config, mode=…)``；
+        返回可 await 就被 await —— 所以少一个参数就是 ``TypeError``，会被宿主记成
+        handler 失败；
+      * **handler 抛错 → 宿主回滚配置**并把 error 回给调用方。
+        所以"钩子永不抛"不是风格问题：一次磁盘抖动会让用户刚改的设置被撤销；
+      * ``new_config`` 是**深合并后的** ``_effective_config``，不是原始增量 ——
+        **整体删掉的键不会消失**，所以"删配置项"这类改动仍只能靠重载（写进注释）；
+      * ``mode="permanent"`` 时配置**已在内存生效**，但持久化未实现
+        （``permanent_not_implemented``）—— 文档不许承诺"改了就存盘"；
+      * 直接改 ``plugin.toml`` **不发** CONFIG_UPDATE（那条路是重载=重启进程）。
+
+    断言（loop2 内，因为 `_connect_lock` 的循环归属在这里天然满足）：
+      ① 钩子返回 `S.Ok`（不抛）；
+      ② `plugin._config["adb_address"]` 已是新值；
+      ③ **派生字段也刷新**：`service._verbose_now` / `service._inline_limit_bytes()`
+         跟着 `verbose_diagnostics` / `max_inline_image_mb` 变 ——
+         这是"只加 hook 修不彻底"的那一半（构造期固化的话，改了配置永远不生效）；
+      ④ `plugin._config_ready is True`（不许被复位成 False，否则下一个入口又去 dump()）；
+      ⑤ 随后 `arknights_reconnect()` 真的把新地址交给 runtime。
+
+    反向守卫（另一段）：`_read_config` 抛异常 → 钩子仍返回 Ok、`_config` **保持旧值**、
+    `_config_ready` 不倒退。恢复不了就"保持现状"，绝不能把配置清空。
+    """
+    # ① 正常路径
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp,
+            fetcher=_instant_fetcher(),
+            config=_CFG_OLD,
+            overrides={"connect_timeout": 0.2},
+        ) as (plugin, factory):
+            seen: dict[str, Any] = {}
+
+            async def phase() -> None:
+                await plugin._on_command_loop_start()
+                service = plugin._service
+                assert service is not None, "钩子没把 service 建出来"
+                seen["verbose_before"] = service._verbose_now
+                seen["configured_before"] = service._configured_inline_bytes()
+                seen["budget_before"] = service._inline_limit_bytes()
+
+                # 模拟宿主已把新配置深合并进 `_effective_config`（我们的替身就是 payload）
+                plugin.ctx.config.payload = _CFG_NEW
+                seen["result"] = await plugin.on_config_change(
+                    old_config=_CFG_OLD, new_config=_CFG_NEW, mode="temporary"
+                )
+                seen["address"] = plugin._config.get("adb_address")
+                seen["verbose_after"] = service._verbose_now
+                seen["configured_after"] = service._configured_inline_bytes()
+                seen["budget_after"] = service._inline_limit_bytes()
+                seen["ready"] = plugin._config_ready
+
+                await plugin.arknights_reconnect()
+                seen["connect_address"] = (
+                    factory.connect_calls[-1].get("address") if factory.connect_calls else None
+                )
+
+            exc1 = _run_phase(lambda: asyncio.run(plugin.on_startup()))
+            assert exc1 is None, f"startup 抛异常：{_fail_text(exc1)}"
+            exc2 = _run_phase(lambda: asyncio.run(phase()))
+            assert exc2 is None, f"loop2 抛异常：{_fail_text(exc2)}"
+
+            assert isinstance(seen.get("result"), S.Ok), (
+                f"钩子没返回 Ok：{seen.get('result')!r} —— "
+                "宿主把'非 Ok/抛错'当成 handler 失败并**回滚配置**，"
+                "用户刚改的设置会被撤销"
+            )
+            assert seen["verbose_before"] is False, (
+                f"前置不成立：更新前 verbose 应为 False，实际 {seen['verbose_before']!r}"
+            )
+            assert seen["address"] == "10.0.0.9:5556", (
+                f"钩子之后 _config['adb_address']={seen['address']!r} —— "
+                "没重读配置，重连会继续拿旧地址（用户会认为'改了没用'）"
+            )
+            assert seen["verbose_after"] is True, (
+                f"`verbose_diagnostics` 改了但 service 仍读到 {seen['verbose_after']!r} —— "
+                "构造期固化的字段不会跟着配置走"
+            )
+            assert seen["configured_before"] == 2 * 1024 * 1024, (
+                f"前置不成立：更新前配置阈值应为 2 MB，实际 {seen['configured_before']}"
+            )
+            assert seen["configured_after"] == 5 * 1024 * 1024, (
+                f"`max_inline_image_mb` 改成 5 后，service 从配置读到的阈值是 "
+                f"{seen['configured_after']} 字节（期望 5242880）—— "
+                "说明它仍用构造期算好的那份，宿主改配置永远不生效"
+            )
+            assert seen["budget_after"] == seen["budget_before"] == 320 * 1024, (
+                "生效阈值应恒为宿主能力上限 320 KiB（`min(配置, 320 KiB)`）："
+                f"更新前 {seen['budget_before']}、更新后 {seen['budget_after']} —— "
+                "把旋钮调到 5 MB 就让插件去撞宿主上限，正是 ① 要禁的那件事"
+            )
+            assert seen["ready"] is True, (
+                "钩子把 `_config_ready` 复位了 —— 下一个入口会再 dump() 一次，白吃一次 IPC"
+            )
+            assert seen["connect_address"] == "10.0.0.9:5556", (
+                f"`arknights_reconnect` 拿到的地址是 {seen['connect_address']!r}，"
+                "期望新配置里的 10.0.0.9:5556"
+            )
+
+    # ② 反向守卫：重读失败 → 保持旧值，不倒退
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_instant_fetcher(), config=_CFG_OLD, home="home-bad") as (
+            plugin,
+            _factory,
+        ):
+            kept: dict[str, Any] = {}
+
+            async def phase_bad() -> None:
+                await plugin._on_command_loop_start()
+                before = dict(plugin._config)
+                original = plugin._read_config
+
+                async def boom(**_: Any) -> dict[str, Any]:
+                    raise RuntimeError("配置 IPC 抖了一下（用例注入）")
+
+                plugin._read_config = boom
+                try:
+                    kept["result"] = await plugin.on_config_change(
+                        old_config=_CFG_OLD, new_config=_CFG_NEW, mode="temporary"
+                    )
+                finally:
+                    plugin._read_config = original
+                kept["before"] = before
+                kept["after"] = dict(plugin._config)
+                kept["ready"] = plugin._config_ready
+
+            exc1 = _run_phase(lambda: asyncio.run(plugin.on_startup()))
+            assert exc1 is None, f"startup 抛异常：{_fail_text(exc1)}"
+            exc2 = _run_phase(lambda: asyncio.run(phase_bad()))
+            assert exc2 is None, (
+                f"`_read_config` 抛错时钩子把异常漏出去了：{_fail_text(exc2)} —— "
+                "宿主会回滚用户刚改的配置"
+            )
+            assert isinstance(kept.get("result"), S.Ok), f"钩子没返回 Ok：{kept.get('result')!r}"
+            assert kept["after"] == kept["before"], (
+                "重读失败后 `_config` 被改了（或清空了）："
+                f"{kept['before']!r} → {kept['after']!r} —— "
+                "恢复不了就**保持现状**，清空等于把用户所有设置一起丢掉"
+            )
+            assert kept["ready"] is True, "重读失败后 `_config_ready` 倒退了"
+
+
+# --------------------------------------------------------------------------- #
+# L19 · `last_stage` 端到端：分析过一关 → 记忆读得回来
+# --------------------------------------------------------------------------- #
+class _MemStore:
+    """`self.store` 的替身：`get` / `set` 都返回 **Result**（`_StoreBridge` 会 unwrap）。
+
+    刻意不用普通 dict：真宿主 store 是 Result 型 KV，如果这里收 dict，
+    `_StoreBridge` 的 unwrap 分支就永远走不到 —— 那正是"假实现比真实现宽松"的坑。
+    """
+
+    def __init__(self) -> None:
+        self.data: dict[str, Any] = {}
+
+    async def get(self, key: str) -> Any:
+        if key in self.data:
+            return S.Ok(self.data[key])
+        return S.Err(RuntimeError(f"missing {key}"))
+
+    async def set(self, key: str, value: Any) -> Any:
+        self.data[key] = value
+        return S.Ok(None)
+
+
+@case("L19", "lifecycle", "store", "memory")
+def test_l19_analyze_then_memory_reads_back_last_stage():
+    """L19 · `last_stage` 端到端：**分析过 1-7 之后，`arknights_memory` 读得回来**。
+
+    真实故障（A1865 ⑤）：`handle_memory` 一直在读三个键，但**全仓没有一个写点**
+    （`_StoreBridge.set` 定义了却零调用）。于是 `arknights_memory` 恒返回三格 `null`，
+    而入口描述还写着"汇总已缓存的干员 / 仓库 / 最近关卡"—— 用户/模型会以为"没记过"，
+    实际上"从来没记"。
+
+    这条必须在 L 组（三代循环）才成立，理由有两层：
+      * `_StoreBridge` 只在 `ArknightsNekoCompanion.__init__` 装配一次，
+        服务层替身测不到"store 到底有没有从 plugin 传下去"；
+      * 写点在 `handle_analyze_stage` 里，读点在 `handle_memory` 里，
+        **跨两个入口**——只有真接线层才能把它们串起来。
+
+    断言：
+      ① 分析之前 `last_stage is None`（证明下面那条不是预先种进去的）；
+      ② `arknights_analyze_stage(stage="1-7")` 成功且 `data["stage"] == "1-7"`；
+      ③ 之后再读 `arknights_memory()` → **`last_stage == "1-7"`**；
+      ④ store 里真的存了（`store.data["last_stage"]`），不是 service 内部缓存；
+      ⑤ `operators_cache` / `depot_cache` **仍是 None** —— 本轮没接识别链路，
+         必须是"如实说没有"，而不是塞个空 list 假装记得。
+    """
+    store = _MemStore()
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_instant_fetcher(), store=store) as (plugin, _factory):
+            seen: dict[str, Any] = {}
+
+            async def phase() -> None:
+                await plugin._on_command_loop_start()
+
+                before = await plugin.arknights_memory()
+                seen["before"] = before
+
+                analyzed = await plugin.arknights_analyze_stage(stage="1-7")
+                seen["analyzed"] = analyzed
+
+                after = await plugin.arknights_memory()
+                seen["after"] = after
+                seen["store"] = dict(store.data)
+
+            exc1 = _run_phase(lambda: asyncio.run(plugin.on_startup()))
+            assert exc1 is None, f"startup 抛异常：{_fail_text(exc1)}"
+            exc2 = _run_phase(lambda: asyncio.run(phase()))
+            assert exc2 is None, f"loop2 抛异常：{_fail_text(exc2)}"
+            exc3 = _run_phase(lambda: asyncio.run(plugin.on_shutdown()))
+            assert exc3 is None, f"shutdown 抛异常：{_fail_text(exc3)}"
+
+            before, analyzed, after = seen["before"], seen["analyzed"], seen["after"]
+            assert isinstance(before, S.Ok), f"`arknights_memory` 没返回 Ok：{before!r}"
+            assert before.value.get("last_stage") is None, (
+                f"分析之前 `last_stage` 就有值了：{before.value.get('last_stage')!r} —— "
+                "这条用例要靠'先没有、后有'来证明写点真的在工作"
+            )
+            assert isinstance(analyzed, S.Ok), f"分析 1-7 失败：{analyzed!r}"
+            assert analyzed.value.get("stage") == "1-7", (
+                f"分析结果的 stage={analyzed.value.get('stage')!r}（期望 1-7）"
+            )
+            assert isinstance(after, S.Ok), f"`arknights_memory` 没返回 Ok：{after!r}"
+            assert after.value.get("last_stage") == "1-7", (
+                f"分析过 1-7 之后，`arknights_memory` 的 last_stage="
+                f"{after.value.get('last_stage')!r} —— 写点没接上（旧病：全部恒 null，"
+                "而入口描述还宣称'汇总已缓存'）"
+            )
+            assert seen["store"].get("last_stage") == "1-7", (
+                f"store 里没有 last_stage：{seen['store']!r} —— "
+                "读到的值必须来自持久化，不能是 service 内部缓存（重启就没了）"
+            )
+            for key in ("operators_cache", "depot_cache"):
+                assert after.value.get(key) is None, (
+                    f"{key}={after.value.get(key)!r} —— 识别链路本轮没接，"
+                    "必须是'如实说没有'，塞空 list 等于假装记得"
+                )
 
 
 if __name__ == "__main__":

@@ -182,7 +182,7 @@
 | `maa/runtime.py` 状态机 | 迁移表**新增两行**：`DOWNLOADING → DOWNLOADING`（进度自环）、`DOWNLOADING → ABSENT`（取消/失败清半包）。**没有 `DOWNLOADING → FAILED`**——失败也回 `ABSENT`，原因记 `last_error` |
 | `companion/service.py` | `ErrorCopy(text, hint, visibility=("chat",), ai_behavior="read", priority=3, variants: Mapping[str, ErrorCopy] = {})`；`_COPY: Final[Mapping[ErrorCode, ErrorCopy]]`；**导入期不变量** `assert set(_COPY) == set(ErrorCode)`。**不建 `EngineFault`**（理由：`ErrorCode` 已是稳定契约，再造一个枚举就要写 18 行映射函数，把一条不变量变成两处） |
 | `companion/knowledge.py` | `KnowledgeBase.analyze_text(text: str, *, stage: str = "", concern: str = "") -> StageAdvice`；`StageAdvice(stage, ocr_ok: bool, highlights: tuple[str,...], concern_reply: str)`。**`ocr_error` 不在返回值里**——它是 `StageOutcome.ocr_error_code: str \| None`（异常码，不是文本）；knowledge 保持"纯静态、零 I/O、零异常感知" |
-| `push_message`（宿主 SDK） | **同步调用、不要 `await`**；返回 **dict**；权威判据 `result["submitted"]`，被拒时另有 `result["ok"] is False` 与稳定 `reason`（`backpressure`/`transport_error`/`transport_unavailable`）；图片 part = `{"type":"image","data":<bytes>,"mime":"image/png"}`；`ctx.images.upload()` **只在 entry/timer/message/custom event 里可用，生命周期钩子里不可用** |
+| `push_message`（宿主 SDK） | **同步调用、不要 `await`**；返回 **dict**；权威判据 `result["submitted"]`，被拒时另有 `result["ok"] is False` 与稳定 `reason`（`backpressure` / `transport_error` / `transport_unavailable` / **`payload_too_large`**——最后一个由 **SDK 本地产生**，不是宿主回的自由文本，核到常量级见 `sdk/shared/core/types.py`）；内联图片 part = `{"type":"image","data":<bytes>,"mime":"image/png"}`；**`ctx.images.upload()` 的入参是 bytes、`mime` 被宿主忽略，返回 `{"type":"image","url":"http://127.0.0.1:<port>/media/<id>","mime":"image/jpeg"}`**（JPEG + url，不带 `data`；单张 b64 信封上限仅 500 KiB，比 push 更窄，所以**不走信封**）；`ctx.images.upload()` **只在 entry/timer/message/custom event 里可用，生命周期钩子里不可用** |
 | `MaaRuntime.last_error` | **派生只读快照**（由状态机 + 最近一次异常算出），**没有版本号/`_error_seq`** → A11 改断"迟到 id 不在 `_pending` 里 ⇒ `stats.events_dropped_late += 1` 且 `last_error` 不变" |
 
 **异常名对齐（我的猜测 → 权威）**：`EngineLibraryError`→`EngineLoadFailed`；
@@ -369,6 +369,8 @@ SetConnectionExtras → Connect`。
 | A16 | adapter | 挂起的 `capture()`（不发 `AsyncCallInfo(Screencap)`），注入 `Disconnect`；再让挂起的 **Connect** 也吃一次 `Disconnect`；最后注入**不带 why** 的 `Disconnect` | ① 挂起的 `capture()` **立刻**失败：耗时 `< 0.5s`（`capture_timeout=5s`，差一个数量级）；② 异常是 `CaptureFailed`（与 `ret=False` 同一条分支，不新增语义）；③ `AsstGetImage` **零调用**；④ 挂起的 Connect → `AdbDisconnected` 且 `why` 是事件原文；⑤ 缺 why 时 `link_reason` 给中性默认值（含 "disconnect"），**不编造**具体原因 | 没有这条路径时掉线后一次截图要等满 8s 才报"截图卡住了"：宿主 entry 预算几秒必被打穿，而且报的原因（缓冲/超时）把排查引向完全错误的方向 |
 | A17 | adapter | 先注入 `Connected`，再对**挂起**的截图注入 `ScreencapFailed`；再注入一次**无挂起调用**的 `ScreencapFailed`；最后再截一次 | ① 挂起的那次 → `CaptureFailed`；② `link_state` 仍是 `CONNECTED`；③ 无挂起时收到该事件不抛、不改状态、`pending_calls` 仍是 0；④ 随后一次截图**必须成功**（单次失败不许毒化会话） | 把 `ScreencapFailed` 当断线：一次偶发截图失败就把设备判死、要求用户重连（而下一次截图本来就会成功） |
 | A18 | adapter | 先 `Connected`，挂一个截图，再注入 `Reconnecting`，最后 `Reconnected` | ① `link_state == RECONNECTING`、`link_reason` 为事件原文；② `AsstAsyncConnect` 计数 **0**（**不得**补发 Connect）；③ 挂起的截图**不被误杀**（`pending_calls` 仍 1）；④ `Reconnected` → 回 `CONNECTED` 且 `link_reason` 清空 | `LinkState` 的表格写死了"`RECONNECTING` 时不要重发 Connect"：再发一个会和 MAA 自己抢同一个 handle（后一个 `_reset_session` 把前一个正在等的结果清掉） |
+| A19 | adapter | `connect_timeout=0.2`；发 Connect 后**只**注入 `ConnectionInfo{what:"Connected"}`（把 `_link` 推到 CONNECTED），**不注入** `AsyncCallInfo(Connect)`；fake 的 `AsstConnected` 为真 | ①不抛；②`profile.connected is True`；③`profile.reason` 含 `AsyncCallInfo(Connect)` + `timed out`（**子串**，不是整句相等：诊断面自由文本改措辞不该让用例红）；④`profile.resolution.status is UNKNOWN`（**允许**：回执都丢了，不许伪造 1920×1080）；⑤`adapter.last_error is None`（超时那刻 `_fault()` 的记账必须清掉，否则出现 `state=ready` + `adb_connect_timeout` 的矛盾快照）；⑥runtime `state is READY` | 回执丢了就把"其实已经连上"报成失败，用户会去反复重启模拟器；而两个判据（`link_state is CONNECTED` **且** `AsstConnected`）只认一个，就会往反方向错（见 A20） |
+| A20 | adapter | 同 A19，但**一条事件都不发**（无 `Connected`、无 `AsyncCallInfo`）；fake 的 `AsstConnected` 恒真 | ①仍抛 `AdbConnectTimeout`；②runtime `state is not READY` | **只信探针的假阳性**：`AsstConnected` 是同步状态，无法区分"这次刚连上"与"controller 早就在、这次 Connect 其实失败"。端口填错时 `AsstAsyncConnect` 立刻失败、探针仍真 → 旧写法报"连上了"，然后第一张截图超时，用户拿到"截图卡住"而不是"地址填错了"。这条就是 L06 / L08 的假阳性形状 |
 
 
 ### 3.3 R 组：`tests/test_contract.py` — runtime 的引擎供给契约
@@ -400,8 +402,11 @@ SetConnectionExtras → Connect`。
 | R23 | runtime | `destroy_delay=0.5` + `destroy_timeout=3`：①`destroy()` 跑到一半时再调一次；②三路 `gather`；③销毁后连打 3 次 | ① 第二次 `destroy()` **立刻返回**（`teardown_in_progress` 闸生效，不排队），`destroy_calls` 仍 1；并发结束后 `(1,1)`、标志落回 0、`destroy_abandoned == 0`；② 三路并发仍是 `(1,1)`；③ 全都无异常 | 没有 `_teardown_in_progress` 时两个协程各发一次 `AsstDestroy` → `delete` 两次 = UAF；而"排队等待"会拖住 `on_shutdown` |
 | R24 | runtime | `READY`（已注入 `Connected`）后注入 `Disconnect`，再读 `health()` / `status_snapshot()`；再读一次；另起一套"从没连过就收到 Disconnect" | ① `health()` 后 `_state` 变 **`LOADED`**、`status_snapshot()['link_state'] == "disconnected"`、`_last_error` 是 `AdbDisconnected` 且 `why` 是事件原文、`health().connected is False`、`device is None`；② 边界：再读一次**不重复构造**异常（`last_error` 是同一对象）；③ 错误输入：没有会话时收到 `Disconnect` → **不许伪造** `AdbDisconnected`（`last_error` 仍 `None`） | 断线后 `_state` 仍是 `READY`、`status` 继续显示"一切就绪"：用户照着"就绪"点截图，然后等满 `capture_timeout` 才拿到"截图卡住了"，而真正原因早就在 `adapter.link_state` 里 |
 | R25 | runtime | `status_snapshot()`；①默认配置；②只覆盖一项 `instance_options`；③塞一个**未知选项名** | ① `client_scope == "cn-official"`；`instance_options` 恰好三档 `requested / applied / rejected`，`applied` 含官方那三项、`rejected` 为空；② 边界：只覆盖一项 → `requested` 是"默认值 + 覆盖"的**合并**结果（其余保持默认），覆盖值真的传到 C；③ 错误输入：未知名字 → 忽略 + **一条 warning**（不抛、不进 `requested`），装载照常 `LOADED` | MaaCore 没有任何 C API 能查"当前连的是哪个客户端"：声明不进诊断字段，外服用户报障就会去反复重启/重下引擎/换端口。"部分设置"比"完全不设置"更难排查 |
+| R26 | runtime | 注入一个**按真实下载器形态回调**的 fetcher（末次回调 `done == total`，即 100%）；用 `progress_sink` 记录每次上报的百分比；`bootstrap()` → 跟随下载任务到装载结束 | ① **单调不减**：`seen[i] >= seen[i-1]` 全程成立（现在的实现是 `… 100, 55`，回退 45 个点）；② **最终值必须是 100**：整条链跑完后 `seen[-1] == 100`（现状冻结在 55）；③ 抽干队列用 `await asyncio.sleep(0)`，不用固定 sleep | `_run_provision` 在 `_fetch()` 之后硬编码 `_apply_progress(55)`，而下载回调末次就是 100 → 进度条"下载完了又跳回 55"；更糟的是 `_apply_progress(60/90/100)` 全部发生在 `_set_state(VERIFIED/UNPACKED)` **之后**，而 `_apply_progress` 首行要求 `state is DOWNLOADING`，三次调用被静默丢弃 → 进度**永久**停在 55，用户永远看不到"下载完成" |
+| R27 | provision（下载） | 真回环 server，按"第几跳"回放：①`503,503,200`；②恒 404；③恒 503；④长度对但内容错；⑤假 opener 让 `read()` 抛 `TimeoutError` | ①成功、**3 次请求**、日志含 `attempt 1/3` 与 `2/3`、总耗时 **≥2.0s**（0.5+1.5 是下界，抖动只加）；②**1 次**、`kind=ASSET_GONE`；③**3 次**、`kind=NETWORK`、detail 含 `attempt=3/3`；④`EngineHashMismatch` + **1 次** + 归档不存在；⑤**3 次**、`kind=NETWORK`（**不是** `WRITE_ERROR`） | 重试判据一旦放宽到 4xx，用户会一直重试一个不存在的包；退避不真睡 = 对 503 放大器；哈希不符重试 = 再拉一次同样的坏包；而 `TimeoutError`/`ConnectionError` 是 `OSError` 子类，落进裸 `OSError` 那档会被报成"写盘失败"，把用户推去查磁盘权限，真因却是断流 |
+| R28 | provision（下载） | 真回环 server + 预置 `.part`：①正确 100 KB 前缀；②服务端忽略 Range（恒 200）；③`Content-Range` total 与清单不符；④前缀内容错（长度对）；⑤首包声明全长只给一半（短读） | ①首跳 `Range: bytes=<half>-`、内容全等、`.part` 被吃掉；②**2 次请求**、最终全长（**不是 2 倍**）、内容全等；③2 次请求、内容全等（不同源绝不拼接）；④`EngineHashMismatch`、`.part` 已删、日志含续传起点；⑤**2 次请求**、第二跳带 `Range: bytes=<half>-`、内容全等 | 服务端忽略 Range 时把旧前缀与整包拼起来 = 2 倍大小 + 必然哈希不符，用户反复重下；`Content-Range` total 不符还拼接 = 静默混源；而**短读不续传**意味着一次网络抖动就要重下 295 MB —— 这是报告 ④ 的核心痛点 |
 
-
+---
 
 ### 3.4 S 组：`tests/test_service.py` — 异常状态机与猫娘文案
 
@@ -412,7 +417,7 @@ SetConnectionExtras → Connect`。
 | S03 | service | 抛 `RuntimeError("boom at C:\Users\x\secret")`（非 `EngineError`） | 兜底文案；不含 traceback；不含绝对路径；含一个通用下一步 | 兜底文案把内部路径/栈泄给用户 |
 | S04 | service | stub `push_message` 记录 kwargs，遍历 18 个码 **+ 全部 `variants`** | **逐码按 §3.5.1 表断言**：`visibility`（`AdbDisconnected` 必须含 `"hud"`，其余 `["chat"]`）、`ai_behavior`（`AdbAddressMissing`/`AdbConnectTimeout`/`AdbDisconnected`/`TaskNotAllowed` 为 `respond`，**其余 14 个为 `read`**）、`priority` 相等；`parts` 非空 list。**分档硬断言（本轮新增）**：同一 `code` 的不同 `kind`，产出的 `parts` **必须不相等**——具体至少 `ENGINE_UNPACK_FAILED` 的 `BAD_ARCHIVE` / `UNSAFE_MEMBER` / `WRITE_ERROR` 三条互不相等，且 `NO_SPACE` 与 `WRITE_ERROR` 也不相等（一个说清盘、一个说权限）；`engine.download_failed` 的 `CANCELLED` 必须走 `_render_paused()`（文案"已暂停喵"、`priority=2`、**不含"失败"字样**、不计失败计数）。**另加一条守门断言（架构 §3.5 的生产代码不变量）**：`_KIND_DOMAINS` 里 `set(_COPY[code].variants) == {k.value for k in kind_enum}`——从 `_COPY` 里删掉一个 variant 必须**导入期 `AssertionError`**（否则漏档的表现不是报错，而是"磁盘满被说成包坏了，请重下 295MB"）。配对变异 **M46** | 全部写死 `respond` → 14 个码会抢答；只按 `code` 分档 → 磁盘满和包损坏说同一句，用户不知道清盘还是改权限 |
 | S05 | service | 触发需要配图的场景（stub `ctx.images.upload` 返回一个带 `{"type":"image",...}` 的 part） | **直接断言**（不再写"形态无关断言"）：`parts[n]["type"] == "image"`、`isinstance(parts[n]["data"], bytes)`、`parts[n]["mime"] == "image/png"`；`upload` 的返回值被**原样**放进 `parts`（不是自己拼一个）；文本 part 里不出现裸文件路径；`push_message` **是同步调用**（对返回 dict 用 `await` 会 TypeError——所以断言结果是 dict，不是 awaitable） | 把路径当文本发出去，模型读不到图 |
-| S06 | service | stub `push_message` 返回 `{"submitted": False, ...}` | 只调用 **1 次**（不重试）；**文案与 S04 断言的那份完全相同**（不改文案）；`Outcome.push_failure_reason` 非空（值为 `backpressure` / `transport_error` / `transport_unavailable` 之一）；`submitted` 是权威判据（`ok` 不参与判定） | 无视 `submitted` 反复重推刷屏；或把 `ok=True` 当成功而丢失降级信号 |
+| S06 | service | stub `push_message` 返回 `{"submitted": False, ...}`；**"未知码"样例必须挑一个真正未知的字符串**（`mystery_reason`），不能用 `payload_too_large` —— 它是 SDK 的稳定枚举成员，已进 `_STABLE_PUSH_REASONS` | 只调用 **1 次**（不重试）；**文案与 S04 断言的那份完全相同**（不改文案）；`Outcome.push_failure_reason` 非空（值为 `backpressure` / `transport_error` / `transport_unavailable` / `payload_too_large` 之一）；`submitted` 是权威判据（`ok` 不参与判定） | 无视 `submitted` 反复重推刷屏；或把 `ok=True` 当成功而丢失降级信号 |
 | S07 | service | 同一码连续触发 3 次（同一消息窗内） | 有效 `push_message` 调用 ≤ 1；或第 2/3 次合并进一条 | 截图连续失败 → 用户被同一句话刷屏 |
 | S08 | service | 异常携带原生值 `18446744073709551615` / `0x7ff...` / 绝对路径 | 文案里不出现裸哨兵数字/指针/绝对路径；出现的是人话；原始值只在 `context`（`to_dict()['context']`） | 把 `2**64-1` 直接甩给用户 |
 | S09 | service | stub `push_message` 抛 `SdkError` | 原始业务异常不被吞掉（Outcome 仍带原始 `code`）；`push` 的异常不二次抛出 | 推送失败掩盖真实故障，排障方向全丢 |
@@ -423,6 +428,9 @@ SetConnectionExtras → Connect`。
 | S14 | service | 资源三兄弟（`ResourceMissing` / `ResourceLoadRejected` / `InstanceCreateFailed`），其中 `ResourceMissing` 的 `expected_dir` **故意不在** `searched` 里；另加"searched 为空"与"searched 里混入用户路径"两个变体 | ① 每条都必须含"国服"/"官服"（`[FACT]` 没有任何 C API 能查客户端，声明只能靠文案）；② **不泄露路径**：只有 `searched` / `engine_root` 这两类**刻意**保留项允许出现，`expected_dir` / `resource_parent` / `user_dir` 一个字都不许露面；③ **不泄露原生值**：16 进制指针、`2**64-1` 哨兵、`WindowsPath(...)` 的 repr 全禁；④ 正反对照：原始值仍在 `to_dict()['context']` 里；⑤ **反向**：非资源家族（`AdbDisconnected` / `CaptureTimeout`）**不得**带这句话 | 声明不出现在**用户第一次失败**的那条消息里，等于不存在：外服用户会去反复重启、重下引擎、换端口，全都无效。同时"有那句话"不能变成"顺便把路径也甩出去" |
 | S15 | service | ①带 `connect_forced` 的端口替身；②默认配置 vs 显式 `adb_connect_config`+`adb_connect_extras`；③不带该能力的端口替身 + 强制重连抛 `AdbConnectTimeout` | ① 有 `connect_forced` 就**必须**走它（普通 `connect` 零调用），`diagnostics['forced'] is True`，成功文案带分辨率；② 边界：默认配置**不下发** `config`/`extras`（窄接口纪律），显式配置则原样下发（extras 解析成 dict，诊断只记键不记值）；③ 错误输入：无该能力 → 退回普通 `connect()` 且 `diagnostics['forced'] is False`；抛 `EngineError` → 文案渲染 + 恰好 push 一次 + `error_code` | "用户显式点了重连"必须真重连：设备假活时（`READY` 但截图一直超时、没有 `Disconnect` 事件）会被幂等短路折成"什么都没发生"，用户只会认为按钮坏了 |
 | S16 | service | 假 runtime 的 `status_snapshot()` 里塞 `connection_extras` 的四种形态（成功态 / `dispatched=False` / 带路径的 `error`+路径型键名 / `None`），再走 `handle_status()` → `to_entry_dict()` 读 `data` | ① 成功态原样透传（`dispatched`/`keys` 在），`error=None` **不塞**空字段；② `dispatched=False` 与它的 `error` 原因**必须保留**，且诊断词（`rejected`/`failed`）不被消毒吞掉；③ **路径消毒**：`error` 带 `MaaCallError.detail.library_path`（`WindowsPath('C:/…')` repr）与 `D:/Program Files/…`、`keys` 里塞路径型键名 → `data` 里扫不出绝对路径形态、`.dll`/`MaaCore`/`MuMuPlayer`/`WindowsPath`/`Program Files` 全不出现，但 `dispatched` 仍在、键数量不缩水；④ `None` **保留为 `None`**（不是丢键、不是 `{}`），另加边界"runtime 没报该字段 → `data` 里也不许凭空造一个"，错误输入"非 Mapping → 折成 `None` 不炸" | 这个字段是"配了 MuMu12 却没生效"在用户侧**唯一**可见证据（C 侧 void + 静默 return），但它的两个来源都是外部输入：`error` 来自异常原文（`MaaCallError.detail` 里有 `library_path`），`keys` 来自外部配置（`{"C:\\Users\\me": …}` 这种键名并非不可能）。漏消毒 = 把用户机器目录结构送进状态页/模型；消毒过头（丢掉 `dispatched=False` 或整段 error）= 把泄漏换成了失明 |
+| S17 | service | `handle_analyze_stage`，`stage` 取 `"1-7"`（对照）/ `"第1章 1-7"` / `"第1章1-7"` / `" 第1章  1-7 "`（边界）/ `"ZZ-9"`（反例）；另对 `KnowledgeBase` 做同源反查 | ①对照：裸代号必须命中；②正常：带章节前缀的三种写法都要归一到库内 `1-7`（`KnowledgeBase.stage(data["stage"]).code == "1-7"`），文案里**不许**出现"我看错了"/"没有记录"；③反例：库外代号仍须如实说"没有记录"（修 ② 不许把"如实说不知道"一起拆掉） | `KnowledgeBase.stage()` 只做 strip/upper + 分隔符归一，`"第1章 1-7"` 查不到 → 落到"可能是新关卡或我看错了"；而 `resolved_stage` 又把**用户原文**当 stage 回给宿主，任何按代号反查的下游都查不到。用户报了准确关卡却被说"我看错了" |
+| S18 | service | 大图（> 内联上限）+ `_Uploader(raise_on_upload=True)`（**唯一会走落盘分支的注入**）；`save=False` / `save=True` 各跑一遍 | ①`save=False`：确实落盘（`saved_path is not None`），但 parts 里 **0 个绝对路径**，且 `to_entry_dict()` 里**没有** `path` 键；②`save=True`：文案同样不带路径，**但** `data["path"] == str(saved_path)`；③两者 `ok is True`（降级不改主结论） | `handle_capture` 在"超内联上限 + 上传失败"这条路上把落盘路径拼进 head 文案（`… 我先存到 {saved}）`），head 就是被 push 的第一个 text part → 绝对路径直接进聊天窗与模型上下文；`to_entry_dict()` 又无条件塞 `path`、不区分 `save`。旧 S05 只用 `_assert_no_paths` 压了"小图内联/大图上传成功"两条，`_Uploader` 从不抛异常，这条唯一会拼路径的分支从没被走进去过 |
+| S19 | service | 原图 > 320 KiB（宿主硬上限）；①`{"submitted": True}` + 上传成功；②上传抛错 + push 回 `{"submitted": False, "reason": "payload_too_large"}` | ①`upload.calls == 1`、上传的是**原图 bytes**、parts 里**没有**内联 image part、宿主返回的 part 被原样上行（`mime == "image/jpeg"` 且带 `url` 不带 `data`）、`pushed is True`；②`ok is False` + 文案含 **"图没送到"** + `pushed is False`；③前置自检 `_paths_in("http://127.0.0.1:65000/media/x") == []`（URL 不许被当成本地路径）；④守门：**禁止** `ok=True and pushed=False and upload.calls == 0` | 截图成功后把图内联推出去，宿主以 `payload_too_large` 拒收（该码是 SDK **本地**产生的稳定枚举成员），旧实现只记 `pushed=False` 仍返回 `ok=True` → `_reply` 映射成 `Ok`：用户看到"截好了喵"而聊天窗空白，**返回成功但没图**，他会反复重试且每次都"成功"。另有稳定性锁：`payload_too_large` 必须原样保留，不许被归一成 `transport_error` |
 
 
 ### 3.5 X 组：元用例（防"文档与代码漂移"）
@@ -433,6 +441,8 @@ SetConnectionExtras → Connect`。
 | X02 | infra | 导入 `test_contract`/`test_service` 模块 | 模块内所有 `test_*` 可调用对象都已被登记（反之亦然）；编号无重复 | **上一版栽的正是这个**：`pytest` 能跑但脚本入口静默跳过 |
 | X03 | infra | `ast` 解析 `companion/service.py` | ①其 `import` / `from ... import` 节点**不得**出现 `maa.wrapper` / `maa.provision` / `maa.runtime`；允许 `maa.errors` 与 `maa.adapter`（service 持有 adapter 的只读句柄）；②**全文不得出现 `get_image_bgr` 标识符**（`Name`/`Attribute` 节点都扫）——`AsstGetImageBgr` 保留但"禁上行"，用**静态不可达**达成，而不是靠删方法（留着它才能写"PNG 与裸像素字节不同、只有 PNG 过魔数"的对照测试） | 有人为图方便在业务层直接 `from ..maa.provision import KNOWN_RELEASES`，把供应链逻辑漏进业务层；或把裸 BGR 当 PNG 上行（图全坏且无魔数可查） |
 | X04 | infra | `ast` 解析 `maa/adapter.py` | 所有 `EngineNotReady(state=...)` 的取值 ⊆ `{s.value for s in EngineState}`：字符串字面量、模块级常量（`STATE_ABSENT: Final[str] = "absent"`）、`EngineState.X` 三种写法都要**解析出来再比**；解析不出来（变量/`getattr`/f-string 拼的）判失败 | 已经出现过 `state="unloaded"`——异常类型完全正确，不会让任何用例红，只会让状态页显示一个不存在的阶段 |
+| X05 | infra（接线层） | 真跑一遍 `__init__.py`（宿主 SDK 用 `tests/_fakesdk.py` 顶替），读 `@plugin_entry` / `@llm_tool` 留在函数上的 `__neko_decorators__` | 7 个入口逐个查：①`plugin_entry` 存在且 `id` 与表一致（id 漂移 = 宿主派发不到）；②声明的 `timeout` 与 `docs/01-architecture.md` §5.2 的预算一致且 ≤ 宿主上限 300；③**模型必须能主动调的四个**（capture / status / analyze / roguelike）必须有 `llm_tool`，且 `name` 与入口名一致、`description` 非空、`parameters` 是合法对象 schema（`type=="object"`、每个 property 的 `type` 在白名单内） | `arknights_status` 只有 `@plugin_entry`、**没有** `@llm_tool`：模型不知道有这个入口，用户问"引擎卡在哪"时手上没有可调的工具；而这个入口恰恰是唯一能看见 `state` / `last_error` / `boot_error` 的地方。更根本的是 `__neko_decorators__` 全仓只被写入、从未被断言 —— 少一个装饰器、id 写错、timeout 写成字符串，现有用例没有一条会红 |
+| X06 | infra（接线层） | 同 X05 的加载方式；把 `plugin._service` 换成一个只记录入参的替身（**挡住引导**，否则会起真下载），再调 `arknights_roguelike_advice` | ①`current_operators="银灰,艾雅法拉"` → 恰好 `("银灰", "艾雅法拉")`；②**等价性**：同一个名单用 list 写与用字符串写，宿主可见的 `data` 完全相同；③边界：`"银灰, 艾雅法拉"`（带空格）→ 同样两个名字；`""` / `"   "` / `None` → 空名单（走"名单还空着"） | `__init__.py` 写的是 `tuple(current_operators or ())`：对字符串会逐**字符**迭代，`"银灰,艾雅法拉"` 变成 7 个元素（其中一个是逗号），2 个干员被说成"队伍里已经有 7 个干员喵"。schema 声明的是 `array`，但模型/手写 JSON 传逗号串是极常见的降级形态，入口必须容错 |
 
 ---
 
@@ -480,6 +490,10 @@ SetConnectionExtras → Connect`。
 | P27 | provision | 检查 `KNOWN_RELEASES` 每一项 | 每项 `sha256` 是 64 位小写 hex、`size_bytes > 0`、`url` 是**tag 固定**形式（含 `releases/download/v{version}/`）、**不含 `releases/latest`**；平台键在支持矩阵内 | `releases/latest` 的资产集合会变；哈希与 URL 必须是发版时固化的常量 |
 | P28 | provision | 异步包装：`await` 中被 `task.cancel()` | `cancel` event 已置位；工作线程收尾后 `.part` 不存在 | 协程返回了但线程还在写盘 → 下次启动读到半个文件 |
 | P29 | provision | Windows 8.3 短名 / POSIX 父目录软链作为 `dest` 的别名 | `ExtractResult.dest`、`core_lib`、`resource_dir` 均为 resolved 绝对路径且相对关系一致 | 短名与长名、软链与真实路径混用 → 路径比较及诊断形态不一致 |
+| P30 | provision | 归档 = `MaaCore.dll` + `resource/a.json` + 5 个 `externals/**` 坏名字（`CON`、`aux `、`a.`、`b<c>.txt`、`deep/CON.dll`）；另跑纯函数 `_long_path_hint` 四分支 | ①解压**成功**、`selected == 2`、`excluded == 5`、这 5 个名字**没有落盘**、核心库在；②`_long_path_hint`：`winerror=206`+短路径 → 含 `206` 且**不含**"字符"；`len(path)≥230` → 含实际字符数；`winerror=3`+短路径 → `""`；`os.name != "nt"` → `""`（后者靠临时改 `os.name`，窗口只包一次纯函数调用） | 官方包里 `externals/`（.NET/WPF 运行时，只有 MAA.exe 需要）确实存在 `CON` / `aux ` / `a.` 这类名字。把"保留名/尾点"这些**只在落盘时才有意义**的规则套到被排除条目上，唯一结果是**把真实上游包判成安全事件**：用户看到"疑似攻击、别用"，重下换镜像全都没用。而 `winerror=3`（`ERROR_PATH_NOT_FOUND`）当长路径报，会输出"目标路径 8 字符，接近 260 上限"这种自相矛盾的提示 |
+| P31 | provision | `resource/CON.json` + 正常 `MaaCore.dll` / `resource/config.json` | 仍抛 `EngineUnpackFailed` 且 `kind is UNSAFE_MEMBER`；dest 外零新增；失败后解压目录不存在 | 为了让官方包能装而把严格档整个拆掉：`resource/CON.json` 落盘后 Windows 会规范成 `CON`（设备名），两个不同条目绕成同一落点 = 一条"覆盖任意已存在文件"的路。宽松只能放宽 `externals/**`（从不落盘），不能放宽 `resource/**` |
+| P32 | provision | `externals/../../evil.dll` + 正常条目 | ①仍抛 `EngineUnpackFailed`、`kind is UNSAFE_MEMBER`；②**拒绝理由可辨**：`detail`（或 `member`）含 `..`；③dest 外零新增；④顺带钉住 `EXCLUDED_PREFIXES == ("externals",)`（本条样本依赖它仍被排除） | 与 P01 的分工：P01 已断"被拒 + kind"，本条断**拒的理由**。否则拒绝可能来自严格档（保留名/尾点），将来谁再放宽一次严格档，这条攻击就从"被拒"悄悄变成"被排除跳过"，而 `kind` 看起来一模一样 —— `detail` 是唯一能区分两个来源的东西。**P11 不改**（它守"路径校验排在最前"） |
+| P33 | provision（代理） | `inspect.signature` 读两层默认值；把 **`maa.runtime.atomic_download`**（不是 `provision.atomic_download`）换成记录器，再调 `_fetch_default` 看真的转发了什么 | ①`provision.atomic_download` 的 `use_env_proxy` 默认 `False`；②`MaaRuntime.__init__` 的默认 `True`；③默认 runtime 转发 `True`、`MaaRuntime(use_env_proxy=False)` 转发 `False` | 两个方向都错都会有用户可见后果：产品层不尊重环境代理 → 公司网/机场用户"配了代理却连不上"；基元层跟着翻成 `True` → **P24 守的"环境代理默认被忽略"悄悄失效**，而它是"别在库里偷用环境变量"的唯一守卫。另：runtime 是 `from .provision import atomic_download` 的**绑名导入**，patch 定义处完全无效（会表现成"记录为空"，极易误判成"透传没实现"） |
 
 
 ## 4. 变异清单（验收"测试有牙"的唯一标准）
@@ -1164,6 +1178,8 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | A16 | `test_a16_disconnect_fails_pending_capture_immediately` | test_contract.py |
 | A17 | `test_a17_screencap_failed_only_fails_that_capture` | test_contract.py |
 | A18 | `test_a18_reconnecting_never_resends_connect` | test_contract.py |
+| A19 | `test_a19_connect_timeout_rescued_when_link_and_probe_both_say_connected` | test_contract.py |
+| A20 | `test_a20_connect_timeout_not_rescued_without_link_notification` | test_contract.py |
 | R01 | `test_r01_hash_mismatch_deletes_file` | test_contract.py |
 | R02 | `test_r02_partial_download_is_not_usable` | test_contract.py |
 | R03 | `test_r03_zip_slip_is_rejected` | test_contract.py |
@@ -1178,6 +1194,7 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | R12 | `test_r12_bootstrap_returns_downloading_and_dedupes` | test_contract.py |
 | R13 | `test_r13_download_verify_unpack_chain_against_local_server` | test_contract.py |
 | R14 | `test_r14_purge_removes_unpacked_tree` | test_contract.py |
+| R14b | `test_r14b_purge_reports_residue_instead_of_silently_failing` | test_contract.py |
 | R15 | `test_r15_layout_resolves_three_install_shapes` | test_contract.py |
 | R16 | `test_r16_forbidden_state_transitions_raise` | test_contract.py |
 | R17 | `test_r17_provision_raises_only_known_errors` | test_contract.py |
@@ -1189,6 +1206,9 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | R23 | `test_r23_concurrent_destroy_sends_one_delete` | test_contract.py |
 | R24 | `test_r24_health_converges_after_disconnect` | test_contract.py |
 | R25 | `test_r25_status_snapshot_declares_client_scope_and_instance_options` | test_contract.py |
+| R26 | `test_r26_progress_never_regresses_and_reaches_100` | test_contract.py |
+| R27 | `test_r27_download_retries_only_what_is_retryable` | test_contract.py |
+| R28 | `test_r28_download_resumes_from_existing_part` | test_contract.py |
 | S01 | `test_s01_each_exception_has_unique_copy` | test_service.py |
 | S02 | `test_s02_copy_gives_actionable_next_step` | test_service.py |
 | S03 | `test_s03_unknown_exception_falls_back_cleanly` | test_service.py |
@@ -1205,10 +1225,15 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | S14 | `test_s14_resource_copy_declares_cn_official_scope` | test_service.py |
 | S15 | `test_s15_reconnect_uses_forced_capability_and_never_downgrades` | test_service.py |
 | S16 | `test_s16_connection_extras_are_sanitized_before_entry_data` | test_service.py |
+| S17 | `test_s17_chapter_prefixed_stage_resolves_to_known_code` | test_service.py |
+| S18 | `test_s18_saved_path_never_leaks_into_chat_text` | test_service.py |
+| S19 | `test_s19_oversize_image_uploads_first_and_errs_when_it_cannot` | test_service.py |
 | X01 | `test_x01_case_ids_match_plan_doc` | test_contract.py |
 | X02 | `test_x02_no_test_function_left_unregistered` | test_contract.py |
 | X03 | `test_x03_service_import_direction` | test_contract.py |
 | X04 | `test_x04_adapter_state_literals_are_real_engine_states` | test_contract.py |
+| X05 | `test_x05_entry_registration_table` | test_contract.py |
+| X06 | `test_x06_roguelike_current_operators_accepts_csv_string` | test_contract.py |
 | P01 | `test_p01_zip_slip_variants_leave_no_files_outside_dest` | test_contract.py |
 | P02 | `test_p02_symlink_member_is_rejected` | test_contract.py |
 | P03 | `test_p03_encrypted_member_is_rejected` | test_contract.py |
@@ -1238,3 +1263,7 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | P27 | `test_p27_known_releases_constants_are_pinned` | test_contract.py |
 | P28 | `test_p28_async_cancel_stops_worker_before_return` | test_contract.py |
 | P29 | `test_p29_extract_result_paths_are_resolved_consistently` | test_contract.py |
+| P30 | `test_p30_strict_tier_skips_excluded_names_and_long_path_hint` | test_contract.py |
+| P31 | `test_p31_reserved_name_inside_resource_still_rejected` | test_contract.py |
+| P32 | `test_p32_traversal_under_excluded_prefix_still_rejected_with_reason` | test_contract.py |
+| P33 | `test_p33_proxy_policy_is_explicit_on_both_layers` | test_contract.py |

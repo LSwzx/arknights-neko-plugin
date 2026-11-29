@@ -23,6 +23,8 @@ import ctypes
 import errno
 import hashlib
 import http.server
+import importlib.util
+import inspect
 import io
 import json
 import logging
@@ -32,6 +34,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import types
 import zipfile
 from collections import Counter
@@ -43,6 +46,7 @@ from pathlib import Path
 # `ruff check --ignore-noqa --isolated`，noqa 与 ruff.toml 双双失效，E402 无法抑制。
 import _bootstrap
 import _fakelib as F
+import _fakesdk as SDK
 import _runner as R
 from _runner import Blocked, case
 
@@ -3254,6 +3258,111 @@ def _force_state(rt, state) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# A19 / A20 · `connect()` 超时后的"复查"：两条判据都齐才算连上
+#
+# 口径收紧（云远核过）：不是"只看 `AsstConnected`"，而是
+# `link_state is LinkState.CONNECTED` **且** `AsstConnected` 为真，两条都要。
+# 只信探针会把"controller 早就在、这次 Connect 其实从没成功"认成连上 ——
+# 那正是 L06 / L08 的假阳性形状（fake 的 `AsstConnected` 恒真）。
+# --------------------------------------------------------------------------- #
+@case("A19", "adapter", "connect", "recheck")
+async def test_a19_connect_timeout_rescued_when_link_and_probe_both_say_connected():
+    """A19 · `AsyncCallInfo(Connect)` 没回、但**链路通知**已到且探针为真 ⇒ 按连上算。
+
+    场景：`AsstAsyncConnect` 发出去了，controller 也已经连上（宿主收到 `Connected`），
+    只是那条 `AsyncCallInfo` 回执丢了/晚了。这时如果死等回执，用户看到的是
+    "连不上"，而实际上截图已经能用了。
+
+    断言：
+      ① 不抛（救回来的第一判据）；
+      ② `profile.connected is True`；
+      ③ `reason` 留下"这次是复查救回来的"痕迹（含 `AsyncCallInfo(Connect)` + `timed out`）
+         —— **用子串而不是整句相等**：这是诊断面的自由文本，改措辞不该让用例红；
+      ④ `profile.resolution.status is UNKNOWN`（**允许**：回执都丢了，分辨率拿不到很正常，
+         不许为了"看起来完整"伪造一个 1920×1080）；
+      ⑤ `adapter.last_error is None`（超时那一刻 `_fault()` 写进去的记录必须被清掉，
+         否则会出现 `state=ready` + `error_code=adb_connect_timeout` 的自相矛盾快照）；
+      ⑥ runtime `state is READY`。
+    """
+    M = _runtime_mod()
+    A = _adapter_mod()
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        rt, _fake = await _rt_loaded(env, connect_timeout=0.2)
+        try:
+            task = asyncio.ensure_future(rt.connect(address="127.0.0.1:5555"))
+            await _rt_pending(rt, 1, what="connect 的 async call 已注册")
+            # 只发链路通知（把 `_link` 推到 CONNECTED），**不发** AsyncCallInfo(Connect)
+            _rt_event(rt, {"what": "Connected", "details": {}, "uuid": "emu-9999"})
+            await _pump(4)
+
+            kind, value = await _aoutcome(asyncio.wait_for(task, 5.0))
+            assert kind == "value", (
+                "链路通知已到 + 探针为真，connect() 仍然失败了："
+                f"{type(value).__name__}: {value} —— "
+                "回执丢了就把'其实已经连上'报成失败，用户会去反复重启模拟器"
+            )
+            profile = value
+            assert profile.connected is True, f"profile.connected={profile.connected!r}"
+            reason = str(profile.reason or "")
+            assert "AsyncCallInfo(Connect)" in reason and "timed out" in reason, (
+                f"profile.reason 没有留下'复查救回来'的痕迹：{reason!r} —— "
+                "以后排障时无法区分'真的连上了'与'回执丢了但链路在'"
+            )
+            assert profile.resolution.status is A.ResolutionStatus.UNKNOWN, (
+                f"分辨率状态应是 UNKNOWN（回执都丢了），实际 {profile.resolution.status!r} —— "
+                "伪造一个分辨率会让后续按尺寸做的布局判断全错"
+            )
+            assert rt.adapter.last_error is None, (
+                "超时那一刻记下的 last_error 没被清掉："
+                f"{rt.adapter.last_error!r}（会出现 state=ready + adb_connect_timeout 的矛盾快照）"
+            )
+            assert rt.state is M.EngineState.READY, f"救回来之后 state={rt.state}"
+        finally:
+            await rt.destroy()
+
+
+@case("A20", "adapter", "connect", "recheck")
+async def test_a20_connect_timeout_not_rescued_without_link_notification():
+    """A20 · 只有探针为真、**没有**链路通知 ⇒ 仍然必须抛 `AdbConnectTimeout`。
+
+    这条是 A19 的**反向守卫**，也是 L06 / L08 假阳性的那面镜子：fake 的
+    `AsstConnected` 是**同步状态**，恒真；只凭它判断"连上了"，就会把
+    "controller 早就在、这次 Connect 从没成功"认成成功。
+
+    真实故障形态：用户把端口填错 → `AsstAsyncConnect` 立刻失败，但探针因为上一次
+    的 controller 还在而返回 true → 旧写法报"连上了"，然后第一张截图超时，
+    用户拿到的是"截图卡住"而不是"地址填错了"。
+    """
+    M = _runtime_mod()
+    E = _errors_mod()
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        rt, fake = await _rt_loaded(env, connect_timeout=0.2)
+        try:
+            assert fake.connected_returns == 1, (
+                "前置不成立：这条用例要求探针恒真（`AsstConnected` 返回 1）"
+            )
+            task = asyncio.ensure_future(rt.connect(address="127.0.0.1:5555"))
+            await _rt_pending(rt, 1, what="connect 的 async call 已注册")
+            # 一条事件都不发：既没有 Connected，也没有 AsyncCallInfo(Connect)
+            kind, value = await _aoutcome(asyncio.wait_for(task, 5.0))
+
+            assert kind == "error", (
+                "没有任何链路通知，connect() 却成功了 —— 这就是只信 `AsstConnected` 的假阳性："
+                f"返回 {value!r}"
+            )
+            assert isinstance(value, E.AdbConnectTimeout), (
+                f"应抛 AdbConnectTimeout，实际 {type(value).__name__}: {value}"
+            )
+            assert rt.state is not M.EngineState.READY, (
+                "连接失败了，runtime 却报 READY —— 用户照着'就绪'去截图只会超时"
+            )
+        finally:
+            await rt.destroy()
+
+
+# --------------------------------------------------------------------------- #
 # R01
 # --------------------------------------------------------------------------- #
 @case("R01", "runtime", "hash")
@@ -4182,6 +4291,122 @@ async def test_r14_purge_removes_unpacked_tree():
             assert len(fetched) == 2, f"purge 后应重新下载，fetcher 只被调 {len(fetched)} 次"
         finally:
             gate.set()
+            await rt.destroy()
+
+
+# --------------------------------------------------------------------------- #
+# R14b · purge 没清干净时必须说出来（不是静默成功）
+#
+# 与 R14 的分工：R14 守"清了什么"（正常路径全删），R14b 守"没清干净时说不说"。
+# 两条**不许合并**：把残留断言塞进 R14 会让"正常路径"和"Windows 文件锁"两件事
+# 共用一个前置，谁挂了都说不清是谁的问题。
+# --------------------------------------------------------------------------- #
+@case("R14b", "runtime", "purge", "residue")
+async def test_r14b_purge_reports_residue_instead_of_silently_failing():
+    """R14b · 磁盘没清干净时，`purge_outcome` / `status_snapshot()['purge']` / 日志都要说实话。
+
+    真实故障（A1865 ⑨）：`shutil.rmtree(ignore_errors=True)` 对**本进程已映射**的核心库
+    会失败（Windows 文件锁，`winerror=5`），而它**一个字都不说**。用户点了"清理引擎"，
+    界面回"成功"，磁盘上 295 MB 还在 —— 下次启动又会说"已就绪"，于是既没清掉也没重下。
+
+    前置刻意**不装载引擎**（`_wrapper is None`）：这样日志里的
+    ``engine was loaded in this process=False`` 是事实，而残留来自本用例自己持有的句柄。
+    这条路径正是"残留不一定来自映射"的证明 —— 只看 `loaded_in_process` 决定说不说话，
+    就会漏掉这一类。
+
+    断言（Windows）：
+      ① `root_removed is False`（目录还在）、`residue_count == 1`、`"locked.bin" in residue`；
+      ② `clean is False`，且**快照里**也是 False（外部只读得到快照）；
+      ③ `state is ABSENT` —— **不许**因为"磁盘没全清"就改落点（拿状态机修磁盘问题）；
+      ④ 日志里有一条 WARNING 含 `loaded in this process=False`；
+      ⑤ 关掉句柄再 `purge()` 一次 → `clean is True`、`residue_count == 0`
+         （"下次清理能回收"就是这句的证据）。
+
+    POSIX 分支只断 `root_removed is True`：POSIX 允许删掉被打开的文件，
+    "持句柄→删不掉"这件事在那个平台上**不成立**，所以这里天然测不到残留上报。
+    这条覆盖缺口是明知的：残留上报的强断言只在 Windows runner 上成立。
+    """
+    M = _runtime_mod()
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        spec = _release(_engine_zip())
+        _install_layout(env.engine_root)          # 摆出"已安装"布局（**不装载**）
+        rt = _runtime(env, spec)
+        try:
+            if os.name != "nt":
+                await rt.purge()
+                outcome = rt.purge_outcome
+                assert outcome is not None, "purge 之后 purge_outcome 仍是 None"
+                assert outcome.root_removed is True, (
+                    f"POSIX 上删得掉被打开的文件，root_removed 应为 True，实际 {outcome!r}"
+                )
+                assert outcome.clean is True, f"POSIX 常态应 clean，实际 {outcome!r}"
+                assert rt.state is M.EngineState.ABSENT, f"purge 后 state={rt.state}"
+                return
+
+            handle = open(env.engine_root / "locked.bin", "xb")   # noqa: SIM115 - 生命周期由 finally 管
+            try:
+                with _grab_logs("maa.runtime") as records:
+                    await rt.purge()
+                outcome = rt.purge_outcome
+                assert outcome is not None, "purge 之后 purge_outcome 仍是 None"
+                assert outcome.root_removed is False, (
+                    "文件被本进程锁着，目录却报告'已删除' —— 这是静默失败，"
+                    f"用户会以为 295 MB 已经回收了（outcome={outcome!r}）"
+                )
+                assert outcome.residue_count == 1, (
+                    f"残留条目数应为 1（locked.bin），实际 {outcome.residue_count}：{outcome.residue!r}"
+                )
+                assert "locked.bin" in outcome.residue, (
+                    f"残留清单里没有 locked.bin：{outcome.residue!r} —— "
+                    "只报个数不报名，用户没法判断哪些文件还占着盘"
+                )
+                assert outcome.clean is False, "有残留时 clean 必须为 False"
+                snapshot = rt.status_snapshot()
+                purge_snapshot = snapshot.get("purge")
+                assert isinstance(purge_snapshot, dict), (
+                    f"status_snapshot()['purge'] 应是 dict，实际 {purge_snapshot!r} —— "
+                    "外部（arknights_status / 诊断页）只读得到快照"
+                )
+                assert purge_snapshot.get("clean") is False, (
+                    f"快照里的 clean={purge_snapshot.get('clean')!r}，与 purge_outcome 不一致"
+                )
+                assert purge_snapshot.get("residue_count") == 1, (
+                    f"快照里的 residue_count={purge_snapshot.get('residue_count')!r}"
+                )
+                assert rt.state is M.EngineState.ABSENT, (
+                    f"有残留时 state={rt.state} —— 不许因为'磁盘没全清'就不落 ABSENT："
+                    "引擎确实已经不可用，拿状态机修磁盘问题只会让两个事实都错"
+                )
+                warnings = [
+                    r.getMessage()
+                    for r in records
+                    if r.levelno >= logging.WARNING and "loaded in this process" in r.getMessage()
+                ]
+                assert warnings, (
+                    "残留时没有一条带 'loaded in this process=' 的 WARNING —— "
+                    f"日志里少了唯一能自解释的字段（记录={[r.getMessage() for r in records]!r}）"
+                )
+                assert any("loaded in this process=False" in text for text in warnings), (
+                    "本用例没装载过引擎，日志却没说 False："
+                    f"{warnings!r} —— 这个字段是'残留是不是映射造成的'唯一线索"
+                )
+            finally:
+                handle.close()
+
+            # ⑤ 句柄关掉之后再清一次：能回收
+            await rt.purge()
+            second = rt.purge_outcome
+            assert second is not None and second is not outcome, (
+                "第二次 purge 没有刷新 purge_outcome（外部永远读到第一次的结论）"
+            )
+            assert second.root_removed is True, f"关掉句柄后仍报未删除：{second!r}"
+            assert second.residue_count == 0, f"关掉句柄后 residue={second.residue!r}"
+            assert second.clean is True, (
+                f"关掉句柄后 clean 仍为 False：{second!r} —— "
+                "'下次清理能回收'是这条用例要证明的唯一一件事"
+            )
+        finally:
             await rt.destroy()
 
 
@@ -5119,6 +5344,384 @@ async def test_r25_status_snapshot_declares_client_scope_and_instance_options():
             await rt.destroy()
 
 
+# --------------------------------------------------------------------------- #
+# R26 · 下载进度：不许回退，且最终必须走到 100
+# --------------------------------------------------------------------------- #
+@case("R26", "runtime", "progress")
+async def test_r26_progress_never_regresses_and_reaches_100():
+    """R26 · `progress_sink` 的百分比序列**单调不减**，并且整条链的最后一次上报是 100。
+
+    真实故障（A1865 深审 ⑦）：`_run_provision` 在 `_fetch()` 之后硬编码
+    `_apply_progress(55)`，而真实下载器 `on_progress` 的**末次就是 100%**
+    （`maa/provision.py` 按 `downloaded == total` 回调）。于是进度条"下载完了却倒退到
+    55"，用户看到的是"明明下载完成，进度条又跳回去"。
+
+    第二段抓的是**更严重**的那种，报告里没写：`_apply_progress` 首行
+    `if self._state is not EngineState.DOWNLOADING: return`，而 60 / 90 / 100 三次调用
+    全都发生在 `_set_state(VERIFIED/UNPACKED)` **之后** —— 它们被静默丢弃，进度永久
+    停在 55。只断"单调"会**放过**它（55 之后没有任何值，谈不上倒退），所以必须再断
+    "最终值 == 100"：走完了却没到 100，等价于用户永远看不到"下载完成"。
+
+    为什么不用固定 sleep：进度是 `loop.call_soon_threadsafe` 排进就绪队列的，抽干队列
+    用 `await asyncio.sleep(0)` 即可（确定性，不依赖墙钟，也不会 flaky）。
+    """
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        M = _runtime_mod()
+        payload = _engine_zip()
+        spec = _release(payload)
+        seen: list[int] = []
+
+        def _fetch(release, target, on_progress):
+            """照真实下载器的形态回调：**末次就是 100%**（这是回退的触发条件）。"""
+            target = Path(target)
+            part = target.with_name(target.name + ".part")
+            part.parent.mkdir(parents=True, exist_ok=True)
+            part.write_bytes(payload)
+            total = len(payload)
+            for step in (0, 10, 50, 100):
+                _safe_progress(on_progress, total * step // 100, total)
+            os.replace(part, target)
+            return target
+
+        rt = _runtime(
+            env,
+            spec,
+            fetcher=_fetch,
+            progress_sink=lambda percent, _msg: seen.append(int(percent)),
+        )
+        try:
+            assert await rt.bootstrap() is M.EngineState.DOWNLOADING, (
+                "缺引擎时 bootstrap() 应返回 DOWNLOADING（前置条件不成立）"
+            )
+            await _await_download(rt)
+            for _ in range(5):
+                await asyncio.sleep(0)      # 抽干排进队列的进度回调
+        finally:
+            await rt.destroy()
+
+        assert seen, (
+            "progress_sink 一次都没被调用 —— 进度上报整条链断了，"
+            "用户只能看到一个不动的进度条（断言失效，先修上报）"
+        )
+        for index in range(1, len(seen)):
+            prev, cur = seen[index - 1], seen[index]
+            assert cur >= prev, (
+                f"下载进度**回退**了：{seen}（第 {index} 步 {prev}% → {cur}%）。"
+                "典型成因：`_fetch` 之后硬编码 `_apply_progress(55)`，"
+                "而下载回调已经把 100 报出去了 —— 用户看到进度条倒退"
+            )
+        assert max(seen) == 100, f"进度从没到过 100（实际序列 {seen}）"
+        assert seen[-1] == 100, (
+            f"整条链跑完，最后一次上报的进度是 {seen[-1]}% 而不是 100%（序列 {seen}）。"
+            "这是'被静默丢弃'的形态：`_apply_progress(60/90/100)` 发生在 "
+            "`_set_state(VERIFIED/UNPACKED)` 之后，而 `_apply_progress` 首行要求 "
+            "`state is DOWNLOADING`，于是三次调用全变成 no-op —— 进度永久冻结在 55"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# R27 / R28 · 下载重试与续传（真回环 server）
+#
+# 为什么必须真 server：续传分支的判据是 `resp.status == 206` + `Content-Range`，
+# 而 `_PResp` 这类假响应**没有 `.status`** —— 用假的会一律走"非 206 → 丢弃重下"，
+# 于是"服务器收到 Range"永远断不到（假红，不是实现坏）。⑤ 那一条要造 `read()` 抛错，
+# 反而只能用假 opener，所以两种都留在用例里。
+# --------------------------------------------------------------------------- #
+class _DlScript:
+    """按"第几跳"决定行为的回环下载脚本（最后一跳重复使用）。"""
+
+    def __init__(self, payload: bytes, steps: list[dict[str, Any]]):
+        self.payload = bytes(payload)
+        self.steps = steps
+        self.hits: list[dict[str, Any]] = []
+
+    def step(self, index: int) -> dict[str, Any]:
+        return self.steps[min(index, len(self.steps) - 1)]
+
+
+def _serve_dl(script: _DlScript):
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server 的契约名
+            index = len(script.hits)
+            rng = self.headers.get("Range")
+            script.hits.append({"range": rng, "path": self.path.split("?", 1)[0]})
+            step = script.step(index)
+            status = int(step.get("status", 200))
+            if status != 200:
+                self.send_error(status)
+                return
+            body = script.payload
+            if step.get("wrong_bytes"):
+                body = bytes(byte ^ 0xFF for byte in body)
+            if step.get("honor_range") and rng and rng.startswith("bytes="):
+                start = int(rng[len("bytes="):].split("-", 1)[0] or 0)
+                chunk = body[start:]
+                self.send_response(206)
+                total = int(step.get("range_total", len(body)))
+                self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            cut = step.get("cut")
+            self.wfile.write(body if cut is None else body[:cut])
+
+        def log_message(self, *args):  # 别把服务器日志搅进测试输出
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, name="neko-dl", daemon=True)
+    thread.start()
+    return server, server.server_address[1], thread
+
+
+def _dl_run(tmp: Path, script: _DlScript, *, name: str = "arch.zip", **kw):
+    """跑一次 `atomic_download`（真 server），返回 `(kind, value, dest)`。"""
+    P = _provision_mod()
+    server, port, thread = _serve_dl(script)
+    try:
+        spec = _release(script.payload, url=f"http://127.0.0.1:{port}/{name}")
+        dest = tmp / name
+        kind, value = _outcome(lambda: P.atomic_download(spec, dest, **kw))
+        return kind, value, dest
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+@case("R27", "provision", "download", "retry")
+def test_r27_download_retries_only_what_is_retryable():
+    """R27 · 重试只对"可重试"的几类发生，且次数/退避/归因都要如实。
+
+    云远实测口径（`DOWNLOAD_ATTEMPTS=3`，退避 `0.5 / 1.5 / 4` + ≤20% 抖动）：
+
+      ① 前两跳 503、第三跳成功 → 成功、**3 次请求**、日志含 `attempt 1/3` 与 `2/3`、
+         总耗时 **≥2.0s**（0.5+1.5 是下界，抖动只会加）；退避真的睡了，不是立刻重试
+         （立刻重试对 503 是放大器）。
+      ② 恒 404 → **1 次请求**、`kind=ASSET_GONE`（4xx 重试无意义，且"资源没了"和
+         "网络抖了"必须分开：前者要用户去换版本，后者只要重试）。
+      ③ 恒 503 → 3 次请求、`kind=NETWORK`、detail 含 `attempt=3/3`
+         （detail 里必须有"第几次"，否则日志只有一句"下载失败"，无法判断是没重试还是重试完了）。
+      ④ 内容错但**长度对** → `EngineHashMismatch`、**1 次请求**
+         （哈希不符是安全结论，重试只会再拉一次同样的坏包）。
+      ⑤ `read()` 抛超时 → 3 次请求后 `kind=NETWORK`，**不是** `WRITE_ERROR`。
+         这条是云远修掉的既有归因错误：`TimeoutError`/`ConnectionError` 是 `OSError`
+         子类，落进裸 `OSError` 那一档会被报成"写盘失败"，用户会去查磁盘权限，
+         而真因是断流。
+    """
+    E = _errors_mod()
+    payload = _engine_zip()
+
+    # ① 503,503,200
+    with _tmpdir() as tmp:
+        script = _DlScript(payload, [{"status": 503}, {"status": 503}, {}])
+        start = time.perf_counter()
+        with _grab_logs("maa.provision") as records:
+            kind, value, dest = _dl_run(tmp, script)
+        elapsed = time.perf_counter() - start
+        assert kind == "value", f"前两跳 503、第三跳成功却没成功：{value!r}"
+        assert len(script.hits) == 3, (
+            f"请求数 {len(script.hits)}（期望 3）—— 要么没重试，要么重试了太多次"
+        )
+        assert dest.is_file() and dest.stat().st_size == len(payload), "落盘内容不对"
+        text = "\n".join(r.getMessage() for r in records)
+        assert "attempt 1/3" in text and "2/3" in text, (
+            f"重试日志里没有 'attempt 1/3' / '2/3'：{text[-600:]!r} —— "
+            "排障时无法判断'到底重试了几次'"
+        )
+        assert elapsed >= 2.0, (
+            f"两跳退避总耗时 {elapsed:.2f}s（下界 2.0s=0.5+1.5）—— 退避没真睡，"
+            "立刻重试只会放大 503"
+        )
+
+    # ② 恒 404 → 1 次 + ASSET_GONE
+    with _tmpdir() as tmp:
+        script = _DlScript(payload, [{"status": 404}])
+        kind, value, _dest = _dl_run(tmp, script)
+        assert kind == "error", f"404 竟然被当成成功：{value!r}"
+        assert isinstance(value, E.EngineDownloadFailed), type(value).__name__
+        assert value.kind is E.DownloadFailure.ASSET_GONE, (
+            f"404 的 kind={value.kind}（应为 ASSET_GONE）—— "
+            "'资源没了'和'网络抖了'合用一档，用户会一直重试一个不存在的包"
+        )
+        assert len(script.hits) == 1, f"404 重试了 {len(script.hits)} 次（4xx 不该重试）"
+
+    # ③ 恒 503 → 3 次 + NETWORK + detail 含 attempt=3/3
+    with _tmpdir() as tmp:
+        script = _DlScript(payload, [{"status": 503}])
+        kind, value, _dest = _dl_run(tmp, script)
+        assert kind == "error"
+        assert isinstance(value, E.EngineDownloadFailed), type(value).__name__
+        assert value.kind is E.DownloadFailure.NETWORK, (
+            f"503 耗尽后的 kind={value.kind}（应为 NETWORK）"
+        )
+        assert len(script.hits) == 3, f"重试次数 {len(script.hits)}（期望 3）"
+        assert "attempt=3/3" in str(getattr(value, "detail", "")), (
+            "detail 里没有 'attempt=3/3'："
+            f"{getattr(value, 'detail', None)!r} —— 无法从日志判断'重试完了'"
+        )
+
+    # ④ 长度对但内容错 → 1 次 + EngineHashMismatch
+    with _tmpdir() as tmp:
+        script = _DlScript(payload, [{"wrong_bytes": True}])
+        kind, value, dest = _dl_run(tmp, script)
+        assert kind == "error", f"坏内容竟然通过了校验：{value!r}"
+        assert isinstance(value, E.EngineHashMismatch), (
+            f"抛的是 {type(value).__name__}（期望 EngineHashMismatch）"
+        )
+        assert len(script.hits) == 1, (
+            f"哈希不符却请求了 {len(script.hits)} 次 —— 那是安全结论，不该重试"
+        )
+        assert not dest.exists(), "哈希不符后归档仍然存在"
+
+    # ⑤ read() 抛超时 → 3 次后 NETWORK（不是 WRITE_ERROR）
+    with _tmpdir() as tmp:
+        P = _provision_mod()
+        opener = _POpener(factory=lambda: _PResp(payload, raise_after=0, exc=TimeoutError("timed out")))
+        spec = _release(payload)
+        dest = tmp / "arch.zip"
+        kind, value = _outcome(lambda: P.atomic_download(spec, dest, opener=opener))
+        assert kind == "error"
+        assert isinstance(value, E.EngineDownloadFailed), type(value).__name__
+        assert value.kind is E.DownloadFailure.NETWORK, (
+            f"断流耗尽后的 kind={value.kind}（应为 NETWORK，不是 WRITE_ERROR）—— "
+            "归错档会把用户推去查磁盘权限，而真因是网络断流"
+        )
+        assert len(opener.calls) == 3, f"请求 {len(opener.calls)} 次（期望 3）"
+
+
+@case("R28", "provision", "download", "resume")
+def test_r28_download_resumes_from_existing_part():
+    """R28 · `.part` 续传：Range + 206 校验，**绝不拼接不同源的内容**。
+
+    五段（全部真回环 server，所以 `resp.status` / `Content-Range` 都是真的）：
+
+      ① 正确 100 KB 前缀 → 服务器看到 `Range: bytes=102400-`、最终内容全等、
+         `.part` 不在（成功后已被 `os.replace` 吃掉）。
+      ② 服务端**忽略** Range（恒 200）→ 只发 2 次、最终文件是**全长**而不是 2 倍
+         （把 102400 前缀与整包拼起来就是 2 倍大小 + 必然哈希不符，用户会反复重下）。
+      ③ `Content-Range` 的 total 与清单不符 → 丢弃 `.part` 重下（不同源绝不拼接）。
+      ④ 前缀内容**错**（长度对）→ 续传后整包哈希不符 → `EngineHashMismatch`、
+         `.part` 已删、日志里有 `102400`（续传过这件事必须可查）。
+      ⑤ **短读续传**（报告 ④ 的核心痛点）：首包声明全长却只给一半 → 第二跳带
+         `Range: bytes=102400-` → 补完即成功。没有这条，一次断流就要重下 295 MB。
+    """
+    E = _errors_mod()
+    P = _provision_mod()
+    payload = _engine_zip()
+    half = len(payload) // 2
+    assert half > 0
+
+    def seed_part(dest: Path, data: bytes) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        (dest.with_name(dest.name + ".part")).write_bytes(data)
+
+    # ① 正确前缀 → Range 续传
+    with _tmpdir() as tmp:
+        script = _DlScript(payload, [{"honor_range": True}])
+        dest = tmp / "arch.zip"
+        seed_part(dest, payload[:half])
+        server, port, thread = _serve_dl(script)
+        try:
+            spec = _release(payload, url=f"http://127.0.0.1:{port}/arch.zip")
+            kind, value = _outcome(lambda: P.atomic_download(spec, dest))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5.0)
+        assert kind == "value", f"正常续传失败了：{value!r}"
+        assert script.hits[0]["range"] == f"bytes={half}-", (
+            f"第一跳的 Range 是 {script.hits[0]['range']!r}，期望 'bytes={half}-'"
+        )
+        assert dest.read_bytes() == payload, "续传后内容不对"
+        assert not (dest.with_name(dest.name + ".part")).exists(), "成功后 `.part` 没被吃掉"
+
+    # ② 服务端忽略 Range → 丢弃重下，不是拼接
+    with _tmpdir() as tmp:
+        script = _DlScript(payload, [{}])          # 恒 200 全量
+        dest = tmp / "arch.zip"
+        seed_part(dest, payload[:half])
+        server, port, thread = _serve_dl(script)
+        try:
+            spec = _release(payload, url=f"http://127.0.0.1:{port}/arch.zip")
+            kind, value = _outcome(lambda: P.atomic_download(spec, dest))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5.0)
+        assert kind == "value", f"服务端忽略 Range 时没能重下：{value!r}"
+        assert len(script.hits) == 2, (
+            f"请求 {len(script.hits)} 次（期望 2：一跳带 Range 被拒、一跳无 Range 重下）"
+        )
+        assert dest.stat().st_size == len(payload), (
+            f"最终文件 {dest.stat().st_size} 字节，期望 {len(payload)}（不是 2 倍）—— "
+            "把旧前缀和整包拼起来会得到 2 倍大小 + 必然哈希不符"
+        )
+        assert dest.read_bytes() == payload, "最终内容不对（拼接了不同源的内容？）"
+
+    # ③ Content-Range 的 total 不符 → 丢弃重下
+    with _tmpdir() as tmp:
+        script = _DlScript(payload, [{"honor_range": True, "range_total": len(payload) + 4096}, {}])
+        dest = tmp / "arch.zip"
+        seed_part(dest, payload[:half])
+        server, port, thread = _serve_dl(script)
+        try:
+            spec = _release(payload, url=f"http://127.0.0.1:{port}/arch.zip")
+            kind, value = _outcome(lambda: P.atomic_download(spec, dest))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5.0)
+        assert kind == "value", f"total 不符时没能重下：{value!r}"
+        assert len(script.hits) == 2, f"请求 {len(script.hits)} 次（期望 2）"
+        assert dest.read_bytes() == payload, "最终内容不对"
+
+    # ④ 错误前缀 → 续传后哈希不符
+    with _tmpdir() as tmp:
+        script = _DlScript(payload, [{"honor_range": True}])
+        dest = tmp / "arch.zip"
+        seed_part(dest, bytes(byte ^ 0x5A for byte in payload[:half]))
+        server, port, thread = _serve_dl(script)
+        try:
+            spec = _release(payload, url=f"http://127.0.0.1:{port}/arch.zip")
+            with _grab_logs("maa.provision") as records:
+                kind, value = _outcome(lambda: P.atomic_download(spec, dest))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5.0)
+        assert kind == "error", f"错误前缀竟然拼出了合法整包：{value!r}"
+        assert isinstance(value, E.EngineHashMismatch), (
+            f"抛的是 {type(value).__name__}（期望 EngineHashMismatch）—— "
+            "续传不许放松校验"
+        )
+        assert not (dest.with_name(dest.name + ".part")).exists(), "哈希不符后 `.part` 没删"
+        assert not dest.exists(), "哈希不符后归档仍然存在"
+        text = "\n".join(r.getMessage() for r in records)
+        assert str(half) in text, (
+            f"日志里没有续传起点 {half}：{text[-500:]!r} —— "
+            "续传过这件事必须可查，否则'内容错'会被误判成'下载源坏了'"
+        )
+
+    # ⑤ 短读续传（报告 ④ 的核心）
+    with _tmpdir() as tmp:
+        script = _DlScript(payload, [{"cut": half}, {"honor_range": True}])
+        kind, value, dest = _dl_run(tmp, script)
+        assert kind == "value", f"短读后没能续传补完：{value!r}"
+        assert len(script.hits) == 2, f"请求 {len(script.hits)} 次（期望 2）"
+        assert script.hits[0]["range"] is None, "首跳不该带 Range（当时没有 .part）"
+        assert script.hits[1]["range"] == f"bytes={half}-", (
+            f"第二跳的 Range 是 {script.hits[1]['range']!r}，期望 'bytes={half}-' —— "
+            "断流后没有续传，等于一次抖动就要重下整个包"
+        )
+        assert dest.read_bytes() == payload, "续传拼出来的内容不对"
+
+
 @case("X01", "infra")
 def test_x01_case_ids_match_plan_doc():
     """X01 · 文档表格里的编号集合 **==** 收集器登记的编号集合（无多余、无缺失）。
@@ -5328,6 +5931,323 @@ def test_x04_adapter_state_literals_are_real_engine_states():
         f"adapter.py 里出现了不存在的 EngineState：{bad}；"
         f"合法值只有 {sorted(allowed)}（状态页会显示一个不存在的阶段）"
     )
+
+
+# --------------------------------------------------------------------------- #
+# X05 / X06 · 接线层：入口注册表 + 入参归一
+#
+# 为什么这两条在 X 组（infra）而不是 S 组：它们压的是 `__init__.py` 那个**纯路由**层，
+# 而 S 组刻意用"只有 ``__path__``"的占位包把 `__init__.py` 绕过去了（见 test_service.py
+# 头部）。也就是说：**在 X05/X06 之前，`__init__.py` 的 7 个入口没有任何一条用例读它**，
+# 装饰器元数据（`__neko_decorators__`）在全仓只被写入、从未被断言。
+#
+# 代价：这里必须真的 exec 一遍 `__init__.py`（宿主 SDK 用 `_fakesdk` 顶上）。
+# 但**不许**让它引导：一旦 `_ready_service()` 走到 `_boot()`，就会起真的下载任务。
+# 所以 X06 只把 `_service` 换成一个记录器 —— 入口的转换逻辑本来就是"把参数转成
+# service 的入参"，记录器正好测在接缝上。
+# --------------------------------------------------------------------------- #
+_PLUGIN_CLASS: Any = None
+_PLUGIN_LOAD_ERROR: str | None = None
+
+_PLUGIN_PKG = "arknights_neko_plugin"
+
+_ENTRY_TABLE: tuple[tuple[str, str, int | None, bool], ...] = (
+    # (方法名, 入口 id, 声明的入口超时（None = 不声明，走宿主默认）, 必须同时注册为 llm_tool)
+    ("arknights_capture", "arknights_capture", 30, True),
+    ("arknights_status", "arknights_status", None, True),
+    ("arknights_analyze_stage", "arknights_analyze_stage", 60, True),
+    ("arknights_roguelike_advice", "arknights_roguelike_advice", 30, True),
+    ("arknights_memory", "arknights_memory", None, False),
+    ("arknights_reconnect", "arknights_reconnect", 45, False),
+    ("arknights_engine_repair", "arknights_engine_repair", 280, False),
+)
+"""接线层的入口表。**这张表本身就是契约**：id 漂移 = 宿主按 id 找不到入口。
+
+`llm_tool` 那一列只对"模型必须能主动调"的四个入口要求 True；另外三个**不锁**"必须
+没有"（将来给 `memory` / `reconnect` 加工具是合理演进，锁死反而挡住它）。
+"""
+
+_HOST_ENTRY_TIMEOUT_CAP = 300
+"""宿主 `[plugin_runtime].timeout` 的上限（`docs/01-architecture.md` §5.2）。"""
+
+_ALLOWED_JSON_TYPES = frozenset(
+    {"string", "boolean", "integer", "number", "array", "object"}
+)
+
+
+def _plugin_module() -> Any:
+    """真跑一遍 `__init__.py`（只把 `plugin.sdk.plugin` 换成 `_fakesdk`），返回该模块。
+
+    缓存住：exec 一次约 0.2s，而且两次 exec 会造出两份类对象（`isinstance` 会打架）。
+    """
+    global _PLUGIN_CLASS, _PLUGIN_LOAD_ERROR
+    if _PLUGIN_CLASS is not None:
+        return sys.modules[_PLUGIN_PKG]
+    if _PLUGIN_LOAD_ERROR is not None:                 # pragma: no cover
+        raise Blocked(_PLUGIN_LOAD_ERROR)
+    try:
+        SDK.install()
+        spec = importlib.util.spec_from_file_location(
+            _PLUGIN_PKG,
+            _bootstrap.PLUGIN_ROOT / "__init__.py",
+            submodule_search_locations=[str(_bootstrap.PLUGIN_ROOT)],
+        )
+        assert spec is not None and spec.loader is not None, "无法为插件根造 module spec"
+        module = importlib.util.module_from_spec(spec)
+        # 先注册再 exec：`__init__.py` 里的相对 import 要靠这个键找到包（否则子模块
+        # 会被加载成第二份，`AdviceOutcome` 之类的类身份就对不上了）。
+        sys.modules[_PLUGIN_PKG] = module
+        spec.loader.exec_module(module)
+        _PLUGIN_CLASS = getattr(module, "ArknightsNekoCompanion")
+    except Exception as exc:                           # noqa: BLE001 - 加载失败按"阻塞"上报
+        _PLUGIN_LOAD_ERROR = (
+            f"无法加载插件根 __init__.py（{type(exc).__name__}: {exc}）。"
+            "X05/X06 依赖插件根真实落盘，且宿主 SDK 由 tests/_fakesdk.py 顶替。"
+        )
+        raise Blocked(_PLUGIN_LOAD_ERROR) from exc
+    logging.getLogger(_PLUGIN_PKG).setLevel(logging.CRITICAL)
+    return module
+
+
+def _plugin_class() -> Any:
+    _plugin_module()
+    return _PLUGIN_CLASS
+
+
+def _pkg_attr(dotted: str, name: str) -> Any:
+    """取插件包内某个子模块的属性（如 `AdviceOutcome`）。"""
+    module = importlib.import_module(dotted)
+    attr = getattr(module, name, None)
+    assert attr is not None, f"{dotted} 里没有 {name}（实现形状变了？）"
+    return attr
+
+
+def _marks(fn: Any) -> dict[str, Any]:
+    """读 `@lifecycle` / `@plugin_entry` / `@llm_tool` 留在函数上的元数据。"""
+    return dict(getattr(fn, SDK._DECORATOR_ATTR, {}) or {})
+
+
+def _schema_problems(where: str, params: Any) -> list[str]:
+    """llm_tool 的 `parameters` 必须是合法 JSON-Schema 的**对象**形状。
+
+    只查宿主真正会读的那几层（type / properties / 每个 property 的 type）：
+    查太深等于把"schema 校验器"自己写一遍，那已经超出接口层的义务。
+    """
+    problems: list[str] = []
+    if not isinstance(params, dict):
+        return [f"{where}：parameters 不是 dict（实际 {type(params).__name__}）"]
+    if params.get("type") != "object":
+        problems.append(
+            f"{where}：parameters['type'] 应为 'object'，实际 {params.get('type')!r}"
+            "（工具入参永远是对象，宿主只按对象展开 schema）"
+        )
+    properties = params.get("properties")
+    if not isinstance(properties, dict):
+        return problems + [f"{where}：parameters['properties'] 不是 dict"]
+    for name, spec in properties.items():
+        if not isinstance(spec, dict):
+            problems.append(f"{where}：property {name!r} 的 spec 不是 dict")
+            continue
+        kind = spec.get("type")
+        if kind not in _ALLOWED_JSON_TYPES:
+            problems.append(
+                f"{where}：property {name!r} 的 type={kind!r} 不在 "
+                f"{sorted(_ALLOWED_JSON_TYPES)} 里（模型会照这个类型填参）"
+            )
+    return problems
+
+
+@case("X05", "infra", "entry-registration")
+def test_x05_entry_registration_table():
+    """X05 · 7 个入口的注册表：`plugin_entry.id` 不漂移、超时符合声明、该给工具的要给。
+
+    真实故障（A1865 深审 ②）：`arknights_status` 只有 `@plugin_entry`，**没有**
+    `@llm_tool`。后果不是"报错"，而是"模型根本不知道有这个入口"——用户问"引擎卡在哪"
+    时，模型手上没有可调的工具，只能凭上下文瞎猜；而这个入口恰恰是唯一能看见
+    `state` / `last_error` / `boot_error` 的地方。
+
+    为什么这类漂移必须用表驱动：`__neko_decorators__` 在**全仓只被写入、从未被断言**
+    （`tests/_fakesdk.py` 定义，没有任何用例读它）。少一个装饰器、改错 id、把 timeout
+    写成字符串，全都不会让现有任何一条用例变红。
+    """
+    cls = _plugin_class()
+    problems: list[str] = []
+
+    if not getattr(cls, "__neko_plugin__", False):
+        problems.append("插件类上没有 @neko_plugin（宿主按这个标记找插件）")
+
+    for method, entry_id, declared_timeout, must_be_tool in _ENTRY_TABLE:
+        fn = getattr(cls, method, None)
+        if fn is None:
+            problems.append(f"{method}：类上没有这个方法（入口被删/改名了）")
+            continue
+        marks = _marks(fn)
+
+        entry = marks.get("plugin_entry")
+        if not isinstance(entry, dict):
+            problems.append(f"{method}：没有 @plugin_entry（宿主看不见这个入口）")
+        else:
+            if entry.get("id") != entry_id:
+                problems.append(
+                    f"{method}：plugin_entry.id={entry.get('id')!r}，期望 {entry_id!r} —— "
+                    "宿主按 id 派发，id 漂移 = 这个入口永远调不到"
+                )
+            timeout = entry.get("timeout")
+            if declared_timeout is not None:
+                if timeout != declared_timeout:
+                    problems.append(
+                        f"{method}：plugin_entry.timeout={timeout!r}，期望 "
+                        f"{declared_timeout}（预算见 docs/01-architecture.md §5.2）"
+                    )
+            elif timeout is not None:
+                if not isinstance(timeout, int) or isinstance(timeout, bool):
+                    problems.append(f"{method}：plugin_entry.timeout 必须是整数，实际 {timeout!r}")
+                elif timeout > _HOST_ENTRY_TIMEOUT_CAP:
+                    problems.append(
+                        f"{method}：plugin_entry.timeout={timeout} 超过宿主上限 "
+                        f"{_HOST_ENTRY_TIMEOUT_CAP}（超了会被宿主直接拒）"
+                    )
+
+        if not must_be_tool:
+            continue
+        tool = marks.get("llm_tool")
+        if not isinstance(tool, dict):
+            problems.append(
+                f"{method}：**没有 @llm_tool** —— 模型不会知道这个入口存在。"
+                "用户问'引擎卡在哪 / 现在什么样'时，模型手上没有可调的工具"
+            )
+            continue
+        if tool.get("name") != method:
+            problems.append(
+                f"{method}：llm_tool.name={tool.get('name')!r}，期望 {method!r}"
+                "（工具名与入口名不一致时，模型调用的名字和宿主派发的 id 会对不上）"
+            )
+        tool_timeout = tool.get("timeout")
+        if not isinstance(tool_timeout, int) or isinstance(tool_timeout, bool):
+            problems.append(f"{method}：llm_tool.timeout 必须是整数，实际 {tool_timeout!r}")
+        elif tool_timeout > _HOST_ENTRY_TIMEOUT_CAP:
+            problems.append(
+                f"{method}：llm_tool.timeout={tool_timeout} 超过宿主上限 "
+                f"{_HOST_ENTRY_TIMEOUT_CAP}"
+            )
+        if not str(tool.get("description") or "").strip():
+            problems.append(
+                f"{method}：llm_tool.description 是空的 —— 模型靠这句话决定'什么时候该调它'"
+            )
+        problems.extend(_schema_problems(f"{method}.llm_tool", tool.get("parameters")))
+
+    assert not problems, (
+        "入口注册表与契约不符：\n  - " + "\n  - ".join(problems)
+    )
+
+
+class _RosterRecorder:
+    """假的 service：只记录 entry 传下来的 `current_operators`，并原样回一份 Outcome。
+
+    刻意不构造真 `CompanionService`：`_ready_service()` 会引导 runtime，而引导会起
+    **真的 295MB 下载**。X06 要测的是"入口层把参数转成了什么"，记录器正好测在接缝上。
+    """
+
+    def __init__(self, outcome_cls: Any) -> None:
+        self._outcome_cls = outcome_cls
+        self.calls: list[dict[str, Any]] = []
+
+    async def handle_roguelike_advice(
+        self,
+        *,
+        theme: str = "",
+        current_operators: Any = (),
+        hope: int | None = None,
+        layer: int | None = None,
+    ) -> Any:
+        self.calls.append(
+            {
+                "theme": theme,
+                "roster": current_operators,
+                "hope": hope,
+                "layer": layer,
+            }
+        )
+        # 照 service 的做法把 roster 透出到宿主可见的 data 里：这样"字符串被按字符
+        # 展开"在 data 层也看得见（而不只是内部元组里）。
+        return self._outcome_cls(
+            ok=True,
+            theme=theme,
+            advice=tuple(str(name) for name in (current_operators or ())),
+            parts=(),
+            user_text="",
+            diagnostics={},
+        )
+
+
+@case("X06", "infra", "entry-args")
+async def test_x06_roguelike_current_operators_accepts_csv_string():
+    """X06 · `current_operators` 传**逗号字符串**时必须解析成多个名字，不是按字符展开。
+
+    真实故障（A1865 深审 ⑬）：`__init__.py` 里写的是
+    `tuple(current_operators or ())` —— 对字符串来说，`tuple()` 逐**字符**迭代。
+    `"银灰,艾雅法拉"` 于是变成 `('银', '灰', ',', '艾', '雅', '法', '拉')`，2 个干员
+    变成 7 个"干员"，其中一个是逗号。用户看到的是"队伍里已经有 7 个干员喵"。
+
+    为什么模型会传字符串：`llm_tool` 的 schema 声明的是 `array`，但模型（以及任何
+    手写 JSON 的调用方）传 `"银灰,艾雅法拉"` 是极常见的降级形态。契约是"入口必须
+    容错"，不是"调用方必须正确"——用户没法替模型改参数。
+
+    断言：
+      ① 正常：字符串 → 恰好两个名字（不含逗号、不含空格）；
+      ② 等价：字符串入参与 list 入参产出**同一份**宿主可见 data（不能"两种写法两种结果"）；
+      ③ 边界：空串 / 纯空格 / None → 空 roster（必须走"名单还空着"，不是崩也不是把空格
+         当成一个干员）。
+    """
+    cls = _plugin_class()
+    outcome_cls = _pkg_attr(f"{_PLUGIN_PKG}.companion.service", "AdviceOutcome")
+    recorder = _RosterRecorder(outcome_cls)
+
+    plugin = cls(None)
+    plugin._service = recorder          # 挡住 `_ready_service()` 的引导（否则会真下载）
+
+    async def ask(**kwargs: Any) -> tuple[Any, Any]:
+        recorder.calls.clear()
+        result = await plugin.arknights_roguelike_advice(**kwargs)
+        assert isinstance(result, SDK.Ok), f"入口没返回 Ok：{result!r}"
+        assert recorder.calls, "service 一次都没被调用（入口把参数吞了？）"
+        return recorder.calls[-1]["roster"], result.value
+
+    want = ("银灰", "艾雅法拉")
+
+    roster, data = await ask(current_operators="银灰,艾雅法拉")
+    assert tuple(roster) == want, (
+        f"字符串入参没有被解析成两个名字：期望 {want}，实际传下来的是 {roster!r}"
+        f"（按序列展开成 {tuple(roster)!r}，共 {len(roster)} 个元素）。"
+        "两种病因都命中这条：① 入口把字符串**原样透传**，`tuple('银灰,艾雅法拉')` 会逐"
+        "**字符**迭代；② 入口就地展开了。结果都是 2 个干员变成 7 个'干员'"
+        "（其中一个还是逗号），肉鸽建议会说'队伍里已经有 7 个干员喵'"
+    )
+    assert data.get("advice") == list(want), (
+        f"宿主可见的 data 里 advice 不对：{data.get('advice')!r}（期望 {list(want)!r}）"
+    )
+
+    # ② 等价：list 入参与字符串入参必须给出同一份 advice
+    list_roster, list_data = await ask(current_operators=["银灰", "艾雅法拉"])
+    assert tuple(list_roster) == want, (
+        f"list 入参也不对（前置条件不成立）：{list_roster!r}"
+    )
+    assert tuple(list_roster) == tuple(roster) and list_data == data, (
+        "同一个名单，字符串写法和 list 写法给出了不同的结果："
+        f"字符串 → {data!r}；list → {list_data!r} —— "
+        "调用方换个写法就换一份建议，这种不一致没法让用户建立信任"
+    )
+
+    # ③ 边界：空格分隔（用户手输最常见）与空值
+    spaced, _ = await ask(current_operators="银灰, 艾雅法拉")
+    assert tuple(spaced) == want, (
+        f"带空格的逗号串没被解析干净：{spaced!r} —— 名字里带空格会让知识表查不到干员"
+    )
+    for empty in ("", "   ", None):
+        empty_roster, _ = await ask(current_operators=empty)
+        assert tuple(empty_roster) == (), (
+            f"空入参 {empty!r} 应得到空名单（走'名单还空着'那句），实际 {empty_roster!r}"
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -6579,6 +7499,264 @@ def test_p29_extract_result_paths_are_resolved_consistently():
 
 
 # === END PLACEHOLDERS ===
+
+
+# --------------------------------------------------------------------------- #
+# P30–P32 · 严格档只管"真正落盘"的条目（⑫ 两档）
+#
+# 背景：真实上游包里 `externals/`（.NET/WPF 运行时，MAA.exe 才需要）会出现
+# `CON`、`aux `、`a.` 这类**本来就不该落盘**的名字。把"保留名/尾点"这些
+# 只在落盘时才有意义的规则套到被排除的条目上，换来的唯一结果是**把一个真实
+# 上游包判成安全事件**（用户看到"别用它"，重下也无效）。
+# 但放宽严格档**不许**连带放宽穿越档：`externals/../../evil.dll` 仍然是攻击。
+# --------------------------------------------------------------------------- #
+@contextlib.contextmanager
+def _as_platform(name: str):
+    """临时把 `os.name` 摆成指定平台，只用于测"平台相关的纯函数分支"。
+
+    这是**改全局**的脏手段，所以窗口必须极窄：`_long_path_hint` 内部只做
+    `str(exc)` / `getattr(exc, "winerror")` / `len(...)` / f-string，不构造 `Path`、
+    不碰磁盘，所以这个窗口里没有任何代码会读到被改过的 `os.name` 去做别的事。
+    """
+    saved = os.name
+    os.name = name
+    try:
+        yield
+    finally:
+        os.name = saved
+
+
+class _WinErr(Exception):
+    """带 `winerror` 的假 OSError（`_long_path_hint` 只读这一个属性）。"""
+
+    def __init__(self, winerror: int) -> None:
+        super().__init__(f"winerror={winerror}")
+        self.winerror = winerror
+
+
+@case("P30", "provision", "whitelist")
+def test_p30_strict_tier_skips_excluded_names_and_long_path_hint():
+    """P30 · 被排除的 `externals/**` 里那些"只在落盘时非法"的名字**不许**让解压失败。
+
+    两段：
+
+    ① **正常路径**：归档 = 2 个该落的文件（`MaaCore.dll` / `resource/a.json`）
+       + 5 个 `externals/**` 里的坏名字（`CON`、`aux `、`a.`、`b<c>.txt`、`deep/CON.dll`）
+       → 解压**成功**，`selected == 2`、`excluded == 5`。
+       真实故障：包能下载能校验，却在解压阶段被判 `UNSAFE_MEMBER` → 用户看到
+       "疑似安全事件，别用这个插件"，而它其实是官方包。重下、换镜像全都没用。
+
+    ② **长路径诊断的纯函数**（`provision._long_path_hint`）：四个分支都要能说清话，
+       且**不许自相矛盾**。特别注意 `winerror=3`（`ERROR_PATH_NOT_FOUND`）**不算**长路径：
+       它配一个 8 字符的路径就会输出"目标路径 8 字符，接近 260 上限"——
+       等于把用户带去查一个根本不存在的问题。
+    """
+    P = _provision_mod()
+    with _tmpdir() as tmp:
+        blob = _p_zip([
+            ("MaaCore.dll", b"x"),
+            ("resource/a.json", b"{}"),
+            ("externals/CON", b"x"),
+            ("externals/aux ", b"x"),
+            ("externals/a.", b"x"),
+            ("externals/b<c>.txt", b"x"),
+            ("externals/deep/CON.dll", b"x"),
+        ])
+        kind, value, dest, before, after = _p_run(tmp, blob, dest_name="out_p30")
+        assert kind == "value", (
+            "官方包里 `externals/` 存在 `CON` / `aux ` / `a.` 这类名字，"
+            "解压却失败了 —— 严格档套到了**从不落盘**的条目上，"
+            f"用户会被推去'重下 295 MB'（实际是 {type(value).__name__}: {value}）"
+        )
+        assert value.selected == 2, (
+            f"selected={value.selected}，期望 2（MaaCore.dll + resource/a.json）；"
+            f"excluded_sample={value.excluded_sample!r}"
+        )
+        assert value.excluded == 5, (
+            f"excluded={value.excluded}，期望 5（externals/** 全被硬排除）；"
+            f"excluded_sample={value.excluded_sample!r}"
+        )
+        for name in ("externals/CON", "externals/aux ", "externals/a.",
+                     "externals/b<c>.txt", "externals/deep/CON.dll"):
+            assert not (dest / name).exists(), f"被排除的条目居然落盘了：{name}"
+        assert (dest / "MaaCore.dll").is_file(), "核心库没落盘"
+
+    # ② 长路径诊断（纯函数，四分支）
+    hint = P._long_path_hint
+    short = Path("D:/neko/data/maa")                       # 8 字符左右
+    long_path = Path("D:/" + "x" * 240 + "/maa")            # ≥ 230 字符
+    assert len(str(long_path)) >= 230, f"样本不够长：{len(str(long_path))}"
+
+    with _as_platform("posix"):
+        assert hint(_WinErr(206), short) == "", (
+            "非 Windows 上不该给 Windows 长路径提示（会把 Linux 用户带偏）"
+        )
+        assert hint(_WinErr(206), long_path) == "", "同上：平台判断必须排在最前"
+
+    with _as_platform("nt"):
+        text = hint(_WinErr(206), short)
+        assert text, "`winerror=206`（文件名超长）在 Windows 上必须给提示"
+        assert "206" in text, f"提示里要报错误码事实：{text!r}"
+        assert "字符" not in text, (
+            f"路径本身不长（{len(str(short))} 字符），却报了字符数：{text!r} —— "
+            "自相矛盾的提示等于把用户带去查不存在的问题"
+        )
+        long_text = hint(_WinErr(206), long_path)
+        assert "字符" in long_text and str(len(str(long_path))) in long_text, (
+            f"长路径提示应报出实际字符数：{long_text!r}"
+        )
+        assert hint(_WinErr(3), short) == "", (
+            "`winerror=3` 是 ERROR_PATH_NOT_FOUND（父目录没了也会报它），"
+            "拿它当'路径太长'会输出'目标路径 8 字符，接近 260 上限'这种自相矛盾的话"
+        )
+        assert hint(_WinErr(3), long_path) != "", (
+            "路径确实 ≥230 时仍要给提示（长度判据独立于错误码）"
+        )
+
+
+@case("P31", "provision", "attack")
+def test_p31_reserved_name_inside_resource_still_rejected():
+    """P31 · 严格档对**真正落盘**的条目仍然生效：`resource/CON.json` 必须被拒。
+
+    真实故障形态：为了让官方包能装，把严格档整个拆掉 —— 于是
+    `resource/CON.json` 落盘后，Windows 会把它规范化成 `CON`（设备名），
+    两个不同条目绕成同一个落点，等于打开了一条"覆盖任意已存在文件"的路。
+    宽松只该放宽 `externals/**`（从不落盘），不该放宽 `resource/**`。
+    """
+    EV = _errors_mod()
+    with _tmpdir() as tmp:
+        blob = _p_zip([
+            ("MaaCore.dll", b"x"),
+            ("resource/config.json", b"{}"),
+            ("resource/CON.json", b"{}"),
+        ])
+        kind, value, dest, before, after = _p_run(tmp, blob, dest_name="out_p31")
+        assert kind == "error", (
+            f"`resource/CON.json` 竟然解压成功了：{value!r} —— "
+            "Windows 会把 CON 当设备名，落盘后与别的条目撞在同一处"
+        )
+        assert isinstance(value, EV.EngineUnpackFailed), (
+            f"抛的是 {type(value).__name__}，不是 EngineUnpackFailed"
+        )
+        assert value.kind is EV.UnpackFailure.UNSAFE_MEMBER, (
+            f"kind={value.kind}，期望 UNSAFE_MEMBER（这是安全事件，不是包损坏）"
+        )
+        assert after == before, f"失败后在 dest 之外留下了 {sorted(after - before)}"
+        assert not dest.exists(), "失败后解压目录仍然存在"
+
+
+@case("P32", "provision", "attack")
+def test_p32_traversal_under_excluded_prefix_still_rejected_with_reason():
+    """P32 · 放宽严格档**没有**连带放宽穿越档：`externals/../../evil.dll` 仍被拒，且说清原因。
+
+    与 P01 的分工：P01 已经断过这条"被拒 + kind 是 UNSAFE_MEMBER"；本条的增量是
+    **拒的理由**必须是"含 `..` 路径段" —— 否则拒绝可能来自严格档（保留名/尾点），
+    将来谁把严格档再放宽一次，这条攻击就从"被拒"悄悄变成"被排除跳过"，
+    而 `kind` 看起来一模一样。`detail` 是唯一能区分这两个来源的东西。
+
+    `P11` 的"排除前缀不吃穿越"**不要改**：它守的是"路径校验排在最前"，
+    这条守的是"拒绝原因可辨"。
+    """
+    EV = _errors_mod()
+    P = _provision_mod()
+    with _tmpdir() as tmp:
+        blob = _p_zip([
+            ("MaaCore.dll", b"x"),
+            ("resource/config.json", b"{}"),
+            ("externals/../../evil.dll", b"evil"),
+        ])
+        kind, value, dest, before, after = _p_run(tmp, blob, dest_name="out_p32")
+        assert kind == "error", (
+            f"`externals/../../evil.dll` 竟然解压成功了：{value!r} —— "
+            "`externals` 是被排除的顶层目录，但排除只缩小落盘面，不承担安全职责"
+        )
+        assert isinstance(value, EV.EngineUnpackFailed), (
+            f"抛的是 {type(value).__name__}，不是 EngineUnpackFailed"
+        )
+        assert value.kind is EV.UnpackFailure.UNSAFE_MEMBER, (
+            f"kind={value.kind}，期望 UNSAFE_MEMBER"
+        )
+        detail = str(getattr(value, "detail", "") or "")
+        assert ".." in detail or ".." in str(getattr(value, "member", "") or ""), (
+            f"拒绝理由里没有 '..'：detail={detail!r} member={getattr(value, 'member', None)!r} —— "
+            "分不清是'穿越被拒'还是'被硬排除跳过'，将来放宽严格档时这条攻击会静默复活"
+        )
+        assert after == before, f"失败后在 dest 之外留下了 {sorted(after - before)}"
+        # 顺带钉住：这条样本若被"排除前缀"吃掉，就不会有任何异常 —— 现在必须抛
+        assert P.EXCLUDED_PREFIXES == ("externals",), (
+            f"排除前缀被改了：{P.EXCLUDED_PREFIXES!r}（本条样本依赖它仍然被排除）"
+        )
+
+
+@case("P33", "provision", "proxy")
+def test_p33_proxy_policy_is_explicit_on_both_layers():
+    """P33 · 代理策略两层都必须是**显式**的，而且方向相反。
+
+    产品层（`MaaRuntime`）默认 **True**：用户公司网/机场代理是常态，不尊重它就是
+    "明明配了代理却连不上 GitHub"。基元层（`atomic_download`）默认 **False**：
+    它是通用下载函数，**不许**因为调用方从产品层翻过来就跟着变 —— 否则 P24
+    （"环境代理默认被忽略"）守的那条不变式就悄悄失效了，而它正是"别在库里偷用环境变量"
+    的唯一守卫。
+
+    断言：
+      ① `inspect.signature(provision.atomic_download).parameters["use_env_proxy"].default is False`；
+      ② `inspect.signature(MaaRuntime.__init__).parameters["use_env_proxy"].default is True`；
+      ③ 转发真的发生：默认 runtime 交给 `atomic_download` 的是 `True`，
+         `MaaRuntime(use_env_proxy=False)` 交的是 `False`。
+
+    **patch 目标必须是 `maa.runtime.atomic_download`**（不是 `maa.provision.atomic_download`）：
+    runtime 里是 `from .provision import atomic_download` 的**绑名导入**，
+    patch 定义处对 runtime 完全无效 —— 云远第一版探针就这么白跑过一次，表现成
+    "记录为空 → IndexError"，很容易误判成"透传没实现"。
+    """
+    M = _runtime_mod()
+    P = _provision_mod()
+
+    base = inspect.signature(P.atomic_download).parameters["use_env_proxy"]
+    assert base.default is False, (
+        f"`provision.atomic_download(use_env_proxy=...)` 的默认值变成了 {base.default!r} —— "
+        "基元层默认必须 False（P24 守的就是'环境代理默认被忽略'）"
+    )
+    product = inspect.signature(M.MaaRuntime.__init__).parameters["use_env_proxy"]
+    assert product.default is True, (
+        f"`MaaRuntime(use_env_proxy=...)` 的默认值变成了 {product.default!r} —— "
+        "产品层默认必须尊重环境代理，否则用户配了代理也连不上"
+    )
+
+    recorded: list[dict[str, Any]] = []
+    original = M.atomic_download
+
+    def _recorder(*args: Any, **kwargs: Any) -> Any:
+        recorded.append(dict(kwargs))
+        raise RuntimeError("stop-after-capture（只验转发，不真下载）")
+
+    M.atomic_download = _recorder
+    try:
+        with _tmpdir() as tmp:
+            env = _env(tmp)
+            spec = _release(_engine_zip())
+            for want, rt in (
+                (True, _runtime(env, spec)),
+                (False, _runtime(env, spec, use_env_proxy=False)),
+            ):
+                recorded.clear()
+                cancel = threading.Event()
+                kind, value = _outcome(
+                    lambda rt=rt: rt._fetch_default(
+                        spec, env.cache_dir / "probe.zip", lambda *_a: None, cancel
+                    )
+                )
+                assert kind == "error" and "stop-after-capture" in str(value), (
+                    f"探针没被调用（kind={kind}, value={value!r}）—— "
+                    "patch 打到 `maa.provision.atomic_download` 了？runtime 用的是绑名导入"
+                )
+                assert recorded, "`_fetch_default` 没把 kwargs 交给 atomic_download"
+                assert recorded[-1].get("use_env_proxy") is want, (
+                    f"转发到 atomic_download 的 use_env_proxy={recorded[-1].get('use_env_proxy')!r}，"
+                    f"期望 {want} —— 产品层的开关没有真的落到底层"
+                )
+    finally:
+        M.atomic_download = original
 
 
 if __name__ == "__main__":

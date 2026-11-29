@@ -79,6 +79,7 @@ __all__ = [
     "EngineState",
     "RuntimeLayout",
     "HealthSnapshot",
+    "PurgeOutcome",
     "ProvisionPorts",
     "MaaRuntime",
     "DEFAULT_INSTANCE_OPTIONS",
@@ -86,6 +87,15 @@ __all__ = [
 ]
 
 _MARKER_NAME: Final[str] = "engine.json"
+
+_DOWNLOAD_PROGRESS_SHARE: Final[int] = 50
+"""下载阶段在进度条里占的份额（0–50）。剩下 50–100 由 `_run_provision` 的四个阶段点
+（55 / 60 / 90 / 100）推进。
+
+为什么要分两段：295 MB 下完只等于"引擎可用"的一半 —— 后面还有 ~1 GB 解压与秒级装载。
+不分段的坏处是"下载报 100%"紧接着"解压还要几十秒"，用户以为卡死；分段之后四个阶段点
+都 > 50，与下载段的 0–49 天然单调（`_apply_progress` 还有高水位兜底）。
+"""
 
 DEFAULT_INSTANCE_OPTIONS: Final[Mapping[str, str]] = {
     "TouchMode": "minitouch",
@@ -301,6 +311,38 @@ class _ExtractView:
         self.skipped_sample = ()
 
 
+@dataclass(frozen=True, slots=True)
+class PurgeOutcome:
+    """一次 :meth:`MaaRuntime.purge` 的**实际**结果。
+
+    存在理由：``repair --clean`` 承诺的是"清盘"，而 ``shutil.rmtree(..., ignore_errors=True)``
+    在 Windows 上对**被映射的核心库**会静默失败（`[FACT]` 实测 ``os.remove`` 一个已
+    ``ctypes.CDLL`` 加载的 DLL → ``PermissionError winerror=5``：模块句柄没有
+    ``FILE_SHARE_DELETE``）。于是"清完了"这句话在一部分机器上是假的，而调用方
+    **没有任何办法知道**。本类型就是把"到底删干净没有"变成返回值。
+
+    为什么不在 purge 里重试几次：那不会改变结果 —— DLL 句柄要等**进程退出**才会释放
+    （``wrapper.close()`` 只解 Python 侧引用，见 ``MaaCoreWrapper.close`` 的说明）。
+    所以正确做法是如实上报 + 让下次清理回收，而不是假装删掉了。
+
+    Attributes:
+        root_removed: ``engine_root`` 整个消失（symlink 情形下指链接本身消失）。
+        archive_removed: 已校验的归档（``cache_dir`` 里那份 295 MB）消失。
+        residue: 仍然存在的**顶层**条目名（最多 8 个，只用于诊断，不是全量清单）。
+        residue_count: 残留顶层条目总数（``> 0`` 就是"这次没清干净"）。
+    """
+
+    root_removed: bool
+    archive_removed: bool
+    residue: tuple[str, ...] = ()
+    residue_count: int = 0
+
+    @property
+    def clean(self) -> bool:
+        """是否真的清干净了。**唯一的判据来源**，不要在调用方各拼一次。"""
+        return self.root_removed and self.archive_removed and self.residue_count == 0
+
+
 class MaaRuntime:
     """引擎生命周期。**唯一**允许推进 :class:`EngineState` 的对象。
 
@@ -322,12 +364,13 @@ class MaaRuntime:
         wrapper_factory: Callable[..., MaaCoreWrapper] | None = None,
         max_image_buffer_bytes: int = 64 * 1024 * 1024,
         max_buffer_grow: int = DEFAULT_MAX_BUFFER_GROW,
-        connect_timeout: float = 10.0,
+        connect_timeout: float = 15.0,
         capture_timeout: float = 8.0,
         resolution_grace: float = 2.0,
-        load_timeout: float = 20.0,
+        load_timeout: float = 60.0,
         destroy_timeout: float = 5.0,
         cancel_grace: float = 5.0,
+        use_env_proxy: bool = True,
         instance_options: Mapping[str, str] | None = None,
     ) -> None:
         self._engine_root = Path(engine_root)
@@ -350,6 +393,12 @@ class MaaRuntime:
         # 它是"给协作式取消留多久"，不是"下载要多久"。默认 5.0 保持不变；
         # 插件在关停路径上按预算传更小的值（``cancel_download(grace=...)``）。
         self._cancel_grace = float(cancel_grace)
+        # 下载是否尊重 ``HTTP(S)_PROXY`` / ``ALL_PROXY``（以及 Windows 注册表里的系统代理）。
+        # **产品层默认 True**：国内用户几乎都靠代理出网，"固定忽略环境代理"会让首次
+        # 引导直接失败。低层 ``provision.atomic_download`` 的默认值仍是 ``False``
+        # （T11 的保守基元，P24 守那条）—— 分层是刻意的：安全姿势归基元，产品体感归这里。
+        # 代理只影响连接建立，白名单校验的是 URL、完整性由 pin 住的 sha256 兜住。
+        self._use_env_proxy = bool(use_env_proxy)
 
         # 实例选项：**在默认值上覆盖**，不是"给了就用给的"。
         # 只给 AdbLiteEnabled 一个值时，TouchMode 仍要有值 —— 否则等于把其余开关
@@ -368,6 +417,10 @@ class MaaRuntime:
         self._state = EngineState.ABSENT
         self._last_error: EngineError | None = None
         self._progress: int | None = None
+        # 进度的**单调高水位**：只由 `_apply_progress` 抬、只在 `_start_download` 清零。
+        # 为什么不能拿 `_progress` 当基准：它在取消/结束时会被置 None，"迟到的 worker
+        # 回调"随后就能把进度推回去；高水位不会被这些路径清掉。
+        self._progress_max = 0
         self._download_task: asyncio.Task[None] | None = None
         self._cancel_event: threading.Event | None = None
         self._executor: ThreadPoolExecutor | None = None
@@ -381,6 +434,19 @@ class MaaRuntime:
 
         self._wrapper: MaaCoreWrapper | None = None
         self._adapter: MaaAdapter | None = None
+        # --- 装载单飞（⑩ M2）：同一时刻**最多一条** `maa-load` 线程 ---
+        # `_load_flight` 是那条线程的 Future；`_load_inflight` 是给 status 用的只读事实。
+        # 为什么需要：`wait_for` 超时只放弃**等待**，线程照旧跑完（Python 杀不了线程），
+        # 于是 repair 的 `bootstrap(force=True)` 会和上一条线程并发穿过 `_load_chain` 的
+        # 幂等判据（`self._handle` 要到 `create_instance()` 内部才非 0）→ 两个 AsstHandle、
+        # 先那个永不 `AsstDestroy`。所以"有没有在飞"必须是一个**字段**，不能靠状态猜。
+        self._load_flight: Future[None] | None = None
+        self._load_inflight = False
+        # RLock 不是随手选的：`Future.add_done_callback` 在 future **已经完成**时会
+        # **立刻在调用方线程**执行回调，而调用方此刻正持锁 → 普通 Lock 会自锁死。
+        self._load_lock = threading.RLock()
+        # 上一次 `purge()` 的实际结果（None = 本进程还没 purge 过）。见 PurgeOutcome。
+        self._purge_outcome: PurgeOutcome | None = None
         self._handle: AsstHandle = 0
         self._resource_loaded = False
         self._device: DeviceProfile | None = None
@@ -485,6 +551,17 @@ class MaaRuntime:
         return self._download_task
 
     @property
+    def purge_outcome(self) -> PurgeOutcome | None:
+        """上一次 :meth:`purge` 的实际结果（``None`` = 本进程还没清过盘）。**只读**。
+
+        与 ``status_snapshot()['purge']`` 同源。之所以单独开一个属性：服务层的文案
+        （"有几项要重启宿主才能删"）不该去解析 status 字典，也不该读私有字段；
+        它按**能力探测**取用（``getattr(runtime, "purge_outcome", None)``，与探测
+        ``purge`` 本身同一套写法），所以老实现/测试替身没有这个属性也不会炸。
+        """
+        return self._purge_outcome
+
+    @property
     def download_progress(self) -> int | None:
         """0–100；不在 ``DOWNLOADING`` 时为 ``None``。派生自状态，不是独立字段。"""
         if self._state is not EngineState.DOWNLOADING:
@@ -558,6 +635,24 @@ class MaaRuntime:
             # dispatched=True 只表示"调用发出去了"（C 侧是 void + 静默 return），
             # 不代表 MaaCore 解析成功 —— 字段名刻意不叫 applied。
             "connection_extras": self._extras_snapshot(),
+            # 装载是否还在飞（⑩ M3）。`state=unpacked` + `load_inflight=true` 读作
+            # "正在装，别催"；`false` 才是"装完了/装不动了"。没有这一位的话，
+            # "超时放弃等待但线程还在跑"在快照上与"真的失败了"无法区分。
+            "load_inflight": bool(self._load_inflight),
+            # 上一次 `purge()` 的实际结果（None = 本进程还没清过盘）。
+            # `residue_count > 0` = 有文件被**本进程**映射，要等进程退出才删得掉；
+            # 只写日志不够 —— 用户看到的是"清了但磁盘没全回来"，必须能被查询。
+            "purge": (
+                None
+                if self._purge_outcome is None
+                else {
+                    "root_removed": self._purge_outcome.root_removed,
+                    "archive_removed": self._purge_outcome.archive_removed,
+                    "residue": list(self._purge_outcome.residue),
+                    "residue_count": self._purge_outcome.residue_count,
+                    "clean": self._purge_outcome.clean,
+                }
+            ),
             "error": self._last_error.to_dict() if self._last_error is not None else None,
             "device": None if self._device is None else {
                 "connected": self._device.connected,
@@ -785,6 +880,10 @@ class MaaRuntime:
         # 新任务接手：重启意图到此结束，之后任何取消都按调用方给的 `to_absent` 走。
         self._suppress_terminal_on_cancel = False
         self._progress = 0
+        # 高水位只在新一轮 provision 开始时清零（`_apply_progress` 用它挡迟到/乱序回调）。
+        # **不要**在 `_run_provision` 的 finally 里清：那之后 worker 的一条迟到回调
+        # 就能把已经走到 100 的进度条推回 49。
+        self._progress_max = 0
         self._set_state(EngineState.DOWNLOADING)
         self._emit(0, "准备下载引擎")
         self._download_task = asyncio.create_task(self._run_provision(), name="maa-provision")
@@ -1142,27 +1241,118 @@ class MaaRuntime:
         self._rejected_options = rejected
         return applied
 
+    def _ensure_load_flight(self) -> Future[None]:
+        """取"当前这次装载"的**单飞**句柄：有活着的就复用，没有才起一条。
+
+        为什么必须单飞（⑩ M2）：``_load_engine()`` 可能在同一进程里被调两次 ——
+        ``repair`` 走 ``bootstrap(force=True)`` 时，上一条 ``maa-load`` 线程常常只是
+        "慢"而不是"死了"（``wait_for`` 超时只放弃等待，线程照旧跑完）。没有单飞时两条
+        线程会各自 ``create_instance()``：后完成者覆盖 ``_handle``/``_adapter``，先那个
+        实例**永远不会 AsstDestroy** —— C 侧三条线程留在进程里（退出时是已知崩溃窗口），
+        而且两条线程会并发调 ``AsstLoadResource``（MaaCore 不保证线程安全）。
+
+        **状态机零参与**：这里只记"有没有一条在飞"，不推任何状态。状态的唯一写入点仍是
+        ``_load_chain``（成功 → LOADED）与 ``_publish_load_failure``（失败 → FAILED）。
+
+        **已知边界**：``purge()`` 期间还没结束的装载不会被取消（Python 杀不了线程），
+        它仍是唯一在飞的 flight。之后若它失败，会落一次 ``FAILED``，用户点一次修复即可
+        重试 —— 这比"并发建第二个实例"安全得多，所以这里刻意**不**在 ``destroy()``
+        里把 ``_load_flight`` 置空。
+
+        **类型必须是 ``concurrent.futures.Future``**（不是 ``asyncio.wrap_future`` 的结果）：
+        宿主有三代一次性循环（startup / 命令循环 / shutdown，L06 跑三次 ``asyncio.run()``），
+        把 asyncio Future 存进字段、再被第二个循环 await 就是
+        ``RuntimeError: Future attached to a different loop``。正确形态是每个 waiter
+        **各自**在自己的循环上 ``wrap_future`` 同一个 concurrent Future。
+
+        判据只有"未完成"：``done()`` 为真（**包括被 cancelled**）就视同"没有 flight"，
+        下一次调用直接重开一条 —— 否则会去 await 一个已取消的 future，
+        ``await`` 抛的 ``CancelledError`` 是 ``BaseException``，``_load_engine`` 的
+        ``except EngineError/Exception`` 全接不住。
+        """
+        with self._load_lock:
+            flight = self._load_flight
+            if flight is not None and not flight.done():
+                return flight
+            flight = _spawn_daemon_call(self._load_chain, thread_name="maa-load")
+            self._load_flight = flight
+            self._load_inflight = True
+            flight.add_done_callback(self._on_load_flight_done)
+            return flight
+
+    def _on_load_flight_done(self, flight: Future[None]) -> None:
+        """**跑在完成它的那条线程上**：只清登记、关掉"在飞"标记。
+
+        这里刻意不碰事件循环、不 ``_set_state``、不 ``await`` 任何东西：完成回调可能
+        在宿主已经收尾之后才执行（daemon 线程），碰 loop 就会变成
+        ``RuntimeError: Event loop is closed``。状态的公布由 ``_load_chain`` 自己负责。
+        """
+        with self._load_lock:
+            if self._load_flight is flight:
+                self._load_flight = None
+                self._load_inflight = False
+
     async def _load_engine(self) -> None:
         """``UNPACKED → LOADED`` 的三步，整体带超时。**边界捕获，不改异常类型。**
 
         跑在 daemon 线程而不是宿主的默认执行器：``dlopen`` + ``AsstLoadResource`` 是
         秒级阻塞，落在默认执行器上会被 ``asyncio.run()`` 收尾 join（见
-        ``_spawn_daemon_call``）。超时语义不变 —— ``wait_for`` 只放弃等待，线程跑完即弃。
+        ``_spawn_daemon_call``）。
+
+        超时语义（⑩ M3）：``wait_for`` 只放弃**等待**，线程跑完即弃（Python 杀不了线程），
+        所以"超时"不等于"装载失败"，分两种走：
+          * 线程**仍在跑** → 不判死，状态保持 ``UNPACKED``，只记 ``last_error`` + warning，
+            ``status_snapshot()['load_inflight']`` 为 True。它随后成功会自己把状态推到
+            ``LOADED``（``create_instance()`` 里那一句），失败由 ``_load_chain`` 公布成
+            ``FAILED``。旧实现在这里直接落 ``FAILED``，于是"引擎其实装好了"被报成
+            "装不起来、要人介入"。
+          * 线程**已经结束**（超时与完成撞在同一刻）→ 真因已由 ``_load_chain`` 公布，
+            这里只补一次 ``FAILED`` 落态（与旧行为一致），**不覆盖** ``last_error``。
         """
+        flight = self._ensure_load_flight()
         try:
+            # **必须 shield**：`wrap_future` 在 asyncio 侧挂了 `_call_check_cancel`，
+            # 取消包装器会 `source.cancel()` 打到**共享的** concurrent future 上，而
+            # `_spawn_daemon_call` 的 runner 第一句是 `set_running_or_notify_cancel()`
+            # —— 「waiter 超时那一刻 flight 还是 PENDING」这个窄窗口里，装载会被**静默
+            # 取消**（连 last_error 都没有，比超时更糟）。`[FACT]` 实测：
+            #   不加 shield → flight.cancelled()=True，runner 记 'skipped(before-start)'；
+            #   加 shield   → flight 存活并跑完。
+            # shield 只保护**内层**，`wait_for` 的墙钟语义不变（照样到点抛 TimeoutError）。
             await asyncio.wait_for(
-                asyncio.wrap_future(
-                    _spawn_daemon_call(self._load_chain, thread_name="maa-load")
-                ),
-                timeout=self._load_timeout,
+                asyncio.shield(asyncio.wrap_future(flight)), timeout=self._load_timeout
             )
+        except asyncio.CancelledError:
+            # 谁能真的取消这份 flight：只有外部误用（我们的代码不发 cancel）。
+            # 区分"自己被取消（关停，必须往上抛）"与"flight 被别人取消了"：后者当成
+            # 一次装载失败公布，否则状态会永远停在 unpacked 且没有任何原因。
+            if flight.cancelled():
+                self._publish_load_failure(
+                    EngineLoadFailed(
+                        library_path=self.layout.library_path,
+                        symbol=None,
+                        reason="load flight was cancelled before it could finish",
+                    )
+                )
+                return
+            raise
         except asyncio.TimeoutError:
+            if flight.done():
+                if self._state is EngineState.UNPACKED:
+                    self._set_state(EngineState.FAILED)
+                return
+            # 仍在飞：**不落 FAILED**（见 docstring）。`last_error` 只说明"我等到超时了"，
+            # 不代表装载失败；线程稍后会用真正的结果改写它。
             self._last_error = EngineLoadFailed(
                 library_path=self.layout.library_path,
                 symbol=None,
-                reason=f"load timed out after {self._load_timeout}s",
+                reason=f"load still running after {self._load_timeout}s",
             )
-            self._set_state(EngineState.FAILED)
+            logger.warning(
+                "load chain still running after %.1fs; not marking FAILED — the daemon "
+                "thread keeps going and publishes LOADED/FAILED itself (load_inflight=True)",
+                self._load_timeout,
+            )
         except EngineError as exc:
             self._last_error = exc
             if self._state is not EngineState.FAILED:
@@ -1176,7 +1366,43 @@ class MaaRuntime:
             )
             self._set_state(EngineState.FAILED)
 
+    def _publish_load_failure(self, exc: EngineError) -> None:
+        """把**线程里**发生的装载失败公布到状态机上（幂等）。
+
+        **只在 ``state is UNPACKED`` 时落 FAILED**：``LOADED→FAILED`` 在迁移表里是合法的，
+        正因为合法才更危险 —— 一条迟到的旧装载失败会把"已经能用的引擎"判死。``UNPACKED``
+        则是这条链的出发状态，从它落 ``FAILED`` 是唯一诚实的下落。
+        """
+        self._last_error = exc
+        if self._state is EngineState.UNPACKED:
+            self._set_state(EngineState.FAILED)
+
     def _load_chain(self) -> None:
+        """**跑在 ``maa-load`` 线程上**：装载三步 + 失败自我公布（⑩ M4）。
+
+        为什么不能只靠 ``_load_engine`` 的 ``except``：超时之后没人再 await 这条 Future
+        （``wait_for`` 已经放弃等待），异常会安静地躺在一个没人读的 Future 里 —— 症状是
+        "状态永远停在 unpacked、last_error 还是那条超时"，真因（dlopen 缺依赖之类）永久
+        丢失。所以公布点放在线程内，并且 ``raise`` 照旧往上抛（``_load_engine`` 仍在等
+        的情况下两条路都会走，结果相同且幂等）。
+        """
+        try:
+            self._load_chain_inner()
+        except EngineError as exc:
+            self._publish_load_failure(exc)
+            raise
+        except Exception as exc:  # noqa: BLE001 - 线程里不许有未捕获异常
+            self._publish_load_failure(
+                EngineLoadFailed(
+                    library_path=self.layout.library_path,
+                    symbol=None,
+                    reason="unexpected error while loading",
+                    oserror=f"{type(exc).__name__}: {exc}",
+                )
+            )
+            raise
+
+    def _load_chain_inner(self) -> None:
         if self._wrapper is not None and self._handle:
             self._set_state(EngineState.LOADED)
             return
@@ -1325,6 +1551,12 @@ class MaaRuntime:
             raise
         self._device = profile
         self._connected_params = request
+        # **连上就要清掉上一次的故障**：`_last_error` 在全仓只有赋值、没有清空路径，
+        # 于是"任何一次失败之后成功重连"都会留下 `state=ready + error_code=adb.connect_timeout`
+        # 这种自相矛盾的快照（status_snapshot()['error'] 直接取它）。语义上 `last_error`
+        # 是"**最近一次**失败"，恢复之后它就该是空的 —— 这也是"最近一次"的字面意思。
+        # 清在这里（成功路径的唯一出口）而不是各处调用方，一条线收口。
+        self._last_error = None
         self._set_state(EngineState.READY)
         return profile
 
@@ -1723,22 +1955,78 @@ class MaaRuntime:
         "引擎文件"包含**已校验的归档**：它在 ``cache_dir``，与 ``engine_root`` 是两个
         目录，但同样是 295 MB 的占盘。只删解压产物等于 ``--clean`` 名不副实——用户
         disco 满了来清，清完只回收一半。
+
+        **删不干净时不允许静默**：``rmtree(ignore_errors=True)`` 对**本进程已经映射**
+        的核心库会失败（Windows 文件锁，`[FACT]` 实测 ``winerror=5``），而它一个字都不说。
+        所以本方法把实际结果留在 :attr:`_purge_outcome`（并进 ``status_snapshot()['purge']``），
+        残留非空时打一条 warning。**状态仍然落 ``ABSENT``**：引擎确实已经不可用，
+        把"磁盘没全清"变成"状态还没清"是拿状态机修磁盘问题。
         """
+        # destroy() 会把 `_wrapper` 置 None，所以"本进程装载过引擎"这个事实必须**先取**：
+        # 它是残留的唯一成因（没有映射就没有文件锁），也是日志里唯一能自解释的字段。
+        loaded_in_process = self._wrapper is not None
         await self.destroy()
 
-        def _purge() -> None:
+        def _purge() -> PurgeOutcome:
+            root_removed = True
             if self._engine_root.is_symlink():
-                self._engine_root.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    self._engine_root.unlink(missing_ok=True)
+                root_removed = not (self._engine_root.exists() or self._engine_root.is_symlink())
             elif self._engine_root.exists():
                 shutil.rmtree(self._engine_root, ignore_errors=True)
+                root_removed = not self._engine_root.exists()
+
+            residue: tuple[str, ...] = ()
+            residue_count = 0
+            if not root_removed and self._engine_root.is_dir():
+                # 只列**顶层**名字：rmtree 是自底向上删的，剩下的恰好是被锁的那几个
+                # 文件（这一点由实测确认，不需要另写一次递归 walk）。
+                names: list[str] = []
+                with contextlib.suppress(OSError):
+                    names = sorted(entry.name for entry in self._engine_root.iterdir())
+                residue_count = len(names)
+                residue = tuple(names[:8])
+            elif not root_removed:
+                # 极端形态：`engine_root` 已经不是目录（被换成了文件/链接）。
+                # 仍然算"没清干净"——`residue_count > 0` 必须与 `root_removed is False` 同真，
+                # 否则调用方会从两个字段读到互相矛盾的结论。
+                residue_count = 1
+
             archive = self._archive_path()
-            with contextlib.suppress(OSError):
+            archive_removed = False
+            try:
                 archive.unlink(missing_ok=True)
+                archive_removed = True
+            except OSError:
+                # 归档本身不该被映射；这条只会出现在"权限/只读"上，如实记 False。
+                archive_removed = False
             self._cleanup_partials(archive, None)
+            if residue_count:
+                logger.warning(
+                    "purge left %d entr%s under %s (engine was loaded in this process=%s): "
+                    "%s — mapped core libraries cannot be deleted until the process exits "
+                    "(Windows file lock); reinstall is unaffected and the leftovers are "
+                    "reclaimed by the next cleanup",
+                    residue_count,
+                    "y" if residue_count == 1 else "ies",
+                    self._engine_root,
+                    loaded_in_process,
+                    ", ".join(residue) or "<not listable>",
+                )
+            return PurgeOutcome(
+                root_removed=root_removed,
+                archive_removed=archive_removed,
+                residue=residue,
+                residue_count=residue_count,
+            )
 
         # ``rmtree`` 295 MB 也是几十秒量级的阻塞：同样走 daemon 线程（理由见
         # ``_spawn_daemon_call``）。取消语义不变 —— 取消只是不等结果，线程跑完即弃。
-        await asyncio.wrap_future(_spawn_daemon_call(_purge, thread_name="maa-purge"))
+        outcome = await asyncio.wrap_future(
+            _spawn_daemon_call(_purge, thread_name="maa-purge")
+        )
+        self._purge_outcome = outcome
         self._set_state(EngineState.ABSENT)
 
     # ------------------------------------------------------------------
@@ -1748,12 +2036,24 @@ class MaaRuntime:
         loop = asyncio.get_running_loop()
         executor = self._ensure_executor()
         port = self._ports.fetcher
+        # 本次 provision 的取消令牌（快照）。用途只有一个：**这一轮被取消之后**，
+        # 还卡在 socket 上的 worker 投递上来的迟到进度一律丢掉 —— 否则
+        # `bootstrap(force=True)` 起的新一轮下载会被上一轮的回调把进度推来推去
+        # （`_progress_max` 在新一轮开始时已清零，挡不住这种跨轮迟到）。
+        generation = self._cancel_event
 
         def on_progress(done: int, total: int | None = None) -> None:
             # ``size`` 是 ``ReleaseSpec`` 的字段；``size_bytes`` 只是兼容别名，不用。
             percent = _percent(done, total, release.size)
-            if percent is not None:
-                loop.call_soon_threadsafe(self._apply_progress, percent)
+            if percent is None:
+                return
+            if generation is not None and generation.is_set():
+                return
+            # 下载只推进**前半段**（0–50），见 `_DOWNLOAD_PROGRESS_SHARE`。
+            # `_percent` 本身把下载阶段截在 99，所以这里最大落在 49。
+            loop.call_soon_threadsafe(
+                self._apply_progress, percent * _DOWNLOAD_PROGRESS_SHARE // 100
+            )
 
         if port is not None:
             future = loop.run_in_executor(executor, port, release, archive, on_progress)
@@ -1799,6 +2099,10 @@ class MaaRuntime:
             archive,
             on_progress=on_progress,
             cancel=cancel,
+            # **显式透传**：这里是"产品口径"与"基元默认"的唯一接缝。
+            # 漏传会静默退回 `atomic_download` 的 False（固定直连），而那是国内用户
+            # 首启失败最常见的成因 —— 所以这一行必须有，且必须有注释守着。
+            use_env_proxy=self._use_env_proxy,
         )
 
     def _ensure_executor(self) -> ThreadPoolExecutor:
@@ -1815,10 +2119,39 @@ class MaaRuntime:
         return self._cache_dir / release.archive_name
 
     def _apply_progress(self, percent: int) -> None:
-        if self._state is not EngineState.DOWNLOADING:
+        """推进"引擎就绪度"进度条。**三个阶段都有意义**：下载 → 校验 → 解压/换入。
+
+        两条必须同时成立的性质（R26）：
+
+        * **单调不减**：进度回调是下载 worker 用 ``loop.call_soon_threadsafe`` 投递的，
+          可能乱序/迟到。用 ``_progress_max`` 高水位挡回去（它只在**新一轮** provision
+          开始时清零），否则"下载报 100、随后那记硬编码 55"就是一次用户可见的回退；
+        * **末值必须是 100**：``60 / 90 / 100`` 三记发生在 ``_set_state(VERIFIED/UNPACKED)``
+          **之后**，旧实现首行 ``if state is not DOWNLOADING: return`` 把它们全变成
+          no-op，进度永久冻结在 55 —— 走完了也看不到"完成"。
+
+        **不改 ``download_progress`` 的契约**：那个属性仍然只在 ``DOWNLOADING`` 时有值
+        （``service._snapshot`` 靠它区分"不在下载"与"还没报上来"）。本方法改的只是
+        "能不能继续推进"，不是"这个字段代表什么"。
+        """
+        if self._state not in (
+            EngineState.DOWNLOADING,
+            EngineState.VERIFIED,
+            EngineState.UNPACKED,
+        ):
             return
-        self._progress = max(0, min(100, int(percent)))
-        self._emit(self._progress, "下载引擎中…")
+        value = max(0, min(100, int(percent)))
+        if value < self._progress_max:
+            logger.debug(
+                "progress regression ignored: %d < %d (state=%s)",
+                value,
+                self._progress_max,
+                self._state.value,
+            )
+            return
+        self._progress_max = value
+        self._progress = value
+        self._emit(value, "下载引擎中…")
 
     # ------------------------------------------------------------------
     # 标记与目录提交

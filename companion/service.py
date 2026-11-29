@@ -28,6 +28,10 @@ import 它，任何"只想渲染一句文案"的用例都会被迫拖入 ctypes 
 ``message`` 含绝对路径（只进日志），``str(exc)`` 虽然已脱敏但它是"日志格式"，
 不是"猫娘该说的话"，两者不能混用。
 
+**唯一例外**：``ErrorCode.CAPTURE_FORMAT_UNEXPECTED`` 的 hint 会给出落盘缓存路径
+（``{saved_path}``）—— 那张图本身就是"要发给开发者核对版本"的证据，用户必须拿得到它。
+它单独成段、只在这一档出现；entry 的 ``data`` 里仍然只在 ``save=True`` 时给路径。
+
 push_message（v2）的三条硬规则
 ------------------------------
 1. **同步调用，不要 await**：``push_message(**kwargs) -> dict``。
@@ -85,6 +89,7 @@ __all__ = [
     "sanitize_maa_text",
     "DEFAULT_CONNECT_CONFIG",
     "resolve_connect_params",
+    "normalize_operator_names",
     "STATE_TEXT",
     "STATE_LABEL",
 ]
@@ -115,12 +120,23 @@ MessagePart = TextPart | ImagePart
 PushFn = Callable[..., Mapping[str, Any]]
 """``self.push_message`` 的类型化别名。**同步调用，不 await。**"""
 
-UploadImageFn = Callable[[bytes, str], Awaitable[Mapping[str, Any]]]
+UploadImageFn = Callable[..., Awaitable[Mapping[str, Any]]]
 """``(data, mime) -> upload part``。**生命周期钩子里不可调用**（命令循环收不到上传应答），
 所以 :class:`CompanionService` 只在 entry 路径上用它。"""
 
 StorePort = Callable[[str], Awaitable[Any]]
 """``store.get(key)`` 的包装：入口把 ``Result`` 解包成普通 awaitable 再注入。"""
+
+StoreSetPort = Callable[[str, Any], Awaitable[None]]
+"""``store.set(key, value)`` 的包装（与 :data:`StorePort` 严格对称）。
+
+为什么要有它、而不是让 service 直接拿 ``self.store``：本层不知道宿主存在（同 RuntimePort 的
+理由）。入口侧把 ``Result`` 解包后注入一个"只 await、不返回"的可调用对象即可。
+
+它服务的唯一业务是**陪玩记忆**：``handle_analyze_stage`` 成功且拿到了关卡代号时把
+``last_stage`` 写进 store，``handle_memory`` 才有东西可读。没有这条写路径时，
+``arknights_memory`` 是恒 ``null`` 的空壳（A1865 ⑤）。
+"""
 
 ConfigPort = Callable[[], Mapping[str, Any]]
 """``() -> 当前配置快照``。用可调用对象而不是 dict，是为了热更新后不必重建 service。"""
@@ -354,7 +370,9 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
     ),
     ErrorCode.ENGINE_HASH_MISMATCH: ErrorCopy(
         text="下载下来的包不对劲（校验值对不上），我已经扔了喵",
-        hint="换一个镜像源再下一次；别用被改过的包。",
+        # 镜像/换源这条动作**不存在**（provision 只认官方 Release + https 白名单，没有第二
+        # 个源可选），旧文案让用户去"换一个镜像源"等于给了一个做不到的动作（A1865 ⑬-2）。
+        hint="我只能从官方 Release 重下喵——换镜像源这个功能我这边没有；还不行就是包被改过，报给维护者。",
         priority=4,
     ),
     ErrorCode.ENGINE_UNPACK_FAILED: ErrorCopy(
@@ -445,7 +463,8 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
     # --- 画面捕获 ---
     ErrorCode.CAPTURE_TIMEOUT: ErrorCopy(
         text="截图卡住了喵，这次没拿到画面",
-        hint="先重连一次；还不行把 arknights_status 的 stage 发我。",
+        # status 的 data 里只有 state / error，**没有 stage**（旧文案是条死引用，A1865 ②）。
+        hint="先重连一次；还不行把 arknights_status 的 state 发我。",
         priority=4,
     ),
     ErrorCode.CAPTURE_FAILED: ErrorCopy(
@@ -454,7 +473,7 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
     ),
     ErrorCode.CAPTURE_EMPTY: ErrorCopy(
         text="这次没拿到画面喵（引擎说手里是空的）",
-        hint="先重连；还不行把 arknights_status 的 stage 发我。",
+        hint="先重连；还不行把 arknights_status 的 state 发我。",
         priority=4,
     ),
     ErrorCode.CAPTURE_FORMAT_UNEXPECTED: ErrorCopy(
@@ -479,7 +498,9 @@ STATE_TEXT: Final[Mapping[str, str]] = {
     "absent": "本地还没有可用引擎",
     "downloading": "正在搬引擎",
     "verified": "引擎包下好了、校验通过",
-    "unpacked": "引擎解开了、还没装进内存",
+    # 不再写"还没装进内存"：`unpacked` 既可能是"等着装"，也可能是"装到一半（flight 还在飞）"，
+    # 后者是正常的中间态而不是故障（A1865 ⑩ M3），文案要能容纳这两种。
+    "unpacked": "引擎解开了、正在装载（或等着装载）",
     "loaded": "引擎装好了、还没连上设备",
     "ready": "一切就绪",
     "failed": "引擎卡在故障态",
@@ -494,7 +515,7 @@ STATE_LABEL: Final[Mapping[str, str]] = {
     "absent": "没有引擎",
     "downloading": "正在下载",
     "verified": "已校验、待解包",
-    "unpacked": "已解包、待装载",
+    "unpacked": "已解包、正在装载",
     "loaded": "已装载、待连接",
     "ready": "就绪",
     "failed": "故障",
@@ -816,7 +837,7 @@ def _copy_for(exc: EngineError) -> ErrorCopy:
     if base is None:                       # code 为 None 的裸 EngineError
         return ErrorCopy(
             text="引擎那边出了点状况喵，我先记下来了",
-            hint="再试一次；还不行把 arknights_status 的 stage 发我。",
+            hint="再试一次；还不行把 arknights_status 的 state 发我。",
         )
     kind = getattr(exc, "kind", None)      # 只有下载/解压带 kind
     key = getattr(kind, "value", None)
@@ -894,8 +915,14 @@ def render_error(
             ))
         return parts
 
-    # --- 特例 2：装载失败两档（symbol / 缺依赖） ---
+    # --- 特例 2：装载三档（还在装 / symbol 老版本 / 缺依赖） ---
     if isinstance(exc, EngineLoadFailed):
+        # 第三档（A1865 ⑩ M3）：超时**不等于**失败。flight 还在飞时 `state` 停在 `unpacked`，
+        # 这里只表示"60s 没等完"。把它说成"装不起来、要人介入"会让用户去做无用的重下。
+        if "still running" in str(getattr(exc, "reason", "") or ""):
+            parts.append(_text("引擎还在装喵（60 秒没装完，杀软首扫或慢盘上很常见）。"))
+            parts.append(_text("再等一会儿；等不下去就点 arknights_engine_repair 推它一把。"))
+            return parts
         if getattr(exc, "symbol", None):
             parts.append(_text("引擎版本太老了喵，接口对不上。"))
             parts.append(_text(
@@ -983,6 +1010,36 @@ _IHDR_LENGTH: Final[int] = 13        # IHDR 的 data 段固定 13 字节
 _IHDR_OFFSET: Final[int] = 16        # 8 签名 + 4 长度 + 4 类型
 _MIN_PNG_BYTES: Final[int] = _IHDR_OFFSET + 8
 
+# --- 宿主消息平面的真实预算（A1865 ①，两侧都核到行） ---
+# ① `plugin/message_plane/ingest_server.py:245-256`：单条 v2 信封 **msgpack 编码后**
+#    不允许超过 512 KiB —— 量的是"整条"（含文字、键名、长度前缀），不是单张图；
+# ② SDK 侧发送前还要扣 227 B 信封余量（`plugin/core/context.py:241-246`、`:1270-1275`），
+#    超了**一个字节都不上线**，直接回 `{"submitted": False, "reason": "payload_too_large"}`
+#    （连同一句话里的文字一起作废）；
+# ③ inline 图以 base64 走 `parts[].binary_base64`（4/3 膨胀，`context.py:83`）。
+# 所以"文字极短时"的原图硬上界 ≈ 383.8 KiB。`_UPLOAD_HARD_CAP_BYTES` 取 320 KiB 留余量。
+_HOST_PAYLOAD_LIMIT: Final[int] = 512 * 1024
+_HOST_ENVELOPE_RESERVE: Final[int] = 227
+_HOST_PAYLOAD_BUDGET: Final[int] = _HOST_PAYLOAD_LIMIT - _HOST_ENVELOPE_RESERVE
+_UPLOAD_HARD_CAP_BYTES: Final[int] = 320 * 1024
+"""**原图字节**的硬上限（不是 base64 长度）：超过它一律走 `upload`。"""
+_INLINE_PART_OVERHEAD: Final[int] = 512
+"""part 自身的键名/结构余量（`{"type","data","mime"}` 的 msgpack 头）。
+
+**这不是精确编码长度**，而是一个保守上界：真正的编码由 `msgpack` 决定，我们只负责
+"别把明显装不下的图往里塞"。宽出几百字节在 320 KiB 预算里无所谓，少算才是事故。
+"""
+
+
+def _inline_wire_size(raw_len: int) -> int:
+    """原图内联后**在信封里**的近似长度（base64 4/3 + part 余量）。
+
+    为什么不能只判 ``len(data)``：宿主量的是编码后的整条信封。383.8 KiB ~ 2 MiB 的图
+    ``len(data)`` 看着"不算大"，编码后却必然超线 —— 这正是旧实现那条 1.7 MiB 宽
+    "既 inline 又被整条拒收"窗口的成因（A1865 ①）。
+    """
+    return 4 * ((raw_len + 2) // 3) + _INLINE_PART_OVERHEAD
+
 
 def _png_size(png: bytes) -> tuple[int, int] | None:
     """从 IHDR 读 ``(width, height)``；不是合法 PNG 返回 ``None``。
@@ -1027,6 +1084,15 @@ class CaptureOutcome:
     error: EngineError | None
     user_text: str
     diagnostics: dict[str, Any]
+    path_visible: bool = False
+    """用户**显式要了文件**（``save=True``）时为真 —— 只有这一种情况才把绝对路径放进 ``data``。
+
+    为什么需要这个开关（A1865 ⑧）：``saved_path`` 有两条来路 —— ① 用户 ``save=True``
+    主动要一份；② 图太大且上传不可用，服务端自己降级落盘。第 ② 条的用户从来没要过文件，
+    却会把 ``C:\\Users\\<名字>\\…\\cache\\maa\\capture-*.png`` 送进模型上下文；而本仓的
+    其余出口（``_snapshot`` 逐键白名单、``plugin.toml`` 的注释）都声明"不含绝对路径"。
+    所以路径的出入口收敛成一个显式布尔，默认 **False**（安全侧默认）。
+    """
 
     def to_entry_dict(self) -> dict[str, Any]:
         """entry 的 ``Ok`` 载荷。**图片字节不进这里**（会撑爆 token 预算）。"""
@@ -1037,7 +1103,12 @@ class CaptureOutcome:
             "pushed": self.pushed,
         }
         if self.saved_path is not None:
-            data["path"] = str(self.saved_path)
+            if self.path_visible:
+                # 只有"用户显式要了文件"（``save=True``）才给绝对路径（A1865 ⑧）。
+                data["path"] = str(self.saved_path)
+            else:
+                # 服务端自己降级落盘 / 格式异常落盘：只告诉调用方"本地有一份"，**不给路径**。
+                data["saved_locally"] = True
         if self.too_large_for_inline:
             data["too_large_for_inline"] = True
         if self.push_failure_reason:
@@ -1135,26 +1206,35 @@ _PUSH_REJECT_HINT: Final[Mapping[str, str]] = {
     "backpressure": "聊天窗有点挤，这条先没挤进去喵",
     "transport_error": "消息通道打了个嗝，这条没送到喵",
     "transport_unavailable": "现在没有可用的消息通道喵",
+    # 第 4 个稳定码，而且是**SDK 本地**产生的（不是宿主回的自由文本）：
+    # `sdk/shared/core/types.py:33-45` 的 Literal 成员、在发送前就判掉（`context.py:1403-1405`）。
+    # 它必须原样保留 —— 折成 `transport_error` 会误导下游"换个时机重发"，而实际是
+    # "这条一个字节都没上线，原样重试必然同样失败，唯一出路是变小"。
+    "payload_too_large": "这条消息整条超了宿主上限，一个字节都没上线喵（只能变小，重发没用）",
 }
-"""``submitted=False`` 的三个稳定原因码 → 给人看的一句话（只进日志/诊断）。
+"""``submitted=False`` 的四个稳定原因码 → 给人看的一句话（只进日志/诊断）。
 
 **不重试**：同一轮里重试只会放大 backpressure；重试与去重是插件策略，
-但"立刻重试"不是，它是放大器。
+但"立刻重试"不是，它是放大器。对 ``payload_too_large`` 尤其如此 —— 它是确定性失败。
 """
 
 _STABLE_PUSH_REASONS: Final[frozenset[str]] = frozenset(_PUSH_REJECT_HINT)
-"""宿主**只保证**这三个 ``reason`` 值是稳定的；白名单外的一律不是"码"。
+"""宿主/SDK **保证稳定**的四个 ``reason`` 值；白名单外的一律不是"码"。
 
 为什么要归一：下游（``push_failure_reason`` / ``diagnostics``）按码处置。
-一旦把宿主的自由文本原样回传，就会凭空出现"第四个稳定码"，
+一旦把宿主的自由文本原样回传，就会凭空出现"第五个稳定码"，
 而它明天可能变成另一句话 —— 那不是契约，是翻译。
+
+（``payload_too_large`` 是 SDK 的 ``Literal`` 成员、本地产生；宿主自己的同名场景叫
+``payload_too_big`` 且只写日志、不回插件 —— 两者不是一回事，别混。）
 """
 
 
 def _normalize_push_reason(raw: Any) -> str:
-    """把宿主给的 ``reason`` 归一成三个稳定码之一（S06）。
+    """把宿主给的 ``reason`` 归一成**四个稳定码之一**（S06）。
 
-    * 白名单内 → 原样返回；
+    * 白名单内（``backpressure`` / ``transport_error`` / ``transport_unavailable`` /
+      ``payload_too_large``）→ 原样返回；
     * 大小写/空白抖动 → 按 ``strip().lower()`` 归一后再判（容忍
       ``"Backpressure"`` / ``" backpressure "``，语义没变）；
     * 缺失 / 非字符串 / 空串 / 白名单外 → ``"transport_error"``。
@@ -1169,6 +1249,31 @@ def _normalize_push_reason(raw: Any) -> str:
     if raw not in (None, ""):
         logger.info("push_message returned unknown reason %r, folded to transport_error", raw)
     return "transport_error"
+
+
+_OPERATOR_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[,，、;；/|\s]+")
+"""干员名单的分隔符集合（中英文逗号、顿号、分号、斜杠、竖线、空白）。"""
+
+
+def normalize_operator_names(raw: Sequence[str] | str | None) -> tuple[str, ...]:
+    """把"干员名单"归一成 ``tuple[str, ...]``。**先按分隔符切，切不开才当一个名字。**
+
+    为什么必须单独处理 ``str``（A1865 ⑬-1）：``@llm_tool`` 的 schema 声明的是 ``array``，
+    但模型经常直接给一个串（``"银灰,能天使"``）。若写成 ``tuple(raw)``，得到的是**逐字符**
+    元组 —— 实测 ``tuple("银灰,能天使")`` = ``('银','灰',',','能','天','使')``，于是
+    :meth:`KnowledgeBase.roguelike_advice` 会照着长度说"队伍里已经有 6 个干员喵"。
+
+    **公开**（不是私有）是有意的：接线层 ``__init__.py`` 的入口也要调它 —— 入参整形必须
+    发生在"进 service 之前"，否则"字符串"和"list"两种写法会走到两条不同的下游路径上；
+    而实现只允许有一份（两份切分规则迟早分叉）。
+    """
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items: Sequence[str] = _OPERATOR_SPLIT_RE.split(raw)
+    else:
+        items = raw
+    return tuple(str(name).strip() for name in items if str(name).strip())
 
 
 class CompanionService:
@@ -1188,7 +1293,7 @@ class CompanionService:
         "_max_inline_image_bytes",
         "_last_notice_key",
         "_last_push_key",
-        "_last_frame",
+        "_store_set",
     )
 
     def __init__(
@@ -1202,6 +1307,7 @@ class CompanionService:
         engine_root: Path | None = None,
         upload_image: UploadImageFn | None = None,
         store_get: StorePort | None = None,
+        store_set: StoreSetPort | None = None,
         config_get: ConfigPort | None = None,
         verbose_diagnostics: bool = False,
         max_inline_image_bytes: int = 2 * 1024 * 1024,
@@ -1211,6 +1317,11 @@ class CompanionService:
         ``engine_root`` 默认 ``data_dir / "maa"`` —— 与 ``data_path("maa")`` 同义。
         **没有第二处可配置的引擎位置**：不读环境变量、不探测注册表/winget。
 
+        ``verbose_diagnostics`` / ``max_inline_image_bytes`` 是**构造期兜底值**：
+        两个配置项都以 ``config_get()`` 的现读值为准（见 :meth:`_verbose_now` /
+        :meth:`_inline_limit_bytes`），所以宿主热更新配置后立刻生效，不必重建 service。
+        兜底值只在"配置里没有这个键"时使用（用例与嵌入方仍可显式注入）。
+
         ``verbose_diagnostics`` 只影响 **diagnostics**（进 data/日志），
         **不影响 parts**：诊断信息再详细也不许进聊天窗（那里只有猫娘该说的话）。
         """
@@ -1219,6 +1330,7 @@ class CompanionService:
         self._push_fn = push
         self._upload_image = upload_image
         self._store_get = store_get
+        self._store_set = store_set
         self._config_get = config_get or (lambda: {})
         self._cache_dir = Path(cache_dir)
         self._data_dir = Path(data_dir)
@@ -1228,7 +1340,6 @@ class CompanionService:
 
         self._last_notice_key: str | None = None
         self._last_push_key: str | None = None
-        self._last_frame: tuple[bytes, tuple[int, int] | None] | None = None
 
     # ------------------------------------------------------------------
     # 业务入口（7 个，与 __init__.py 的 entry 一一对应）
@@ -1240,9 +1351,10 @@ class CompanionService:
 
           1. 小图 → **内联 image part**（``data`` 直接上行，不给路径）；
           2. 大图 → ``await upload_image(...)``，把**宿主返回的 part 原样**放进 parts；
-          3. upload 不可用/失败 → 落盘 + 在文案里给路径（降级不改主结论）。
+          3. upload 不可用/失败 → 落盘并在文案里说"已存到缓存目录"（**不说绝对路径**）。
 
-        ``save=True`` 只**额外**落一份盘（用户要的是文件），不改变上面的交付路径。
+        ``save=True`` 只**额外**落一份盘（用户要的是文件），并且**只有这种情况**才把路径
+        放进 entry 的 ``data["path"]``（见 :attr:`CaptureOutcome.path_visible`）。
         """
         diagnostics: dict[str, Any] = {"save": bool(save)}
         try:
@@ -1274,15 +1386,26 @@ class CompanionService:
             )
 
         width, height = size
-        too_large = len(data) > self._max_inline_image_bytes
+        # 两条约束取更严的那条（A1865 ①）：
+        #   ① 用户偏好 ``max_inline_image_mb``（现读；``_inline_limit_bytes`` 已夹到 320 KiB）；
+        #   ② 宿主能力：整条信封 ≤ 512 KiB、SDK 再扣 227 B、inline 按 base64 膨胀 ——
+        #      所以再按"**编码后**多长"复核一次（防的是将来有人把常量调大）。
+        too_large = (
+            len(data) > self._inline_limit_bytes()
+            or _inline_wire_size(len(data)) > _HOST_PAYLOAD_BUDGET
+        )
         saved: Path | None = None
         image_parts: list[MessagePart] = []
+        upload_failed = False
 
         if too_large:
+            # 超阈值**一律走 upload**，不再试内联：383.8 KiB ~ 2 MiB 那段窗口里内联必然被
+            # 宿主整条拒收（连同一句话的文字一起丢），而旧实现只在 >2 MiB 时才上传。
             uploaded = await self._try_upload(data)
             if uploaded is not None:
                 image_parts.append(uploaded)
             else:
+                upload_failed = True
                 saved = self._save_bytes(data, "capture")
         else:
             image_parts.append({"type": "image", "data": data, "mime": "image/png"})
@@ -1290,9 +1413,59 @@ class CompanionService:
         if save:
             saved = saved or self._save_bytes(data, "capture")
 
+        delivered = bool(image_parts)
         head = f"博士，画面拿到啦喵～ {width}×{height}"
-        if too_large and saved is not None:
-            head += f"（这张太大，直接塞对话会被丢掉，我先存到 {saved}）"
+        if delivered and too_large:
+            # 走的是宿主的 upload（它会转 JPEG、长边压到 ≤2048），如实说一句，
+            # 别让用户以为聊天窗里那张就是原图。
+            head += "（原图太大，我让宿主压一下再发喵）"
+        elif upload_failed and saved is not None:
+            # 只说"存到缓存目录"，**不给绝对路径**（A1865 ⑧）：这条分支是服务端自己降级
+            # 落盘，用户没要过文件；路径进聊天窗/模型上下文只会带出用户名与目录结构。
+            # 真要路径的用户走 ``save=True``，路径在 ``data["path"]`` 里（不进聊天）。
+            head += "（这张太大，直接塞对话会被丢掉，我先存到缓存目录了喵）"
+
+        if not delivered:
+            # 图**一条通道都没送到**：这条不许算成功。旧实现回 ok=True + pushed=False + 无图，
+            # 用户看到"截好了喵"而聊天窗空白，只会反复重试（A1865 ① 的病灶）。
+            text = (
+                f"图没送到喵（画面是 {width}×{height}，原图 {len(data)} 字节太大塞不进对话，"
+                "上传也没成功），我只能用文字说"
+            )
+            text += "；缓存里存了一份，你可以自己去拿。" if saved is not None else "。"
+            pushed, reason = await self._push(
+                [_text(text)],
+                source="arknights_capture",
+                visibility=("chat",),
+                ai_behavior="respond",
+                priority=4,
+            )
+            diagnostics.update(
+                {"width": width, "height": height, "bytes": len(data),
+                 "pushed": pushed, "reason": reason,
+                 "delivered": False, "upload_failed": upload_failed}
+            )
+            logger.info(
+                "capture undelivered: %dx%d %d bytes pushed=%s",
+                width, height, len(data), pushed,
+            )
+            return CaptureOutcome(
+                ok=False,
+                image=data,
+                width=width,
+                height=height,
+                image_format="png",
+                parts=(_text(text),),
+                pushed=pushed,
+                push_failure_reason=reason,
+                saved_path=saved,
+                too_large_for_inline=too_large,
+                error=None,
+                user_text=text,
+                diagnostics=diagnostics,
+                path_visible=bool(save),
+            )
+
         parts: list[MessagePart] = [_text(head), *image_parts]
 
         pushed, reason = await self._push(
@@ -1305,7 +1478,7 @@ class CompanionService:
 
         diagnostics.update(
             {"width": width, "height": height, "bytes": len(data),
-             "pushed": pushed, "reason": reason}
+             "pushed": pushed, "reason": reason, "delivered": True}
         )
         logger.info(
             "capture ok: %dx%d %d bytes saved=%s pushed=%s",
@@ -1325,6 +1498,7 @@ class CompanionService:
             error=None,
             user_text=head,
             diagnostics=diagnostics,
+            path_visible=bool(save),
         )
 
     async def handle_status(self) -> StatusOutcome:
@@ -1371,55 +1545,41 @@ class CompanionService:
         )
 
     async def handle_analyze_stage(self, *, stage: str = "", concern: str = "") -> StageOutcome:
-        """关卡分析。**显式给了 ``stage`` 时不依赖设备**（纯文本分析即可成功）。
+        """关卡分析。**整条路径都不依赖设备**（纯文本分析）。
 
-        没给 ``stage`` 时会截一张图（只在本函数内部用，**不上行**），
-        但 OCR 结果回收链路本轮**没接**：``ocr_ok=False`` + ``ocr_error_code="ocr.not_wired"``。
-        这里刻意**不假装识别成功**——假装的话，用户会拿到一条基于空文本的"建议"，
+        没给 ``stage`` 时**不再截一张图**：OCR 结果回收链路本轮没接（``maa/`` 里没有
+        识别结果出口），截图只会白跑一次 ADB 往返、再把一张几百 KB 的 PNG 揣在内存里
+        等下次覆盖。所以这里直接给 ``ocr_ok=False`` + ``ocr_error_code="ocr.not_wired"``，
+        并老实说"还没认出是哪一关" —— 假装识别成功会让用户拿到一条基于空文本的"建议"，
         看起来很像真的。
+
+        历史：旧版在这条分支里 ``capture()`` 并写 ``_last_frame``，但 ``_last_frame``
+        全仓无人读，且只 ``except EngineError``（非 EngineError 会越过本层变成入口异常）。
         """
         stage_text = (stage or "").strip()
         diagnostics: dict[str, Any] = {"stage": stage_text, "concern": bool(concern)}
         ocr_ok = False
         ocr_error: str | None = None
         ocr_text = ""     # OCR 结果回收未接（v1），所以这里恒为空；不假装有内容。
-
         if not stage_text:
-            try:
-                png = await self._runtime.capture()
-                self._last_frame = (bytes(png), _png_size(png))
-                diagnostics["frame_bytes"] = len(self._last_frame[0])
-                # TODO_VERIFY: OCR 链路未接（maa/ 里没有 OCR 结果回收）。
-                ocr_error = "ocr.not_wired"
-            except EngineError as exc:
-                ocr_error = exc.code.value
-                diagnostics["capture_error"] = ocr_error
-                parts = self._render_error(exc)
-                visibility, ai_behavior, priority = push_meta(exc)
-                pushed, reason = await self._push(
-                    parts,
-                    source="arknights_analyze_stage",
-                    visibility=visibility,
-                    ai_behavior=ai_behavior,
-                    priority=priority,
-                )
-                diagnostics.update({"pushed": pushed, "reason": reason})
-                return StageOutcome(
-                    ok=False,
-                    stage="",
-                    advice=None,
-                    ocr_ok=False,
-                    ocr_error_code=ocr_error,
-                    parts=tuple(parts),
-                    user_text=self._join_text(parts),
-                    diagnostics=diagnostics,
-                )
+            # 只报事实，不做任何设备动作（这条路径现在零 I/O）。
+            ocr_error = "ocr.not_wired"
 
         ctx = PlayerContext(stage=stage_text, concern=concern or "", ocr_text=ocr_text)
         advice = self._logic.decide(ctx)
-        # 关卡代号只从"用户明确给的"或"OCR 真读到的"来；两者都没有就留空。
-        # **绝不从 advice.summary 里反解** —— 那是把文案当数据结构用。
-        resolved_stage = stage_text or (self._logic.knowledge.extract_stage(ocr_text) or "")
+        # 取**结构化**代号，绝不从 ``advice.summary`` 反解（那是把文案当数据结构用）。
+        # ``AdviceBundle`` 只带 summary / tips / suggested_entry，所以这里复用同一个纯函数
+        # ``KnowledgeBase.analyze_text`` 取它的 ``stage`` 字段 —— 解析路径**只有一条**
+        # （精确 → 带壳归一 → OCR），与刚展示给用户的那个代号必然一致；自己再拼一遍
+        # 等于让"说出去的"和"记下来的"有两个真相（``第1章 1-7`` 会被记成原样）。
+        resolved_stage = self._logic.knowledge.analyze_text(
+            ocr_text, stage=stage_text, concern=concern or ""
+        ).stage
+
+        # 陪玩记忆的**唯一**写点（A1865 ⑤）：只记"最近分析过的关卡"。
+        # 干员/仓库识别本轮没接，那两格缓存就一直是 null —— 不伪造。
+        if resolved_stage:
+            await self._set_store("last_stage", resolved_stage)
 
         lines = [advice.summary, *advice.tips]
         parts = [_text("\n".join(line for line in lines if line))]
@@ -1560,6 +1720,7 @@ class CompanionService:
         """
         steps: list[str] = []
         diagnostics: dict[str, Any] = {"clean": bool(clean)}
+        purge_residue_count = 0
         try:
             if clean:
                 # 显式清盘：只在用户点了"清掉重来"时才走，别在正常重试里顺手删用户文件。
@@ -1567,6 +1728,27 @@ class CompanionService:
                 if purge is not None:
                     await purge()
                     steps.append("purge")
+                    # 清完到底干净没有（A1865 ⑨）：`purge()` 在 Windows 上对**被本进程映射的**
+                    # 核心库删不掉（`PermissionError winerror=5`），而旧实现对此一无所知 ——
+                    # 用户看到"清完了"但磁盘没回来。能力探测（与上面探测 `purge` 同一套写法）：
+                    # 替身/老实现没有 `purge_outcome` 就是 `None`，走原路径。
+                    outcome = getattr(self._runtime, "purge_outcome", None)
+                    # 判据是 `outcome.clean`，**不是** `residue_count`：极端形态下（engine_root
+                    # 被换成单个文件）residue 可能为空但确实没清干净。
+                    if outcome is not None and not bool(getattr(outcome, "clean", True)):
+                        steps.append("purge-partial")
+                        names = tuple(getattr(outcome, "residue", ()) or ())[:8]
+                        count = getattr(outcome, "residue_count", len(names))
+                        purge_residue_count = int(count) if isinstance(count, int) else len(names)
+                        diagnostics["purge_residue"] = {
+                            "count": purge_residue_count,
+                            # 只出**文件名**（runtime 给的本来就是 entry.name），仍过一遍消毒：
+                            # 这个字段会进 data（模型读得到），而"文件名"理论上也可能是用户可控。
+                            "names": [sanitize_maa_text(str(name), limit=96) for name in names],
+                        }
+                        logger.warning(
+                            "purge left %d item(s) behind (mapped by this process?)", purge_residue_count
+                        )
             await self._runtime.bootstrap(force=True)
             steps.append("bootstrap")
         except EngineError as exc:
@@ -1596,6 +1778,12 @@ class CompanionService:
         progress = snapshot.get("download_progress")
         progress_int = progress if isinstance(progress, int) and not isinstance(progress, bool) else None
         text = self._state_line(state, progress_int)
+        if purge_residue_count:
+            # "没清干净"与"不影响重装"必须一起说：只说前半句，用户会以为这次点击白费了。
+            text += (
+                f"（有 {purge_residue_count} 项内核文件被本进程占用，重启宿主后自动释放，"
+                "不影响重装）"
+            )
         parts: list[MessagePart] = [_text(text)]
         # 进度播报节流：同一状态+同一百分比不重复推。
         pushed, reason = await self._push(
@@ -1620,7 +1808,7 @@ class CompanionService:
         self,
         *,
         theme: str = "",
-        current_operators: Sequence[str] = (),
+        current_operators: Sequence[str] | str = (),
         hope: int | None = None,
         layer: int | None = None,
     ) -> AdviceOutcome:
@@ -1629,7 +1817,7 @@ class CompanionService:
         不 push 是刻意的：这是"用户问了我才答"的纯文本，主动推一条建议
         只会在聊天窗里制造噪声（与"状态播报"不同，后者有时效性）。
         """
-        roster = tuple(str(name).strip() for name in (current_operators or ()) if str(name).strip())
+        roster = normalize_operator_names(current_operators)
         advice = self._logic.knowledge.roguelike_advice(
             theme=theme or "",
             roster=roster,
@@ -1646,7 +1834,12 @@ class CompanionService:
         )
 
     async def handle_memory(self) -> MemoryOutcome:
-        """陪玩记忆：读三个缓存键。**读失败一律回落 ``None``**（缓存不值得让入口失败）。"""
+        """陪玩记忆：读三个缓存键。**读失败一律回落 ``None``**（缓存不值得让入口失败）。
+
+        本轮**只有** ``last_stage`` 有写入方（:meth:`handle_analyze_stage` 成功且拿到代号
+        时）；``operators_cache`` / ``depot_cache`` 需要 MAA 的识别结果回收（未接），所以
+        恒为 ``None`` —— 这是事实、不是故障，清单与 README 按同一口径描述（A1865 ⑤）。
+        """
         operators = await self._store_value("operators_cache")
         depot = await self._store_value("depot_cache")
         last_stage = await self._store_value("last_stage")
@@ -1789,6 +1982,9 @@ class CompanionService:
             error=exc,
             user_text=user_text,
             diagnostics=diagnostics,
+            # 失败路径上的落盘只可能是"存原始字节给开发者核对"（capture.format_unexpected），
+            # 那条文案由 render_error 的 saved_path 字段负责，**不进 data**。
+            path_visible=False,
         )
 
     def _push_sync(
@@ -1916,11 +2112,38 @@ class CompanionService:
         if isinstance(device, Mapping):
             safe["device"] = _safe_device(device)
 
+        # 装载是否还在飞（A1865 ⑩ M3）：纯 bool，无路径无自由文本，直接放行。
+        # `state=unpacked` + `load_inflight=true` 读作"正在装，别催"；false 才是"装完了/装不动了"。
+        # 没有这一位的话，"超时放弃等待但线程还在跑"在 data 上与"真的失败了"无法区分。
+        if "load_inflight" in raw:
+            safe["load_inflight"] = bool(raw.get("load_inflight"))
+
+        # 上一次 purge 的实际结果（A1865 ⑨）：residue 只出**文件名**，其余是标量。
+        purge = raw.get("purge")
+        if isinstance(purge, Mapping):
+            safe["purge"] = _safe_purge(purge)
+
         error = raw.get("error")
         if isinstance(error, Mapping):
             cleaned = _safe_error(error)
             if cleaned:
                 safe["error"] = cleaned
+
+        # 诊断模式（``verbose_diagnostics``）**现读**生效：只加"键名"这类无值字段。
+        # 为什么只给键名不给值：``instance_options`` 的值是用户配置的原文（可能含绝对
+        # 路径），而本方法出口的纪律是"除 engine_root 外不含路径"。键名过一遍消毒，
+        # 是因为键名同样是外部输入（写个 ``C:\\Users\\me`` 当键名并非不可能）。
+        if self._verbose_now:
+            options = raw.get("instance_options")
+            if isinstance(options, Mapping):
+                option_keys: dict[str, list[str]] = {}
+                for group in ("requested", "applied", "rejected"):
+                    values = options.get(group)
+                    if isinstance(values, Mapping):
+                        option_keys[group] = sorted(
+                            sanitize_maa_text(str(name), limit=32) for name in values
+                        )
+                safe["instance_option_keys"] = option_keys
 
         if include_engine_root:
             safe["engine_root"] = str(self._engine_root)
@@ -1982,6 +2205,49 @@ class CompanionService:
             return {}
         return config if isinstance(config, Mapping) else {}
 
+    @property
+    def _verbose_now(self) -> bool:
+        """``verbose_diagnostics`` 的**现读**版本（配置热更新后立刻生效）。
+
+        配置里没有这个键、或值不是 bool 时回落到构造期注入值 —— 用例与嵌入方仍可用
+        构造参数控制，而宿主侧的配置永远优先。
+        """
+        raw = self._config().get("verbose_diagnostics")
+        return raw if isinstance(raw, bool) else self._verbose
+
+    def _inline_limit_bytes(self) -> int:
+        """内联预算（字节）= ``min(用户配置, 宿主能力上限)``。配置**现读**，构造值兜底。
+
+        两条约束缺一不可（A1865 ①）：
+
+          * 用户偏好 ``max_inline_image_mb``（热更新后立刻生效）；
+          * **宿主能力** ``_UPLOAD_HARD_CAP_BYTES``（320 KiB 原图）：超过它内联必然被整条拒收，
+            所以这个旋钮调到 2 MB 也不该让插件去撞墙 —— 这里是 ``min``，不是"配置说了算"。
+
+        为什么不干脆删掉配置键：它表达的是"我愿意让你把多大的图直接塞进对话"，
+        在宿主上限以下仍然有意义（越小越省 token）。
+        """
+        return min(self._configured_inline_bytes(), _UPLOAD_HARD_CAP_BYTES)
+
+    def _configured_inline_bytes(self) -> int:
+        """配置里的内联阈值（**未**夹宿主上限）；坏值回落构造期值。
+
+        与 :attr:`_verbose_now` 同一条纪律：配置优先、构造参数兜底。为什么不再用
+        ``__init__`` 里算好的那份字节数：那样宿主改了配置之后这个键永远不生效（A1865 ③）。
+        """
+        raw = self._config().get("max_inline_image_mb")
+        if raw is None:
+            return self._max_inline_image_bytes
+        try:
+            megabytes = float(raw)
+        except (TypeError, ValueError):
+            logger.warning("max_inline_image_mb=%r 不是数字，回落构造期值", raw)
+            return self._max_inline_image_bytes
+        if megabytes <= 0:
+            logger.warning("max_inline_image_mb=%r 非正，回落构造期值", raw)
+            return self._max_inline_image_bytes
+        return int(megabytes * 1024 * 1024)
+
     @staticmethod
     def _connect_kwargs(
         *,
@@ -2016,7 +2282,11 @@ class CompanionService:
         if upload is None:
             return None
         try:
-            part = await upload(png, "image/png")
+            # `mime` 是**关键字**参数：真宿主签名是
+            # `images.upload(data, *, mime=None, timeout=3.0)`（`sdk/shared/core/images.py`），
+            # 位置传参会 TypeError，而它会被下面的 `except Exception` 吞成"上传失败"——
+            # 表现是"宿主明明能上传，插件却总走落盘降级"。值也会被宿主忽略（它自己编 JPEG）。
+            part = await upload(png, mime="image/png")
         except Exception:  # noqa: BLE001 - 上传失败不是业务失败
             logger.warning("images.upload failed; falling back to disk", exc_info=True)
             return None
@@ -2062,6 +2332,20 @@ class CompanionService:
         except Exception:  # noqa: BLE001 - 缓存读失败回落 None
             logger.warning("store_get(%s) failed", key, exc_info=True)
             return None
+
+    async def _set_store(self, key: str, value: Any) -> None:
+        """写一格缓存。**写失败只是"记不住"，绝不让入口失败**（与 :meth:`_store_value` 对称）。
+
+        只有 ``last_stage`` 走这条路径；``operators_cache`` / ``depot_cache`` 需要 MAA 的
+        识别结果回收，本轮没接 —— 所以那两个键永远是 null，这是事实而不是故障。
+        """
+        setter = self._store_set
+        if setter is None:
+            return
+        try:
+            await setter(key, value)
+        except Exception:  # noqa: BLE001 - 记忆写失败不该连坐这次的关卡分析
+            logger.warning("store_set(%s) failed", key, exc_info=True)
 
 
 _SAFE_CONTEXT_KEYS: Final[frozenset[str]] = frozenset({
@@ -2137,6 +2421,31 @@ def _fold_scalar(value: Any) -> Any:
     if isinstance(inner, int) and not isinstance(inner, bool):
         return inner
     return _DROP
+
+
+def _safe_purge(value: Mapping[str, Any]) -> dict[str, Any]:
+    """``status_snapshot()['purge']`` → 进 ``data`` 的形态（A1865 ⑨）。
+
+    ``residue`` 是"没删掉的顶层条目名"，runtime 侧给的本来就是 ``entry.name``（不是绝对
+    路径）；这里仍过一遍 :func:`sanitize_maa_text` —— 文件名同样是外部输入（用户手动放置
+    引擎时目录里有什么由他决定），而这几个字符串会进 ``data``（模型读得到）。
+
+    判"清干净没有"用 ``clean``（runtime 算好的），**不要**在下游拿 ``residue_count == 0``
+    自己再推一遍：两个真源迟早分叉。
+    """
+    out: dict[str, Any] = {
+        "root_removed": bool(value.get("root_removed")),
+        "archive_removed": bool(value.get("archive_removed")),
+        "clean": bool(value.get("clean")),
+    }
+    count = value.get("residue_count")
+    if isinstance(count, int) and not isinstance(count, bool):
+        out["residue_count"] = count
+    names = value.get("residue")
+    if isinstance(names, (list, tuple)):
+        picked = [sanitize_maa_text(str(name), limit=96) for name in names[:8]]
+        out["residue"] = [name for name in picked if name]
+    return out
 
 
 def _safe_device(device: Mapping[str, Any]) -> dict[str, Any]:

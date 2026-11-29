@@ -383,7 +383,11 @@ class MaaAdapter:
           4. 等 ``AsyncCallInfo{what:"Connect", async_call_id==id}``：
              ``details.ret is True`` → 连接成功（**终态判据**）；
              ``details.ret is False`` → ``AdbDisconnected(why=<error>)``；
-          5. 超 ``connect_timeout`` 未见 AsyncCallInfo → ``AdbConnectTimeout``；
+          5. 超 ``connect_timeout`` 未见 AsyncCallInfo → **复查一次**：
+             ``ConnectionInfo{Connected}`` 到过（``link_state is CONNECTED``）**且**
+             ``AsstConnected`` 为真 → 视为已连上（``reason`` 留痕、分辨率可能
+             ``UNKNOWN``）；否则 ``AdbConnectTimeout``。为什么要有这一步：超时把 slot
+             摘掉之后，迟到的回执按 ``dropped_late`` 丢弃，没有第二次机会纠正判断；
           6. 成功后再在 ``resolution_grace`` 内等分辨率事件，结果填进 ``DeviceProfile``：
              ``ResolutionGot`` → ``KNOWN``；``ResolutionError`` → ``FAILED``；
              两个都没来 → ``UNKNOWN``。**三种都不是连接失败**，绝不因此 raise。
@@ -414,12 +418,55 @@ class MaaAdapter:
             raise self._fault(self._translate(exc, call_id=0)) from exc
 
         slot = self._register(call_id, "Connect", self._connect_timeout)
-        details = await self._await_call(
-            slot,
-            on_timeout=lambda: AdbConnectTimeout(
-                address=text, timeout_s=self._connect_timeout, adb_path=adb_path
-            ),
-        )
+        try:
+            details = await self._await_call(
+                slot,
+                on_timeout=lambda: AdbConnectTimeout(
+                    address=text, timeout_s=self._connect_timeout, adb_path=adb_path
+                ),
+            )
+        except AdbConnectTimeout:
+            # 超时**不等于没连上**。`AsyncCallInfo(Connect)` 只是"回执"，MaaCore 的
+            # connect 线程（adb server 冷启动 / 首次握手）可能已经把 controller 建好了，
+            # 只是这条回执晚到。而 `_await_call` 超时会把 slot 摘掉（`abandoned=True`），
+            # 迟到的回执按 `dropped_late` 丢弃 —— 也就是说**事后没有任何事件能纠正我们**，
+            # 唯一能问的是 `AsstConnected` 这个不依赖回调的探针（同 `is_healthy`，
+            # 见其 docstring：`Assistant::connected()`，权威且同步）。
+            #
+            # **两个证据都要**（不是只信探针）：
+            #   * `AsstConnected` 为真 ⇒ controller 已建好；
+            #   * `ConnectionInfo{what:"Connected"}` 到过（`link_state is CONNECTED`）
+            #     ⇒ 这条通知是**本次会话**发的（`_reset_session()` 每次 Connect 都把它
+            #     清回 UNKNOWN，所以上一轮连过也不会留下假的 CONNECTED）。
+            # 只凭探针会误判：`AsstConnected` 是**同步状态**，无法区分"这次刚连上"与
+            # "controller 早就在、这次 Connect 其实失败了"；把一条链路通知拉进判据，
+            # 假阳性面就没了。反过来，两条都齐了还不认，就变成"宁可让用户手点重连"，
+            # 那是本方法要消除的体验。
+            #
+            # 为什么不干脆把超时加到 30s：那会把"端口填错"这种最常见失败也变成半分钟
+            # 黑屏，而它救不了"回执晚但 controller 已好"以外的任何情况。
+            if self._link is not LinkState.CONNECTED or not self.is_healthy():
+                raise
+            logger.warning(
+                "AsyncCallInfo(Connect) timed out after %.1fs but the link is CONNECTED "
+                "and AsstConnected is true; treating as connected "
+                "(resolution may stay unknown)",
+                self._connect_timeout,
+            )
+            # 超时已经被 `on_timeout` 里的 `_fault()` 记进 last_error。既然连上了，
+            # 这条记录就是错的：留着它会出现 "state=ready + error_code=adb_connect_timeout"
+            # 的自相矛盾快照（status 的 error 字段来自 runtime，adapter 的这条是诊断面）。
+            self._last_error = None
+            resolution = await self._await_resolution(self._resolution_grace)
+            return DeviceProfile(
+                connected=True,
+                uuid=self._uuid,
+                resolution=resolution,
+                # `reason` 只对失败有意义，这里用它留痕"这次是复查救回来的"，
+                # 绝不把 `AsstConnected` 当成 `ret=True` 那种"连上且首次截图成功"。
+                reason="connected but AsyncCallInfo(Connect) timed out",
+                call_id=call_id,
+            )
 
         if details.get("ret") is not True:
             why = self._failure_reason(details)

@@ -60,8 +60,8 @@
 ```
 neko-plugin/                                  # ← 仓库根 = 插件内容（默认目录名 ≠ plugin_id）
 ├── plugin.toml                               # 插件清单
-├── config.example.toml                       # 配置模板（[arknights] 六键，随插件一起分发）
-├── __init__.py                               # 宿主接线层：7 个入口纯路由 + 2 个 lifecycle 钩子
+├── config.example.toml                       # 配置模板（[arknights] 七键，随插件一起分发）
+├── __init__.py                               # 宿主接线层：7 个入口纯路由 + 3 个 lifecycle 钩子
 ├── maa/                                      # 引擎侧（纯标准库，可脱离宿主单测）
 │   ├── errors.py                             # 稳定错误码 + 异常族 + 脱敏渲染
 │   ├── wrapper.py                            # 纯 ctypes 绑定（不含业务判断）
@@ -210,7 +210,7 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 
 ## ADB 配置
 
-配置只有六个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
+配置只有七个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
 
 ```toml
 [arknights]
@@ -218,7 +218,8 @@ adb_address = ""              # 模拟器地址，如 "127.0.0.1:5555"
 adb_path = ""                 # adb 可执行文件；留空用 MAA 内置的 adb
 adb_connect_config = "General"  # 连接配置名：General / MuMuEmulator12 / LDPlayer / …
 adb_connect_extras = ""       # 连接配置的额外参数，见下面 MuMu12 的例子
-verbose_diagnostics = false    # true 时入口 data 里带更多结构化字段
+verbose_diagnostics = false    # true 时 status 的 data 里多一组 instance_option_keys（只有选项名）
+use_env_proxy = true          # 是否沿用系统的 HTTP(S)_PROXY / ALL_PROXY（下载引擎用；ADB 不受影响）
 max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传、失败降级落盘
 ```
 
@@ -258,22 +259,34 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 `resource.load_rejected` / `instance.create_failed` 这三条资源族失败的文案里会直接写明
 "只支持国服官服"。外服/渠道服的客户端资源与官服不是同一套，在资源加载这一关一定过不去。
 
+**改配置什么时候生效？** 取决于你从哪儿改：
+
+| 改法 | 生效时机 | 说明 |
+|---|---|---|
+| 插件设置页的配置项 | **立即**（无需重载） | 宿主发 `CONFIG_UPDATE` → 插件 `config_change` 钩子重读配置；`adb_*` 与两个派生项（`verbose_diagnostics` / `max_inline_image_mb`）都是**现读**的，下一次入口调用就用新值 |
+| 直接编辑 `plugin.toml` | **需要重载插件**（重载会重启插件进程） | 手动改文件不会触发 `config_change`，`startup` 只在进程启动时读一次 |
+
+一个边角：宿主当前的"永久保存"模式还没实现（会返回 `permanent_not_implemented`），
+所以设置页的改动只保证**当前进程内**生效；重启进程后以 `plugin.toml` 为准。
+
 ## 7 个入口
 
 | 入口 ID | 功能 | 超时预算 | 说明 |
 |---|---|---|---|
-| `arknights_capture` | 截图 | 30 s | 小图内联进聊天窗，大图先上传；`save=true` 另存一份到缓存目录并返回路径 |
-| `arknights_status` | 引擎状态 | SDK 默认 | 七态 / 下载进度 / 设备连接 / 最近故障码。**恒成功**——查状态本身不会失败 |
-| `arknights_analyze_stage` | 关卡分析 | 60 s | 给了 `stage`（如 `1-7`）就是纯文本分析，不依赖设备；不给则尝试看画面（本轮未接线，会如实说明） |
+| `arknights_capture` | 截图 | 30 s | 小图内联进聊天窗，大图先上传；上传不可用时落盘并只说"已存到缓存目录"。`save=true` 另存一份，**此时才**在 `data.path` 里给绝对路径（不进聊天窗） |
+| `arknights_status` | 引擎状态 | SDK 默认 | 七态 / 下载进度 / 设备连接 / 最近故障码。**恒成功**——查状态本身不会失败。同时注册了 `llm_tool`，模型可直接查进度 |
+| `arknights_analyze_stage` | 关卡分析 | 60 s | 给了 `stage`（如 `1-7` / `第1章 1-7` / `CE-5`）就做纯文本分析，不依赖设备；**不给不会截图**（OCR 未接线），只回通用建议 + `ocr_error_code="ocr.not_wired"` |
 | `arknights_roguelike_advice` | 肉鸽建议 | 30 s | 集成战略的启发式建议，最多三条。**纯静态知识，不联网、不读设备** |
-| `arknights_memory` | 陪玩记忆 | SDK 默认 | 汇总已缓存的干员 / 仓库 / 最近关卡；读失败一律回落 `null`，不报错 |
+| `arknights_memory` | 陪玩记忆 | SDK 默认 | 只汇总**最近分析过的关卡**（`last_stage`）；干员 / 仓库识别本轮未接，那两个字段恒为 `null`。读失败一律回落 `null`，不报错 |
 | `arknights_reconnect` | 重新连接 | 45 s | 按 `adb_address` + `adb_connect_config` 重连；地址为空会明确说"没去连"，绝不回落 5555。**永远真重连**（`force=True`，不复用旧会话）—— 设备"假活"时点它才有意义；幂等短路只发生在启动期那次连接 |
 | `arknights_engine_repair` | 修复引擎 | 280 s | 重试 / 强制重下 / 卡住时恢复；`clean=true` 先 `purge()` 清盘再下 |
 
 宿主对单个入口的上限是 300 s，所以最贵的修复入口取 280 s 留余量。
 入口既可以在插件详情「入口点」手动触发，也可以由宿主 Agent 按需调用
-（`arknights_capture` / `arknights_analyze_stage` / `arknights_roguelike_advice`
-同时注册了 `llm_tool`，可由模型直接调用）。
+（`arknights_capture` / `arknights_status` / `arknights_analyze_stage` /
+`arknights_roguelike_advice` 同时注册了 `llm_tool`，可由模型直接调用。
+`arknights_reconnect` / `arknights_engine_repair` **故意不注册**：那两条会赋予模型
+"强制断链"和"重下 295 MB"的权限，与只读陪玩的边界冲突）。
 
 ## 引擎七态
 
@@ -295,10 +308,13 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 ## 常见问题
 
 **Q1：首次启动后一直显示 `downloading`，进度不动。**
-检查到 `github.com` 的网络。**插件默认忽略 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量**
-（`use_env_proxy` 默认 `False`，构造 opener 时挂空 `ProxyHandler`），只走直连。
-**这个开关目前没有暴露成配置键**——也就是说，必须经过代理的网络环境下下载会失败或卡住，
-现阶段只能按 Q2 手动放置引擎。
+先检查到 `github.com` 的网络。插件**默认沿用**系统的 `HTTPS_PROXY` / `HTTP_PROXY` /
+`ALL_PROXY`（`use_env_proxy = true`）—— 国内网络下没有代理基本拉不到 Release；
+设成 `false` 才会显式挂空 `ProxyHandler` 只走直连。
+
+> 这个开关走"能力探测"：只有当 runtime 的构造签名支持 `use_env_proxy` 时才会下发
+> （旧版 runtime 上这个键不生效、行为等于直连），插件不会因此启动失败。
+> 连代理也救不了时，按 Q2 手动放置引擎。
 
 **Q2：我想手动放置引擎（或下载一直失败）。**
 
@@ -342,19 +358,26 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
   不写系统临时目录、不写源码目录。
 - `arknights_capture(save=true)` 的另存副本写到 `cache_path("maa")`，可随时整体清理。
 - 记忆只有三个键值：`operators_cache` / `depot_cache` / `last_stage`，由宿主 `store` 持久化
-  （`plugin.toml` 里 `[plugin.store] enabled = true` 已开启）。读写失败一律回落 `None`，
-  不影响入口成败。
+  （`plugin.toml` 里 `[plugin.store] enabled = true` 已开启）。**本轮只有 `last_stage` 有
+  写入方**（关卡分析成功时），另外两个要等干员 / 仓库识别接上，现在恒为 `null`。
+  读写失败一律回落 `None`，不影响入口成败。
 - 仓库里**不含**任何引擎二进制或 `resource/`（见 `.gitignore`）；`data/` / `cache/` /
   `resource/` / `*.zip` / `*.dll` 全部不入库。
 
 ### 权限需求
 
-插件需要三类本地能力：用 `ctypes` 从数据目录加载 `MaaCore.dll`（及其随包依赖）、
-用 `urllib` 访问 `github.com` / `objects.githubusercontent.com` /
-`release-assets.githubusercontent.com` 拉取官方 Release、以及读写宿主的
-`data_path("maa")` 与 `cache_path("maa")`。
-它不需要管理员权限，不写系统目录、不写源码目录、不注册服务、不监听端口。
-当前宿主对插件权限只做审计观察、不做拦截，未来可能收紧；届时这一节会同步更新。
+如实列四类真实能力（就这四类，**不只写"需要网络"这种笼统说法**）：
+
+1. **外网下载引擎**：用 `urllib` 访问 `github.com` / `objects.githubusercontent.com` /
+   `release-assets.githubusercontent.com` 拉 MAA 官方 Release（约 295 MB），默认沿用系统代理；
+2. **`ctypes` 加载 DLL**：从 `data_path("maa")` 加载 `MaaCore.dll` 及其随包依赖；
+3. **写插件数据目录**：`data_path("maa")`（引擎本体、MAA 日志）与 `cache_path("maa")`
+   （截图另存 / 校验归档），不写系统目录、不写源码目录；
+4. **读用户配置**：`config.dump()` 读 `[arknights]` 段里的 7 个白名单键（不整包透传）。
+
+它不需要管理员权限、不注册服务、不监听端口。
+**清单里不写 `[permissions.require.*]`**：宿主当前没有这套权限词表，写了只是"安全剧场"
+——真正能约束行为的只有代码本身（本仓的判据是"接口签名里不出现 URL/路径参数"这类结构约束）。
 
 ## 已知限制
 
@@ -365,8 +388,9 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
   （`resource.missing` / `resource.load_rejected` / `instance.create_failed`），
   那三条文案里会直接写明范围。本版不做多资源分发（体积翻倍，且国服还没在真机上验过）。
 - **OCR 链路未接线。** `arknights_analyze_stage` 在不给 `stage` 时会返回
-  `ocr_ok=false` + `ocr_error_code="ocr.not_wired"`，**不会假装识别成功**。
-  想分析关卡请显式传 `stage`——这条路径是纯静态知识，不依赖设备。
+  `ocr_ok=false` + `ocr_error_code="ocr.not_wired"`，**不会假装识别成功**，也**不会截图**
+  （截了也没有识别出口，只是白跑一次 ADB 往返）。想分析关卡请显式传 `stage`
+  ——这条路径是纯静态知识，不依赖设备。
 - **只有 `windows-x64` 走自动安装。** `KNOWN_RELEASES` 里目前只 pin 了这一个平台；
   Linux / macOS 会落到 `engine.platform_unsupported`，只能按 Q2 手动放置
   （语义是"没有自动安装通道"，不是"这机器绝对跑不了"）。

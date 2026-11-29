@@ -41,8 +41,8 @@
 
 | 文件 | 能做 | **绝对不能做** | 允许 import |
 |---|---|---|---|
-| `plugin.toml` | 声明 `id`/`entry`/`version`/`description`/`keywords`；开 `[plugin.store]` 与 `[plugin.database]`；声明 `[plugin_runtime].timeout`；提供 `[arknights]` 业务配置默认值 | 不得写死本机绝对路径；不得省略 `description`/`short_description`/`keywords`（缺失会让 Agent 无法路由，见市场惯用法） | — |
-| `__init__.py` | ① 读配置 → ② 组装 `runtime`/`adapter`/`service` → ③ 每个 entry **一行**转调 `service.handle_*` → ④ 把 `Outcome` 映射成 `Ok`/`Err`；⑤ 两个 lifecycle 钩子只做"构造 / 销毁 + 记录状态"，**永不抛错** | 不得写任何 `if` 分支判断故障原因；不得拼文案；不得直接调 `wrapper`；不得在 `on_startup` 里调 `ctx.images.upload`（SDK 明确禁止，见 §5.3）；不得持有业务状态（状态属于 `runtime`） | `plugin.sdk.plugin`、`companion.*`、`maa.*`、`pathlib`、`logging` |
+| `plugin.toml` | 声明 `id`/`entry`/`version`/`description`/`keywords`；开 `[plugin.store]`；`[plugin.database]` 置 false（本轮不用 `self.db`，宿主 `resolve_db_config` 读这个键）；声明 `[plugin_runtime].timeout`；提供 `[arknights]` 业务配置默认值 | 不得写死本机绝对路径；不得省略 `description`/`short_description`/`keywords`（缺失会让 Agent 无法路由，见市场惯用法） | — |
+| `__init__.py` | ① 读配置 → ② 组装 `runtime`/`adapter`/`service` → ③ 每个 entry **一行**转调 `service.handle_*` → ④ 把 `Outcome` 映射成 `Ok`/`Err`；⑤ 三个 lifecycle 钩子只做"构造 / 销毁 / 配置热更新 + 记录状态"，**永不抛错** | 不得写任何 `if` 分支判断故障原因；不得拼文案；不得直接调 `wrapper`；不得在 `on_startup` 里调 `ctx.images.upload`（SDK 明确禁止，见 §5.3）；不得持有业务状态（状态属于 `runtime`） | `plugin.sdk.plugin`、`companion.*`、`maa.*`、`asyncio`、`pathlib`、`logging` |
 | `maa/provision.py` | **供应链安全关键路径**：`KNOWN_RELEASES` 常量表（版本/资产名/sha256/字节数/platform）、`verify_sha256()`（流式 + 常数时间比较）、`safe_extract()`（zip slip / symlink / zip bomb / 体积上限）、`atomic_download()`（`.part` → 校验 → `os.replace`） | **不得在运行时获取期望哈希**（不得调 GitHub API 拿 digest）；不得允许配置/环境变量覆盖哈希；不得使用 `ZipFile.extractall()`；不得 `subprocess` 启动包内 `MAA.exe`；不得把解压目录加进 `PATH` 或 `os.chdir()` 进去 | 纯标准库（`hashlib`、`hmac`、`os`、`stat`、`zipfile`、`urllib`、`pathlib`、`shutil`、`time`）——**不 import 任何 Neko/包内模块** |
 | `maa/runtime.py` | 引擎**生命周期编排**：从 `KNOWN_RELEASES` 选 spec → 调 `provision` 三函数 → 布局解析（`RuntimeLayout`）→ 写安装标记 → dlopen → `AsstSetUserDir`/`AsstLoadResource` → 建/销实例 → 状态机推进 → `health()` 快照 | 不得解析回调 JSON（那是 adapter 的活）；不得决定"用户该看到什么"；不得直接读宿主 `store`/`db`；不得有第二处 `resource` 路径推导（唯一推导入口 `RuntimeLayout`）；**不得自己实现哈希/解压**（必须在 `provision` 里） | 标准库、`maa.wrapper`、`maa.provision`、`maa.errors` |
 | `maa/errors.py` | `ErrorCode` 枚举 + `EngineError` 及全部子类（§2） | 不得 import 包内任何其它模块（必须保持零依赖，否则环）；不得含用户可见文案 | 标准库（`enum`、`pathlib`、`typing`、`collections.abc`） |
@@ -1627,8 +1627,10 @@ PushFn = Callable[..., Mapping[str, Any]]
   **不要** ``await``——对 dict 用 await 会立刻 TypeError。
 * 返回：**字典**（不是 ``Ok``/``Err``，不是带属性的对象）。权威判据是 ``result["submitted"]``；
   被拒时还有兼容旧调用方的 ``result["ok"] is False``，以及稳定 ``reason``。
-* 拒绝原因只有三个稳定值：``backpressure`` / ``transport_error`` / ``transport_unavailable``，
-  且**不含消息正文**。所以只能按码处置，不能按文本猜。
+* 拒绝原因有四个稳定值：``backpressure`` / ``transport_error`` / ``transport_unavailable`` /
+  ``payload_too_large``，且**不含消息正文**。所以只能按码处置，不能按文本猜。
+  ``payload_too_large`` 是 **SDK 本地**产生的（``sdk/shared/core/types.py`` 的 ``Literal``，
+  发送前就判掉），与宿主自己的 ``payload_too_big``（只写日志、不回插件）不是一回事。
 * ``submitted=True`` 只表示"SDK 的本地提交路径已接收"，**不**表示宿主已消费/模型已生成/已播放。
 """
 
@@ -1656,7 +1658,7 @@ class CaptureOutcome:
     image_format: str
     parts: list[MessagePart]          # 已组好的、可直接 push_message 的片段
     pushed: bool                       # push_message 的 submitted
-    push_failure_reason: str | None    # backpressure / transport_error / transport_unavailable
+    push_failure_reason: str | None    # backpressure / transport_error / transport_unavailable / payload_too_large
     saved_path: Path | None
     too_large_for_inline: bool
     error: EngineError | None
@@ -1746,8 +1748,9 @@ class CompanionService:
         dedupe_key: str | None = None,
     ) -> tuple[bool, str | None]: ...
     """包一层 ``push``：捕获异常、读 ``submitted``、把 ``reason`` 规范化。
-    ``[FACT]`` 拒绝原因是稳定的 ``backpressure`` / ``transport_error`` /
-    ``transport_unavailable``，且**不含正文**，所以只能按码处置、不能按文本猜。
+    ``[FACT]`` 拒绝原因有四个稳定值：``backpressure`` / ``transport_error`` /
+    ``transport_unavailable`` / ``payload_too_large``，且**不含正文**，所以只能按码处置、
+    不能按文本猜。
     ``submitted=False`` 时：**不重试**（市场惯用法：重试与去重是插件策略，但同一轮里重试
     只会放大 backpressure），只记日志 + 把原因回传给 Outcome。"""
     @staticmethod
@@ -1827,7 +1830,7 @@ TDD 侧的建议是"service 里放一个 `EngineFault` 枚举 + `_COPY`"——�
 | 异常 | 用户可见文案要点（猫娘语气） | 排查方向（同一句里给"现在就做"） | visibility | ai_behavior | priority |
 |---|---|---|---|---|---|
 | `EngineDownloadFailed` | 分档：`CANCELLED` → "已暂停喵，随时可以接着下"（**不是故障**，见补充规则）；`NO_SPACE` → "磁盘放不下喵（要差不多 1.5 GB）"；其余 → "下载引擎包失败了喵…（这个包约 295MB，断在中途就会重来）" | 检查网络/代理；重试一次；说明是**一次性大文件**，不是几十兆 | `["chat"]` | `read` | 3（`cancelled` 为 2） |
-| `EngineHashMismatch` | "下载下来的包不对劲（校验值对不上），我给扔了喵" | 换镜像源再下一次；别用被改过的包 | `["chat"]` | `read` | 4 |
+| `EngineHashMismatch` | "下载下来的包不对劲（校验值对不上），我给扔了喵" | "我只能从官方 Release 重下喵——**换镜像源这个功能没有**（provision 只认官方 Release + https 白名单，没有第二个源可选）；还不行就是包被改过，报给维护者" | `["chat"]` | `read` | 4 |
 | `EngineUnpackFailed` | 分三组：`NO_SPACE` → "磁盘空间不够喵（还需要约 {need_mb} MB；测不到就只说'磁盘空间不够喵'，**不编数字**）"；`WRITE_ERROR` → "写不进去喵（目录可能没有写权限）"；其余四档（`BAD_ARCHIVE`/`UNSAFE_MEMBER`/`LIMIT_EXCEEDED`/`SIZE_DRIFT`）→ "包装不上喵（里面有东西被我拦下了）" | `NO_SPACE`：给目标目录 + 让用户清空间，**一个字都不提重下**；`WRITE_ERROR`：给目标目录 + 看权限/只读盘；其余：给 `member` 字段，换官方 Release 包重下 | `["chat"]` | `read` | 3（`unsafe_member`/`limit_exceeded`/`size_drift` 为 5） |
 | `EngineLayoutInvalid` | "解开了，但里面缺东西喵" | 明确说出缺哪个（`missing` 字段）；换官方 Release 包 | `["chat"]` | `read` | 4 |
 | `PlatformUnsupported` | "自动安装这个引擎，目前只有 Windows x64 能一条龙搞定喵" | "把 MAA Release 解压后整个放进 `{engine_root}`（这里填**真实**的 `data_path("maa")` 路径），再调 `arknights_engine_repair`。macOS / Linux 本轮只走这条路" | `["chat"]` | `read` | 5 |
@@ -1838,9 +1841,9 @@ TDD 侧的建议是"service 里放一个 `EngineFault` 枚举 + `_COPY`"——�
 | `AdbAddressMissing` | "还没告诉我模拟器地址喵，所以我**根本没去连**" | 填 `adb_address`，格式 `host:port`；**不背具体端口号**（各家模拟器、同一家不同版本都不一样，写死一个数字就会变成"照抄了还是连不上"），改成"在模拟器的 ADB/连接设置里看那一行 `host:port`，原样填进来" | `["chat"]` | `respond` | 3 |
 | `AdbConnectTimeout` | "连了 {timeout} 秒没反应喵" | 让用户先跑 `adb connect {address}` 确认 | `["chat"]` | `respond` | 4 |
 | `AdbDisconnected` | "ADB 掉线了喵" | 带上 `address`（我们自己的配置值）；**MAA 原话 `why` 只进 `diagnostics`，不进主句**（K8：它是上游可控文本）。若确实要给用户看，走 `sanitize_maa_text(why)`（字符白名单 + 截断 120 字）并作为**引用数据**单独呈现，不拼进系统提示词 | `["chat"]` + `["hud"]`（用户在游戏中时 HUD 更有效）| `respond` | 5 |
-| `CaptureTimeout` | "截图卡住了喵，这次没拿到画面" | "先重连；还不行把 `arknights_engine_status` 的 stage 发我"（**不写归因**：超时原因未实测） | `["chat"]` | `read` | 4 |
+| `CaptureTimeout` | "截图卡住了喵，这次没拿到画面" | "先重连；还不行把 `arknights_status` 的 **state** 发我"（**不写归因**：超时原因未实测；status 的 data 里只有 `state`/`error`，没有 `stage`） | `["chat"]` | `read` | 4 |
 | `CaptureFailed` | "这次没截到喵，可以再试一次" | "直接重试一次；**不要**让用户去查模拟器/ADB"（本码=链路活着、图没出来，`MaaCallError.NULL_SIZE` 也走这里；旧实现把它报成"ADB 掉线"，用户白跑一趟）。连续两次失败再走重连 | `["chat"]` | `read` | 3 |
-| `CaptureEmpty` | "这次没拿到画面喵（引擎说手里是空的）" | "先重连；还不行把 `arknights_engine_status` 的 stage 发我"。**G3 未实测前不写归因**（§3.2.4 标的是 `[INFERENCE]`），机器字段里只许带 `hint_cause="unknown"` | `["chat"]` | `read` | 4 |
+| `CaptureEmpty` | "这次没拿到画面喵（引擎说手里是空的）" | "先重连；还不行把 `arknights_status` 的 **state** 发我"。**G3 未实测前不写归因**（§3.2.4 标的是 `[INFERENCE]`），机器字段里只许带 `hint_cause="unknown"` | `["chat"]` | `read` | 4 |
 | `CaptureFormatUnexpected` | "拿到的图不是正常 PNG，可能是引擎版本不对喵" | **原始字节已落盘**并给出路径；请用户把路径发开发者 | `["chat"]` | `read` | 5 |
 | `EngineNotReady` | "引擎还在 {state} 阶段，这一步做不了喵" | 状态机阶段 → 对应上表任一档的自救动作 | `["chat"]` | `read` | 3 |
 | `TaskNotAllowed` | "这个我不能做喵（只帮看，不代打）" | 无（安全边界，不是故障） | `["chat"]` | `respond` | 6 |
@@ -2125,8 +2128,15 @@ sequenceDiagram
 
 ### 5.1 硬约束
 
-`__init__.py` 只允许做五件事：① `@neko_plugin` 类声明与 `__init__` 里存引用；② 两个 lifecycle 钩子（构造 / 销毁，**永不抛错**）；③ 每个 entry 一行转调 service；④ `Outcome → Ok/Err` 的固定映射（一个 `_reply()` 辅助）；⑤ 配置读取。
+`__init__.py` 只允许做五件事：① `@neko_plugin` 类声明与 `__init__` 里存引用；② 三个 lifecycle 钩子（构造 / 销毁 / **配置热更新**，**永不抛错**——`config_change` 抛错会被宿主回滚配置，见 `plugin/core/host.py:764-770`）；③ 每个 entry 一行转调 service；④ `Outcome → Ok/Err` 的固定映射（一个 `_reply()` 辅助）；⑤ 配置读取（`startup` 读一次，`config_change` 重读）。
 **禁止**：故障归因 `if`、用户文案字符串、`ctypes`、任何 `try/except EngineError` 之外的逻辑（`except` 只为把异常交给 service）。
+
+> 2026-11-29 变更（A1865 ③）：钩子从两个变三个。`config_change` 只做"把 `self._config`
+> 换成重读结果"，**不重建 runtime/service** —— 派生配置（`verbose_diagnostics` /
+> `max_inline_image_mb`）在 service 侧是现读 `config_get()` 的，所以一次赋值就全线生效；
+> 重建 service 会丢掉 `_last_push_key` 这类节流状态。另有两条边界要记住：**手动改
+> `plugin.toml` 不触发 `config_change`**（那条路是重载 = 进程重启），且宿主的
+> `mode="permanent"` 持久化尚未实现（`host.py:775-792` 返回 `permanent_not_implemented`）。
 
 ### 5.2 entry 清单
 
@@ -2135,17 +2145,17 @@ sequenceDiagram
 
 | entry id | 双注册 `llm_tool` | 入参 | 出参（`Ok` 的 data） | `timeout` | `ctx.images.upload()` | 失败形状 |
 |---|---|---|---|---|---|---|
-| `arknights_capture` | ✅ `arknights_capture` | `save: bool = False` | `{width, height, format, path?, too_large_for_inline?, pushed}` | 30 | **✅ 会**（超过内联预算时走 upload；失败降级为落盘给路径） | `Err(SdkError(user_text))` |
-| `arknights_status` | ❌（面板/用户手动查） | — | `{state, connected, version, resolution:{status,width,height,reason}, download_progress, image_size, error_code, engine_root, diagnostics}` | 不声明（用宿主默认，见下方口径说明） | ❌ 不会（纯文本） | 恒 `Ok`（不可用也是 `Ok` + `state`，因为"查状态"本身成功了） |
-| `arknights_analyze_stage` | ✅ `arknights_analyze_stage` | `stage: str = ""`, `concern: str = ""` | `{stage, tips, ocr_ok, ocr_error_code, pushed}` | 60 | ❌ 不会（只出文字；截图只在本函数内部用于 OCR，不上行） | `Err(user_text)`；**给了 `stage` 时不因设备掉线而失败** |
-| `arknights_roguelike_advice` | ✅ `arknights_roguelike_advice` | `theme: str = ""`, `current_operators: list[str] = []`, `hope: int \| None`, `layer: int \| None` | `{theme, advice: [str]}`（≤3 条） | 30 | ❌ 不会（纯静态知识，无 I/O） | 恒 `Ok` |
-| `arknights_memory` | ❌ | — | `{operators_cache, depot_cache, last_stage, state}` | 不声明（同上） | ❌ 不会 | 恒 `Ok`（读失败回落 `None`） |
+| `arknights_capture` | ✅ `arknights_capture` | `save: bool = False` | `{width, height, format, path?, too_large_for_inline?, pushed}`；`path` **只在 `save=true` 时出现** | 30 | **✅ 会**（超过内联预算时走 upload；失败降级为落盘，**文案只说"存到缓存目录"，不给路径**） | `Err(SdkError(user_text))` |
+| `arknights_status` | ✅ `arknights_status`（**只读**：查进度/查卡点；`reconnect`/`repair` 故意不注册） | — | `{state, connected, version, resolution:{status,width,height,reason}, download_progress, image_size, error_code, engine_root, diagnostics}`（`verbose_diagnostics=true` 时另加 `instance_option_keys`：只有选项名） | 30 | ❌ 不会（纯文本） | 恒 `Ok`（不可用也是 `Ok` + `state`，因为"查状态"本身成功了） |
+| `arknights_analyze_stage` | ✅ `arknights_analyze_stage` | `stage: str = ""`, `concern: str = ""` | `{stage, tips, ocr_ok, ocr_error_code, pushed}` | 60 | ❌ 不会（**完全不碰设备**：OCR 未接线，不给 `stage` 时**不截图**，直接 `ocr.not_wired`） | `Err(user_text)`；显式给了 `stage` 时成功与否与设备无关 |
+| `arknights_roguelike_advice` | ✅ `arknights_roguelike_advice` | `theme: str = ""`, `current_operators: list[str] \| str = []`, `hope: int \| None`, `layer: int \| None` | `{theme, advice: [str]}`（≤3 条） | 30 | ❌ 不会（纯静态知识，无 I/O） | 恒 `Ok` |
+| `arknights_memory` | ❌ | — | `{operators_cache, depot_cache, last_stage, state}`（**只有 `last_stage` 有写入方**；另两个恒 `None`） | 不声明（同上） | ❌ 不会 | 恒 `Ok`（读失败回落 `None`） |
 | `arknights_reconnect` | ❌ | — | `{state, connected, device, resolution}` | 45 | ❌ 不会 | `Err(user_text)` |
 | `arknights_engine_repair` | ❌ | `clean: bool = False` | `{state, steps: [...], error_code, progress, engine_root}` | 280 | ❌ 不会 | `Err(user_text)`；语义已由主理人裁决为**"重试 / 强制重下 / 卡住时恢复"**（首启自动下载由 `on_startup` 的后台任务负责，不靠这个入口）。**不接受 URL / 路径参数**（C8）。进度由**后台任务**上报，本 entry 只负责 kick 与回报快照 |
 
 > `timeout` 取值口径：`[FACT]` `[plugin_runtime].timeout` 有硬约束 `0 < timeout <= 300`（plugin-toml 文档）；**entry 级 `@plugin_entry(timeout=...)` 的硬上限文档未说明**，故 280 是"贴着 300 留余量"的经验值而非引用值。不显式声明时会落到宿主默认值（旧实现注释记录为 10s，本轮未在文档中核实 → 见 §7 G8）。
 >
-> **`DOWNLOADING` 期间所有业务 entry 快速失败**（§3.4.3 `ensure_ready`）：`arknights_capture` / `arknights_analyze_stage` / `arknights_reconnect` 一律 `Err` + "还在搬引擎，{{progress}}%"，**不阻塞等待**。只有 `arknights_status` 恒 `Ok`（它就是给人看进度的）。
+> **`DOWNLOADING` 期间设备相关的 entry 快速失败**（§3.4.3 `ensure_ready`）：`arknights_capture` / `arknights_reconnect` 一律 `Err` + "还在搬引擎，{{progress}}%"，**不阻塞等待**。只有 `arknights_status` 恒 `Ok`（它就是给人看进度的）；`arknights_analyze_stage` 与 `arknights_roguelike_advice` **完全不碰设备**，下载期间照常可答（前者只做静态知识匹配）。
 >
 > **`arknights_engine_repair` 的入参只有 `clean: bool`**，**不接受 URL、不接受路径、不接受"用哪个版本"**。这不是"暂时没加"，是接口级约束：它让"让模型诱导插件从任意地址下载"这件事在签名上就不存在（安全侧 C8 的门禁项，review 时按"签名里出现 str 型地址参数即打回"执行）。想换源只能改 `KNOWN_RELEASES` 常量表并发版。
 >

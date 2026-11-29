@@ -250,17 +250,49 @@ class _Pusher:
 
 
 class _Uploader:
-    """假的 ``ctx.images.upload``：记录入参，返回一份**宿主形态**的 image part。"""
+    """假的 ``ctx.images.upload``：记录入参，返回**宿主真实形状**的 image part。
 
-    def __init__(self, part: Mapping[str, Any] | None = None) -> None:
+    真实形状（A1865 复核到常量级，2026-11-29）::
+
+        await ctx.images.upload(bytes, mime="image/png")
+        → {"type": "image", "url": "http://127.0.0.1:<port>/media/<id>", "mime": "image/jpeg"}
+
+    两条**必须照抄**的事实：
+
+    * 入参是 **bytes**，``mime`` 被宿主**忽略**（它自己决定编码）；
+    * 返回的是 **JPEG + url**，不是 png、不带 ``data``。所以"把返回的 part 原样上行"
+      是唯一正确做法（自己拼 ``data`` 等于把字节又塞回消息包）。
+
+    旧版假实现返回 ``{"type":"image","file_id":"sdk://uploaded/0001"}``、``mime`` 原样
+    回显 —— 于是"mime 不自洽"与"url 形态没被覆盖"两件事同时被藏住了。
+
+    ``raise_on_upload=True`` 是"上传不可用"的注入：真宿主里它可能是
+    "该 API 在钩子里不可用"、也可能是一次 IPC 超时。**必须先记录再抛**，
+    这样 ``calls`` 能证明"插件确实试过上传"，而"试过但失败"和"根本没试"是两种病。
+    """
+
+    def __init__(self, part: Mapping[str, Any] | None = None, *, raise_on_upload: bool = False) -> None:
         self.calls: list[tuple[bytes, str]] = []
+        self.raise_on_upload = raise_on_upload
         self.part = dict(part) if part else {
             "type": "image",
-            "file_id": "sdk://uploaded/0001",          # 宿主上传后给的引用，不是本地路径
+            "url": "http://127.0.0.1:65000/media/uploaded-0001",   # 宿主返回的引用，不是本地路径
+            "mime": "image/jpeg",                                  # 宿主自己编码成 JPEG，与我们传的 mime 无关
         }
 
-    async def __call__(self, data: bytes, mime: str) -> Mapping[str, Any]:
+    async def __call__(self, data: bytes, *, mime: str | None = None) -> Mapping[str, Any]:
+        """**`mime` 必须 keyword-only** —— 这是真宿主的签名，不是我们的偏好。
+
+        真宿主：``async def upload(self, data: bytes, *, mime: str | None = None, timeout: float = 3.0)``
+        （``sdk/shared/core/images.py``）。假实现如果接受位置传参，就会把
+        ``await upload(png, "image/png")`` 这种写法**藏起来**：真宿主抛 ``TypeError``
+        → 被 ``_try_upload`` 的 ``except Exception`` 吞掉 → 返回 ``None`` →
+        **每次大图都静默落盘**，文案永远"我先存到缓存目录了喵"，而一条用例都不会红。
+        这就是"假实现比真实现宽松，等于把 bug 藏起来"的实例（云雨实测抓到的真宿主 bug）。
+        """
         self.calls.append((bytes(data), mime))
+        if self.raise_on_upload:
+            raise RuntimeError("宿主上传不可用（用例注入：模拟 IPC 失败/钩子里不可用）")
         return dict(self.part)
 
 
@@ -566,6 +598,20 @@ _PATH_PATTERNS = (
     re.compile(r"/(?:home|Users|tmp|var|opt|root|etc|mnt)/"),
 )
 
+_URL_AUTHORITY = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/]*")
+"""URL 的 ``scheme://authority`` 段。扫描前先摘掉它。
+
+为什么必须摘（实测过，不是理论洁癖）：盘符模式 ``[A-Za-z]:[\\/]`` 会把
+``http://127.0.0.1:65000/media/abc`` 里的 ``p:/`` 认成"Windows 绝对路径" ——
+而宿主上传成功后返回的 image part 里**正好**是这种 URL
+（``{"type":"image","url":"http://127.0.0.1:<port>/media/<id>","mime":"image/jpeg"}``）。
+不摘掉的话，``_assert_no_paths`` 会对每一个正常的 URL part 假红，
+那比不查更糟：假红会让人把这条守门直接删掉。
+
+**只摘 scheme+authority，不摘整条 URL**：``file:///C:/Users/a/b.png`` 摘完剩
+``/C:/Users/a/b.png``，盘符仍然会被抓到 —— "把本地路径伪装成 file URL" 依旧是泄漏。
+"""
+
 
 def _joined(parts: Any) -> str:
     """把所有 text part 拼成一段（part 之间用换行，便于整体扫描）。"""
@@ -579,6 +625,7 @@ def _joined(parts: Any) -> str:
 
 
 def _paths_in(text: str) -> list[str]:
+    text = _URL_AUTHORITY.sub("", text)
     return [m.group(0) for pattern in _PATH_PATTERNS for m in pattern.finditer(text)]
 
 
@@ -1029,11 +1076,18 @@ def test_s06_submitted_false_degrades_once():
         )
 
     # 3) 未知 reason 必须归一（按码处置）
-    outcome3, push3, _ = asyncio.run(break_push({"submitted": False, "reason": "weird_code"}))
+    #
+    # 样例必须挑一个**真正**未知、而且永远不会被 SDK 收编的字符串。
+    # 反面教材：``payload_too_large`` 现在**是** SDK 的稳定枚举成员
+    # （``sdk/shared/core/types.py``，由 SDK 本地产生，不是宿主回的），已经进了
+    # ``_STABLE_PUSH_REASONS``；拿它当"未知码"样例，这条断言就会变成"要求把已知码
+    # 归一成未知码"，与 ① 的新契约正好相反。
+    unknown_reason = "mystery_reason"
+    outcome3, push3, _ = asyncio.run(break_push({"submitted": False, "reason": unknown_reason}))
     assert push3.count == 1
     if outcome3.push_failure_reason != "transport_error":
         problems.append(
-            "未知拒绝码没有归一成 transport_error：期望 'transport_error'，"
+            f"未知拒绝码 {unknown_reason!r} 没有归一成 transport_error：期望 'transport_error'，"
             f"实际 {outcome3.push_failure_reason!r} —— 下游只能按码处置，"
             "漏出去的自由文本会变成第四个'稳定码'"
         )
@@ -1936,6 +1990,283 @@ def test_s16_connection_extras_are_sanitized_before_entry_data():
             f"非 Mapping 的 connection_extras（{weird!r}）没有被折成 None："
             f"{data.get('connection_extras')!r} —— 形状不对说明有人在别处塞了东西，"
             "按'没有信息'处理比原样透传安全"
+        )
+
+
+# ---------------------------------------------------------------------------
+# S17 · 关卡代号归一：显式传入带章节前缀的关卡要命中库内代号
+# ---------------------------------------------------------------------------
+@case("S17", "stage", "normalize")
+def test_s17_chapter_prefixed_stage_resolves_to_known_code():
+    """S17 · 显式传 ``stage="第1章 1-7"`` 必须命中库里的 ``1-7``，不许说"我看错了"。
+
+    真实故障（A1865 深审 ⑥）：``KnowledgeBase.stage()`` 只做 ``strip().upper()`` 与
+    分隔符归一，而 ``_STAGES`` 的键是 ``"1-7"``；``"第1章 1-7"`` 查不到，于是
+    ``analyze_text`` 落到 ``"{resolved} 这个代号我这边没有记录喵，可能是新关卡或我看错了。"``。
+    用户明明报了准确的关卡（还带了章节），却被告知"我看错了" —— 这是准确性问题，
+    不是"少说一句"。
+
+    更隐蔽的一半：``handle_analyze_stage`` 把**用户原文**直接当 ``stage`` 回给宿主
+    （``resolved_stage = stage_text or …``），所以 ``data["stage"]`` 也是
+    ``"第1章 1-7"``，任何按代号反查的下游都查不到。
+
+    三段：
+      ① 对照：裸代号 ``"1-7"`` 必须命中（否则后面两条的失败原因就说不清了）；
+      ② 正常：``"第1章 1-7"`` → ``stage`` 归一成能反查到 ``1-7`` 的形态，且文案里
+         **不许**出现"我看错了"/"没有记录"；
+      ③ 错误输入/反例：库外代号 ``"ZZ-9"`` **仍然必须**如实说"没有记录" ——
+         不能为了修 ② 把"如实说不知道"一起放过（那是另一种事故：编造）。
+    """
+    L = _logic_mod()
+    knowledge = L.CompanionLogic().knowledge
+
+    async def analyze(stage: str) -> Any:
+        with _env(runtime=_FakeRuntime()) as env:
+            outcome = await env.service.handle_analyze_stage(stage=stage)
+            assert outcome.ok is True, f"显式给了 stage 却失败了：{outcome.diagnostics!r}"
+            return outcome
+
+    # ① 对照：裸代号本来就该命中
+    exact = asyncio.run(analyze("1-7"))
+    assert knowledge.stage("1-7") is not None, "知识表里没有 1-7（前置条件不成立）"
+    assert "1-7" in exact.user_text, (
+        f"裸代号 1-7 都没出现在文案里：{exact.user_text!r}（前置条件不成立）"
+    )
+
+    # ② 带章节前缀：必须命中
+    for label, raw in (("半角空格", "第1章 1-7"), ("无空格", "第1章1-7"), ("多空格", " 第1章  1-7 ")):
+        outcome = asyncio.run(analyze(raw))
+        assert outcome.stage, f"[{label}] stage={raw!r} 被吞成空串了"
+        fact = knowledge.stage(outcome.stage)
+        assert fact is not None and fact.code == "1-7", (
+            f"[{label}] 显式传 {raw!r} 没有命中库内代号 1-7："
+            f"data['stage']={outcome.stage!r}，按它反查知识表得 {fact!r}。"
+            "用户报了准确的关卡（还带了章节），不该被当成'库外代号'"
+        )
+        assert "我看错了" not in outcome.user_text and "没有记录" not in outcome.user_text, (
+            f"[{label}] 传 {raw!r} 时文案说'没有记录/我看错了'：{outcome.user_text!r} —— "
+            "这等于告诉用户'你报的关卡我不认识'，而它其实就在库里"
+        )
+        assert "1-7" in outcome.user_text, (
+            f"[{label}] 文案里没有出现归一后的代号 1-7：{outcome.user_text!r}"
+        )
+
+    # ③ 反例：库外代号仍须如实说"没有记录"（不许把"如实说不知道"一起放过）
+    unknown = asyncio.run(analyze("ZZ-9"))
+    assert "没有记录" in unknown.user_text or "我看错了" in unknown.user_text, (
+        f"库外代号 ZZ-9 反而没被如实告知：{unknown.user_text!r} —— "
+        "修 ⑥ 时不能把'如实说不知道'一起拆掉，那会变成编造"
+    )
+    assert knowledge.stage(unknown.stage) is None, (
+        f"库外代号被硬塞进了知识表：{unknown.stage!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# S18 · 落盘降级时，绝对路径不许进聊天文案；只有 save=true 的 data 才带 path
+# ---------------------------------------------------------------------------
+@case("S18", "image", "sanitize")
+def test_s18_saved_path_never_leaks_into_chat_text():
+    """S18 · 大图上传失败 → 落盘降级：**文案里没有绝对路径**，``path`` 只在 ``save=true`` 的 data 里。
+
+    真实故障（A1865 深审 ⑧）：``handle_capture`` 在"超过内联上限 + 上传失败"这条路上
+    把落盘路径**拼进了 head 文案**（``… 我先存到 {saved}）``），而 head 就是被 push 的
+    第一个 text part —— 于是绝对路径直接进了聊天窗、进了模型上下文。同一份路径还被
+    ``to_entry_dict()`` 无条件塞进 ``data["path"]``（不区分 ``save``）。
+
+    为什么这条一直没被抓住：``_assert_no_paths`` 早就写好了，S05 也确实用了它，
+    但 S05 只压「小图内联」和「大图上传成功」两条 —— ``_Uploader`` **从不抛异常**，
+    所以"上传失败 → 落盘"这条唯一会拼路径的分支从来没有用例走进去过。
+
+    断言：
+      ① ``save=False``：上传确实被尝试过（``calls == 1``）、确实落了盘
+         （``saved_path is not None``），但 **parts 里 0 个绝对路径**，且
+         ``to_entry_dict()`` 里没有 ``path`` 键；
+      ② ``save=True``：文案同样不带路径，**但** data 里有 ``path`` 且等于
+         ``saved_path``（"用户要文件"时路径是交付物，不是泄漏）。
+
+    ③ **`ok is False`** —— 降级**必须让入口报错**，但**文字说明要照样送到**
+       （`pushed is True`）。这两个事实要一起立：图没到聊天窗，只有文字到了，
+       对用户和模型都是**部分失败**；给 `Ok` 就是 ① 指控的"工具回成功、聊天窗空白"。
+       （team-lead 裁决：S19 守的正是"禁止 `ok=True` + 无图"，S18 这里若断 `ok is True`
+       就是两条用例互相打脸，错的是这一条。）
+    """
+
+    async def large(save: bool) -> Any:
+        png = _png(1920, 1080, pad=64)                 # 81 字节 > 上限 32
+        push = _Pusher()
+        upload = _Uploader(raise_on_upload=True)       # ← 唯一会走落盘分支的注入
+        with _env(runtime=_FakeRuntime(capture=png), push=push, upload=upload, max_inline=32) as env:
+            outcome = await env.service.handle_capture(save=save)
+        assert outcome.too_large_for_inline is True, "[save] 没识别出'超过内联上限'"
+        assert push.count == 1, f"[save={save}] push 调用 {push.count} 次（期望 1）"
+        assert outcome.ok is False, (
+            f"[save={save}] 图没送到聊天窗，入口却返回 ok={outcome.ok!r} —— "
+            "`_reply` 会把它映射成 Ok，用户看到'成功'而聊天窗没有图，"
+            f"他只会反复重试（diagnostics={outcome.diagnostics!r}）"
+        )
+        assert outcome.pushed is True, (
+            f"[save={save}] 图送不到时连文字兜底都没发出去（pushed={outcome.pushed!r}）—— "
+            "'图没送到'这句说明必须照样进聊天窗，否则用户连'为什么没有图'都不知道"
+        )
+        assert len(upload.calls) == 1, (
+            f"[save={save}] 大图没有先试上传：upload 被调用 {len(upload.calls)} 次"
+            f"（每次字节数 {[len(blob) for blob, _mime in upload.calls]}）"
+        )
+        assert outcome.saved_path is not None, (
+            f"[save={save}] 上传失败后没有落盘兜底 —— 用户既没拿到图，也没留下文件"
+        )
+        return outcome
+
+    # ① save=False：路径不许出现在聊天文案，也不许出现在 data
+    plain = asyncio.run(large(False))
+    _assert_no_paths(plain.parts, where="S18/save=False")
+    data = plain.to_entry_dict()
+    assert "path" not in data, (
+        f"save=False 的 data 里出现了 path={data.get('path')!r} —— "
+        "契约是'只有 save=true 才把路径交给宿主'；否则每次截图失败都会让一段本机"
+        "绝对路径进到模型上下文里"
+    )
+
+    # ② save=True：文案仍不带路径，但 data 要给出文件位置
+    saved = asyncio.run(large(True))
+    _assert_no_paths(saved.parts, where="S18/save=True")
+    data = saved.to_entry_dict()
+    assert data.get("path") == str(saved.saved_path), (
+        f"save=True 的 data['path']={data.get('path')!r}，期望 {str(saved.saved_path)!r} —— "
+        "用户要的是文件，路径必须在 data 里给出来，但**只能**在 data 里"
+    )
+
+
+# ---------------------------------------------------------------------------
+# S19 · 超过上传硬上限的图：必先上传；上不去就必须说"图没送到"
+# ---------------------------------------------------------------------------
+_UPLOAD_HARD_CAP_BYTES = 320 * 1024
+"""宿主侧核到常量级的**硬**上限：原图超过 320 KiB 就不该塞进消息包。
+
+它与 ``max_inline_image_mb``（用户配置项）**不是**一回事：后者是偏好，这里是能力边界。
+超了不是"慢一点"，而是被宿主静默重编码或直接丢图 —— 所以判据不能听配置的。
+"""
+
+
+@case("S19", "image", "push", "degrade")
+def test_s19_oversize_image_uploads_first_and_errs_when_it_cannot():
+    """S19 · 原图 > 320 KiB：**先上传**、不试内联；上传与推送都失败时必须返回 Err。
+
+    真实故障（A1865 深审 ①）：截图成功 → 把图内联进 parts 推出去 → 宿主以
+    ``submitted=False, reason="payload_too_large"`` 拒收（该码是 SDK **本地**产生的
+    稳定枚举成员，不是宿主回的自由文本）。旧实现只把 ``pushed=False`` 记进
+    diagnostics 就返回 ``ok=True``，``_reply`` 再把它映射成 ``Ok`` ——
+    用户看到"截好了喵"，聊天窗里却没有图：**返回成功但没图**。
+    这比报错难查得多：用户会反复重试，每次都"成功"。
+
+    三段：
+      ① 正常：> 320 KiB → ``upload.calls == 1``，parts 里**没有**内联 image part
+         （"不尝试 inline"是靠行为断的，不是靠读代码），且宿主返回的 part 被**原样**
+         上行（``mime`` 是 ``image/jpeg``、带 ``url``、不带 ``data``）；
+      ② 全失败（upload 抛错 + push 回 ``payload_too_large``）→ ``ok is False``，
+         且文案含 **"图没送到"**（降级要把"没送到"说成没送到）；
+      ③ 守门：**明确禁止** ``ok=True and pushed=False and upload.calls == 0``
+         —— 这个组合就是 ① 的病灶本身。
+
+    **假 upload 的签名也算契约**（云雨实测抓到的真宿主 bug）：宿主是
+    ``async def upload(self, data, *, mime=None, timeout=3.0)`` —— ``mime`` 是
+    **keyword-only**。旧 ``_try_upload`` 写 ``await upload(png, "image/png")``，
+    真宿主抛 ``TypeError`` → 被 ``except Exception`` 吞掉 → 返回 ``None`` →
+    **每次大图都静默落盘**，而假实现因为接受位置传参，143 条用例一条都没红。
+    所以 ``_Uploader.__call__`` 现在是 keyword-only：位置传 mime 会当场 ``TypeError``，
+    这条用例立刻红。**假实现比真实现宽松，等于把 bug 藏起来。**
+    """
+    # 前置自检：URL 不能被当成"本地绝对路径"，否则每条正常上传都会假红
+    # （宿主上传成功返回的就是 `http://127.0.0.1:<port>/media/<id>`）。
+    assert _paths_in("http://127.0.0.1:65000/media/x") == [], (
+        "URL 被误判成本地绝对路径 —— `_assert_no_paths` 会对正常上传的 part 假红，"
+        "假红比不查更糟：它会让这条守门被人直接删掉"
+    )
+
+    big = _png(1920, 1080, pad=_UPLOAD_HARD_CAP_BYTES + 8 * 1024)
+    assert len(big) > _UPLOAD_HARD_CAP_BYTES, f"样本没超过硬上限：{len(big)} 字节"
+
+    async def capture(push_result: Any, *, upload_ok: bool) -> tuple[Any, _Pusher, _Uploader]:
+        push = _Pusher(push_result)
+        upload = _Uploader(raise_on_upload=not upload_ok)
+        with _env(runtime=_FakeRuntime(capture=big), push=push, upload=upload) as env:
+            outcome = await env.service.handle_capture()
+        return outcome, push, upload
+
+    # ① 正常：先上传，不内联
+    ok_outcome, ok_push, ok_upload = asyncio.run(capture({"submitted": True}, upload_ok=True))
+    assert len(ok_upload.calls) == 1, (
+        f"超过 {_UPLOAD_HARD_CAP_BYTES // 1024} KiB 的图没有先走上传："
+        f"upload 被调用 {len(ok_upload.calls)} 次"
+        f"（每次字节数 {[len(blob) for blob, _mime in ok_upload.calls]}）—— "
+        "直接内联进去会被宿主按 payload_too_large 丢掉"
+    )
+    assert ok_upload.calls[0][1] == "image/png", (
+        f"传给 images.upload 的 mime 是 {ok_upload.calls[0][1]!r}（期望 'image/png'）"
+    )
+    assert ok_upload.calls[0][0] == big, (
+        "上传的字节与 capture 拿到的不是同一份（二次编码？宿主只要原始 bytes）"
+    )
+    inline = [p for p in ok_outcome.parts if p.get("type") == "image" and p.get("data")]
+    assert not inline, (
+        f"大图仍然被内联进 parts：{inline!r} —— "
+        "契约是'原图超上限就先上传'，内联这条路根本不该被尝试"
+    )
+    image_parts = [p for p in ok_outcome.parts if p.get("type") == "image"]
+    assert len(image_parts) == 1, f"image part 数量不对：{ok_outcome.parts!r}"
+    assert dict(image_parts[0]) == ok_upload.part, (
+        "上传返回的 part 没有被**原样**放进 parts（自己拼 data 会把字节又塞回消息包）"
+    )
+    assert image_parts[0].get("mime") == "image/jpeg", (
+        f"宿主自己把图编码成 JPEG，part 的 mime 却是 {image_parts[0].get('mime')!r} —— "
+        "我们传的 mime 只是建议，宿主会忽略它"
+    )
+    assert ok_outcome.ok is True and ok_outcome.pushed is True, (
+        f"上传成功、推送成功，入口却不是成功态：ok={ok_outcome.ok!r} "
+        f"pushed={ok_outcome.pushed!r} reason={ok_outcome.push_failure_reason!r}"
+    )
+
+    # ② 上传失败 + 推送被拒（payload_too_large）→ 必须 Err，且说清"图没送到"
+    bad_outcome, bad_push, bad_upload = asyncio.run(
+        capture({"submitted": False, "reason": "payload_too_large"}, upload_ok=False)
+    )
+    assert len(bad_upload.calls) == 1, (
+        f"上传不可用时根本没试过上传：upload 被调用 {len(bad_upload.calls)} 次 —— "
+        "降级路径没走到，等于把'图没送到'伪装成'没试过'"
+    )
+    assert bad_outcome.pushed is False, (
+        f"推送被拒了却报 pushed={bad_outcome.pushed!r}"
+    )
+    assert bad_outcome.ok is False, (
+        "图既没上传成功、也没推送成功，入口却返回 ok=True —— "
+        "`_reply` 会把它映射成 Ok，用户看到'成功'而聊天窗空白，"
+        f"他只会反复重试（parts={bad_outcome.parts!r}）"
+    )
+    assert "图没送到" in bad_outcome.user_text, (
+        f"失败文案没有说清'图没送到'：{bad_outcome.user_text!r} —— "
+        "降级必须让用户知道这一次图真的没到，而不是让他以为发过了"
+    )
+
+    # 2b) 新稳定码要能被下游看见（`payload_too_large` 已进 `_STABLE_PUSH_REASONS`）
+    normalized = _svc_mod().CompanionService._interpret_push_result(
+        {"submitted": False, "reason": "payload_too_large"}
+    )
+    assert normalized == (False, "payload_too_large"), (
+        f"`payload_too_large` 被归一成了 {normalized!r} —— 它是 SDK 的稳定枚举成员，"
+        "必须原样保留，否则下游无法把'图太大'与'通道打嗝'分开处置"
+    )
+
+    # ③ 守门：这个组合就是"返回成功但没图"
+    for label, outcome, upload in (
+        ("①正常", ok_outcome, ok_upload),
+        ("②全失败", bad_outcome, bad_upload),
+    ):
+        assert not (
+            outcome.ok is True and outcome.pushed is False and not upload.calls
+        ), (
+            f"[{label}] 出现了 ok=True + pushed=False + 一次上传都没试 —— "
+            "这正是'返回成功但没图'：入口回 Ok、聊天窗空白、用户反复重试"
         )
 
 

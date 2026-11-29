@@ -45,8 +45,10 @@ import errno
 import fnmatch
 import hashlib
 import hmac
+import http.client
 import logging
 import os
+import random
 import shutil
 import stat
 import sys
@@ -97,6 +99,30 @@ __all__ = [
 # ---------------------------------------------------------------------------
 CHUNK: Final = 1 << 20  # 1 MiB：既能让哈希/进度平滑，又不至于把内存顶起来
 DOWNLOAD_TIMEOUT: Final = 30.0
+"""**单次 ``read()``** 的 socket 超时（不是整包下载的预算）。
+
+295 MB 慢慢下二十分钟也不会因此失败 —— 它只约束"两次收到字节之间的最长沉默"。
+所以"下载容易断"**不能**靠加长它解决（那是错的药），只能靠重试 + 续传。
+"""
+DOWNLOAD_ATTEMPTS: Final = 3
+"""一次 ``atomic_download`` 里最多尝试几次（含首次）。只对**可重试**错误重试。"""
+DOWNLOAD_BACKOFF: Final[tuple[float, ...]] = (0.5, 1.5, 4.0)
+"""第 N 次失败后等多久（秒）。前三次是 0.5 / 1.5 / 4；重试次数变大时沿用最后一项。"""
+DOWNLOAD_BACKOFF_JITTER: Final = 0.2
+"""退避抖动上限（20%）。多条下载/多个客户端同时重试时要错开，否则会一起顶上去。"""
+_RETRYABLE_HTTP_STATUS: Final[frozenset[int]] = frozenset({500, 502, 503, 504})
+"""只重试这些 5xx。**403/429 不重试**：那是"被限流/被拒"，重试只会放大，
+正确动作是等或换网络（文案层已经按 THROTTLED 提示）。"""
+_TRANSIENT_ERRNOS: Final[frozenset[int]] = frozenset({
+    errno.ECONNRESET,
+    errno.ECONNABORTED,
+    errno.ETIMEDOUT,
+    errno.EPIPE,
+    errno.ECONNREFUSED,
+    errno.ENETUNREACH,
+    errno.EHOSTUNREACH,
+    errno.EAGAIN,
+})
 PROGRESS_INTERVAL: Final = 0.2  # 进度节流（秒）：295 MB 不节流会把 UI 打爆
 STALE_LOCK_SECONDS: Final = 300.0
 PROVISION_PEAK_BYTES: Final = 1536 * 1024 * 1024
@@ -460,8 +486,13 @@ def _validate_url(url: str, target: Path) -> None:
 def _build_opener(use_env_proxy: bool, target: Path) -> urllib.request.OpenerDirector:
     handlers: list[Any] = [_StrictRedirectHandler(target)]
     if not use_env_proxy:
-        # 默认忽略环境代理：T11。需要代理的用户在插件配置里显式开启
-        # （此时哈希仍保护完整性，代理只能看到流量元数据）。
+        # False → 挂空 ProxyHandler 强行直连（T11：本基元的默认姿势）。
+        # True → 用 urllib 默认，即 ``getproxies()``：先看 ``HTTP(S)_PROXY`` / ``ALL_PROXY``，
+        # Windows 上再回落到注册表里的系统代理设置。
+        #
+        # 代理只影响**连接建立**，不影响任何校验：白名单校验的是 URL 而不是对端，
+        # 完整性由 pin 住的 sha256 兜住 —— 一个恶意代理最多交给我们一堆哈希对不上的
+        # 字节（当场报 HashMismatch 并删包），改不了落点、也改不了清单。
         handlers.append(urllib.request.ProxyHandler({}))
     return urllib.request.build_opener(*handlers)
 
@@ -519,6 +550,251 @@ def _exclusive_lock(
         lock_path.unlink(missing_ok=True)
 
 
+def _dl_context(
+    *,
+    use_env_proxy: bool,
+    attempt: int,
+    attempts: int,
+    resumed_from: int,
+) -> str:
+    """下载失败的**诊断尾部**：代理口径 / 第几次尝试 / 从多少字节续起的。
+
+    为什么拼在 ``detail`` 而不是新增异常字段：``EngineDownloadFailed`` 的字段集是
+    ``service`` 文案表的输入（按 ``(code, kind)`` 查表），加字段要动 ``errors.py`` 与
+    文案层；而用户报障真正需要回答的就这三个问题 —— "走了代理吗 / 试了几次 / 是不是
+    续传出来的包"。拼字符串够了，且不会泄漏 URL（URL 本来就在 ``url`` 字段里）。
+    """
+    proxy = "env" if use_env_proxy else "off"
+    return f"proxy={proxy}, attempt={attempt}/{attempts}, resumed_from={resumed_from}"
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """**只**对"再试一次可能就好了"的错误返回真。
+
+    刻意排除的几类，理由都是"重试无意义或有害"：
+      * ``4xx``（含 403/429）：被拒/被限流，重试只会放大；
+      * 证书/域名/白名单类 ``URLError``：策略结论，不是抖动；
+      * ``ENOSPC``／权限：本地问题，重试三次只会让用户多等 6 秒。
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _RETRYABLE_HTTP_STATUS
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead)):
+            return True
+        return isinstance(reason, OSError) and reason.errno in _TRANSIENT_ERRNOS
+    return isinstance(exc, (TimeoutError, ConnectionError, http.client.IncompleteRead))
+
+
+def _backoff_sleep(delay: float, cancel: threading.Event | None) -> bool:
+    """睡 ``delay`` 秒，**期间可被取消打断**。返回 ``False`` = 被取消。
+
+    为什么分片睡：一次退避 4 秒，用户点"取消"却要等满 4 秒才发现，体感是"点了没反应"。
+    分片粒度 0.1s 足够，代价只有几个循环。
+    """
+    deadline = time.monotonic() + max(0.0, float(delay))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        slice_s = min(remaining, 0.1)
+        if cancel is None:
+            time.sleep(slice_s)
+        elif cancel.wait(slice_s):
+            return False
+
+
+def _resumable_prefix(part: Path, release: ReleaseSpec) -> int:
+    """``.part`` 里能当续传前缀用的字节数；不合法就**删掉**并返回 ``0``。
+
+    可续的三个条件：普通文件（不是链接）、大小严格介于 0 与期望大小之间。
+    0 字节没有意义；≥ 期望大小说明被写脏了（或换了包），不能当前缀。
+    内容是否正确**不在这里判断** —— 那是下载完之后 sha256 的事（续传不放松校验）。
+    """
+    try:
+        if part.is_symlink():
+            logger.warning("删除链接形态的 .part（不可续传）: %s", part)
+            _unlink_quietly(part)
+            return 0
+        size = part.stat().st_size
+    except OSError:
+        return 0
+    if 0 < size < release.size:
+        return size
+    logger.warning("删除不可续传的 .part（%d 字节，期望 %d）: %s", size, release.size, part)
+    _unlink_quietly(part)
+    return 0
+
+
+def _parse_content_range(value: Any) -> tuple[int, int] | None:
+    """解析 ``bytes <start>-<end>/<total>``，返回 ``(start, total)``；形态不对返回 ``None``。
+
+    只认这一种形态（含 ``end`` 与 ``total`` 的自洽性检查）：续传时"服务端给的区间
+    与我们以为的前缀不一致"必须**丢弃重下**，不能拼接 —— 两段内容可能来自不同的
+    版本（中间换了 tag / 被中间设备改写），拼起来的文件长度对、哈希必错。
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text.lower().startswith("bytes "):
+        return None
+    span = text[len("bytes "):].strip()
+    rng, _, total_text = span.partition("/")
+    start_text, _, end_text = rng.partition("-")
+    try:
+        start = int(start_text)
+        end = int(end_text)
+        total = int(total_text)
+    except (TypeError, ValueError):
+        return None
+    if start < 0 or end < start or total <= 0 or end >= total:
+        return None
+    return start, total
+
+
+def _hash_prefix(path: Path, size: int) -> Any:
+    """把 ``path`` 前 ``size`` 字节喂进 sha256，返回 digest 对象（``size == 0`` 时是空的）。
+
+    **每次尝试都从盘上重算**，不跨 attempt 累加。理由不是"Python 的写缓冲会截断"
+    （实测 ``with open()`` 异常退出会 flush，进程内两者一致），而是：
+      * ``.part`` 的大多数来源是**上一个进程**（被 kill / 断电 / 宿主 terminate），
+        那里根本没有内存中的 digest 可继承；
+      * 唯一的进程内不一致来源是**写失败**（``ENOSPC`` 时 raw write 可能只落一部分），
+        而那一档本来就不重试；
+      * 重算让"文件是唯一真相"成立：不会出现"哈希算的是内存字节、盘上是另一份"。
+    代价是每次重试多读一遍本地 ≤295 MB（SSD 秒级），远小于重新下 295 MB。
+    """
+    digest = hashlib.sha256()
+    remaining = max(0, int(size))
+    if remaining == 0:
+        return digest
+    with open(path, "rb") as fh:
+        while remaining > 0:
+            chunk = fh.read(min(CHUNK, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest
+
+
+def _stream_to_part(
+    *,
+    url: str,
+    part: Path,
+    open_fn: Callable[..., Any],
+    release: ReleaseSpec,
+    timeout: float,
+    cancel: threading.Event | None,
+    on_progress: Callable[[int, int | None], None] | None,
+    resumed_from: int,
+    context: str,
+) -> tuple[int, Any]:
+    """发**一次**请求，把响应体追加进 ``part``，返回 ``(received, digest)``。
+
+    职责边界：只做一次尝试。网络类异常**原样抛出**（重试策略在调用方），语义类错误
+    （大小不符 / 取消）直接抛 ``EngineDownloadFailed``（非重试档）。
+
+    续传判定（三条，全部要满足，否则丢弃前缀重下）：
+      1. 服务端回 ``206``（我们对 ``.part`` 长度发了 ``Range: bytes=<n>-``）；
+      2. ``Content-Range`` 的起点 == 我们以为的前缀长度，且总长 == ``release.size``；
+      3. ``Content-Length == release.size - n``（服务端给了就必须对）。
+
+    ``sha256`` 与 ``size`` 的最终校验**不在这里**：这里只管"把字节拿到盘上"，
+    校验仍然只有一处（:func:`atomic_download` 尾部），否则续传会悄悄绕过它。
+    """
+    expected_size = release.size
+    existing = max(0, min(int(resumed_from), expected_size))
+
+    def _open(range_from: int) -> Any:
+        headers = {
+            "User-Agent": USER_AGENT,
+            # 禁掉压缩传输：否则 Content-Length 与文件字节数对不上，
+            # 而我们校验的是**文件**的指纹。
+            "Accept-Encoding": "identity",
+        }
+        if range_from > 0:
+            headers["Range"] = f"bytes={range_from}-"
+        return open_fn(urllib.request.Request(url, headers=headers), timeout=timeout)
+
+    def _restart(reason: str, resp: Any) -> tuple[Any, int]:
+        """丢弃前缀、重发不带 Range 的请求。"""
+        _close_quietly(resp)
+        logger.warning("%s；丢弃 .part 从头下载: %s", reason, part)
+        _unlink_quietly(part)
+        return _open(0), 0
+
+    resp = _open(existing)
+    try:
+        if existing > 0:
+            status = getattr(resp, "status", None)
+            if status != 206:
+                # 200 = 服务端不支持 Range（或代理改写了请求）；其它状态更不该拼接。
+                resp, existing = _restart(f"服务端未回 206（status={status}）", resp)
+            else:
+                span = _parse_content_range(resp.headers.get("Content-Range"))
+                if span is None or span[0] != existing or span[1] != expected_size:
+                    resp, existing = _restart(f"Content-Range 不符（{span}）", resp)
+
+        remaining = expected_size - existing
+        declared = _content_length(getattr(resp, "headers", None))
+        if declared is not None and declared != remaining:
+            raise EngineDownloadFailed(
+                url=url,
+                target=part,
+                kind=DownloadFailure.SIZE_MISMATCH,
+                detail=(
+                    f"Content-Length {declared} != 期望 {remaining}"
+                    f"（已续 {existing} 字节；{context}）"
+                ),
+            )
+
+        received = existing
+        digest = _hash_prefix(part, existing)
+        last_report = 0.0
+        # "ab"：existing > 0 时追加；== 0 时创建（`_resumable_prefix` 已保证它不是链接）。
+        with open(part, "ab") as out:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise EngineDownloadFailed(
+                        url=url,
+                        target=part,
+                        kind=DownloadFailure.CANCELLED,
+                        detail=f"用户取消（不是失败）（{context}）",
+                    )
+                buf = resp.read(CHUNK)
+                if not buf:
+                    break
+                received += len(buf)
+                if received > expected_size:
+                    raise EngineDownloadFailed(
+                        url=url,
+                        target=part,
+                        kind=DownloadFailure.SIZE_MISMATCH,
+                        detail=(
+                            f"响应字节超出期望大小（{expected_size}），已中止"
+                            f"（已续 {existing} 字节；{context}）"
+                        ),
+                    )
+                digest.update(buf)
+                out.write(buf)
+                if on_progress is not None:
+                    now = time.monotonic()
+                    if now - last_report >= PROGRESS_INTERVAL:
+                        last_report = now
+                        on_progress(received, expected_size)
+            out.flush()
+            os.fsync(out.fileno())  # 先落盘再改名：断电不产生"名字对内容空"
+    finally:
+        _close_quietly(resp)
+
+    # 短读**由调用方判定**（`received != release.size`），这里不抛异常：本模块的运行期
+    # raise 类型被 R17 钉死为那四个 `Engine*`，多一枚外来异常（如
+    # `http.client.IncompleteRead`）就得写翻译层。而"要不要重试"本来就是控制流，
+    # 不该借异常类型表达。
+    return received, digest
+
+
 def atomic_download(
     release: ReleaseSpec,
     dest: str | os.PathLike[str],
@@ -543,6 +819,19 @@ def atomic_download(
     * **取消不是失败**：抛 ``kind=CANCELLED``，service 层据此渲染"已暂停"
       （不标红、不计失败、状态落 ``ABSENT``）。取消**不动**已校验通过的旧 ``dest``。
 
+    **重试与续传（④）**：
+
+    * 最多 ``DOWNLOAD_ATTEMPTS`` 次；只重试 ``_is_retryable`` 认的那几类（超时 / 连接被断 /
+      ``IncompleteRead`` 短读 / 5xx）。``4xx``、大小不符、哈希不符、白名单拒绝**不重试**
+      —— 前三类重试无意义，最后一类是安全结论。
+    * 退避 0.5 / 1.5 / 4 秒 + ≤20% 抖动；**退避期间可被取消打断**（分片睡）。
+    * 每趟尝试都从 ``.part`` 现有长度**续传**（``Range`` + 206 校验），所以第 2/3 趟
+      通常只补剩下那一段。服务端回 200 或 ``Content-Range`` 不符 → **丢弃 ``.part``
+      从头下**（绝不拼接不同源的内容）。
+    * 续传**不放松**校验：整包 sha256 + 大小仍然照做，失败照旧删 ``.part`` 报哈希不符。
+    * 跨进程续传只发生在"上次被硬杀、``finally`` 没跑到"的情形；本趟调用最终失败仍会
+      删 ``.part``（守住"失败不留垃圾"）。
+
     Args:
         release: 清单条目。URL / sha256 / size 全部来自它，**没有**单独传 URL 的参数——
             接口上不存在"地址"这个入参，就不存在"校验它"这件事。
@@ -551,8 +840,11 @@ def atomic_download(
         cancel: 协作式取消事件。检查点在每次 ``read()`` **之前**，所以最坏延迟
             = 一次 socket 读的 ``timeout``。
         opener: 仅用于测试注入（伪造 opener / 本地 ``http.server``）。
-        timeout: socket 超时。
-        use_env_proxy: 是否尊重 ``HTTP(S)_PROXY``。默认 ``False``（T11）。
+        timeout: **单次 ``read()``** 的超时（不是整包预算，见 ``DOWNLOAD_TIMEOUT``）。
+        use_env_proxy: 是否尊重 ``HTTP(S)_PROXY``。
+            **本基元默认 ``False``**（T11：默认把请求钉在直连上，P24 守这条）。
+            产品层由 ``MaaRuntime(use_env_proxy=True)`` 显式传 ``True`` —— 尊重环境代理是
+            多数客户端的默认行为，也是报告 ④ 的诉求；基元保守是安全姿势，两者不冲突。
         expected_sha256 / expected_size: **已废弃，只用于把旧写法变成可读的报错**。
             旧写法 ``atomic_download(url, dest, sha256, expected_size=…)`` 把"地址"和
             "期望值"当两个独立入参，等于允许调用方自己拼一组 (url, sha) —— 那正是
@@ -613,87 +905,121 @@ def atomic_download(
             # 存在但哈希不对：按"不可信"处理，先删（§3.5）。
             logger.warning("删除哈希不符的旧归档: %s", target)
             _unlink_quietly(target)
-        # 上次崩溃残留的 .part：内容不可信，删。
-        if part.exists():
-            logger.warning("删除上次残留的 .part: %s", part)
-            _unlink_quietly(part)
-
-        received = 0
-        digest = hashlib.sha256()
-        # 节流状态是**调用内的局部变量**，不是模块级全局：两个并发下载共用一个
-        # 全局时间戳会互相把对方的进度吞掉（看起来像"卡住了"）。
-        last_report = 0.0
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    # 禁掉压缩传输：否则 Content-Length 与文件字节数对不上，
-                    # 而我们校验的是**文件**的指纹。
-                    "Accept-Encoding": "identity",
-                },
+        # 上次残留的 .part：**能续就续**。判据只有"短于期望大小、且不是链接"——内容
+        # 对不对不在这里猜，由下载完的 sha256 兜底（续传不放松任何校验）。
+        resumed_from = _resumable_prefix(part, release)
+        if resumed_from:
+            logger.info(
+                "发现可续传的半包（%d/%d 字节），尝试 Range 续传: %s",
+                resumed_from,
+                release.size,
+                part,
             )
-            open_fn = opener.open if opener is not None else _build_opener(
-                use_env_proxy, target
-            ).open
-            resp = open_fn(req, timeout=timeout)
-            try:
-                expected_size = release.size
-                declared = _content_length(getattr(resp, "headers", None))
-                if declared is not None and declared != expected_size:
+            if on_progress is not None:
+                # 不先报一次起点，UI 会以为从 0 开始、然后突然跳到 40%
+                on_progress(resumed_from, release.size)
+
+        # opener 只建一次：`_StrictRedirectHandler` 是**逐请求**复验的，复用同一份
+        # 不会放松任何一跳的校验，但省掉 3 份 handler 实例。
+        open_fn = (
+            opener.open
+            if opener is not None
+            else _build_opener(use_env_proxy, target).open
+        )
+        attempt = 0
+        received = 0
+        digest: Any = hashlib.sha256()
+        context = _dl_context(
+            use_env_proxy=use_env_proxy,
+            attempt=1,
+            attempts=DOWNLOAD_ATTEMPTS,
+            resumed_from=resumed_from,
+        )
+        try:
+            while True:
+                attempt += 1
+                context = _dl_context(
+                    use_env_proxy=use_env_proxy,
+                    attempt=attempt,
+                    attempts=DOWNLOAD_ATTEMPTS,
+                    resumed_from=resumed_from,
+                )
+                failure = ""
+                try:
+                    received, digest = _stream_to_part(
+                        url=url,
+                        part=part,
+                        open_fn=open_fn,
+                        release=release,
+                        timeout=timeout,
+                        cancel=cancel,
+                        on_progress=on_progress,
+                        resumed_from=resumed_from,
+                        context=context,
+                    )
+                    if received == release.size:
+                        break
+                    # **短读**：EOF 早于声明长度 = 断流，是最典型的中途断一次。
+                    # 它走"重试"这条路，但用控制流表达（不抛外来异常，见 _stream_to_part
+                    # 结尾的说明）；次数用尽后按老口径落 SIZE_MISMATCH。
+                    if attempt >= DOWNLOAD_ATTEMPTS:
+                        raise EngineDownloadFailed(
+                            url=url,
+                            target=target,
+                            kind=DownloadFailure.SIZE_MISMATCH,
+                            detail=(
+                                f"大小不符: 收到 {received}, 期望 {release.size}"
+                                f"（{context}）"
+                            ),
+                        )
+                    failure = f"short read {received}/{release.size}"
+                except (
+                    TimeoutError,
+                    ConnectionError,
+                    http.client.IncompleteRead,
+                    urllib.error.HTTPError,
+                    urllib.error.URLError,
+                ) as exc:
+                    # 重试判据只有一处（`_is_retryable`）：不可重试的立刻上抛，
+                    # 由外层那几档 `except` 按老口径翻译成 kind。
+                    if attempt >= DOWNLOAD_ATTEMPTS or not _is_retryable(exc):
+                        raise
+                    failure = f"{type(exc).__name__}: {exc}"
+
+                delay = DOWNLOAD_BACKOFF[
+                    min(attempt - 1, len(DOWNLOAD_BACKOFF) - 1)
+                ] * (1.0 + random.uniform(0.0, DOWNLOAD_BACKOFF_JITTER))
+                # 断点前移：这一趟已经落进 .part 的字节，下一趟直接续上，
+                # 所以"第 2 次失败"往往只是补剩下那一小段。
+                resumed_from = _resumable_prefix(part, release)
+                logger.warning(
+                    "download attempt %d/%d failed (%s); retrying in %.2fs (%s)",
+                    attempt,
+                    DOWNLOAD_ATTEMPTS,
+                    failure,
+                    delay,
+                    context,
+                )
+                if not _backoff_sleep(delay, cancel):
                     raise EngineDownloadFailed(
                         url=url,
                         target=target,
-                        kind=DownloadFailure.SIZE_MISMATCH,
-                        detail=f"Content-Length {declared} != 期望 {expected_size}",
-                    )
-                with open(part, "xb") as out:
-                    while True:
-                        if cancel is not None and cancel.is_set():
-                            raise EngineDownloadFailed(
-                                url=url,
-                                target=target,
-                                kind=DownloadFailure.CANCELLED,
-                                detail="用户取消（不是失败）",
-                            )
-                        buf = resp.read(CHUNK)
-                        if not buf:
-                            break
-                        received += len(buf)
-                        if received > expected_size:
-                            raise EngineDownloadFailed(
-                                url=url,
-                                target=target,
-                                kind=DownloadFailure.SIZE_MISMATCH,
-                                detail=(
-                                    f"响应字节超出期望大小（{expected_size}），已中止"
-                                ),
-                            )
-                        digest.update(buf)
-                        out.write(buf)
-                        if on_progress is not None:
-                            now = time.monotonic()
-                            if now - last_report >= PROGRESS_INTERVAL:
-                                last_report = now
-                                on_progress(received, expected_size)
-                    out.flush()
-                    os.fsync(out.fileno())  # 先落盘再改名：断电不产生"名字对内容空"
-            finally:
-                _close_quietly(resp)
-
-            if received != release.size:
-                raise EngineDownloadFailed(
-                    url=url,
-                    target=target,
-                    kind=DownloadFailure.SIZE_MISMATCH,
-                    detail=f"大小不符: 收到 {received}, 期望 {release.size}",
-                )
+                        kind=DownloadFailure.CANCELLED,
+                        detail=f"用户取消（退避等待期间，不是失败）（{context}）",
+                    ) from None
 
             actual = digest.hexdigest()
             want = _normalize_digest(release.sha256)
             if not want or not hmac.compare_digest(actual, want):
                 # 内容不可信 → 连旧 dest 一起删（不能留一个"看起来能用"的旧版本
                 # 让用户以为升级成功了）。
+                # 续传可能让"前缀被污染"与"源站给了坏包"长得一样：这里用日志把
+                # `resumed_from` 留下来（`EngineHashMismatch` 的字段集不归本模块改），
+                # 下一次报障时能区分这两件事。
+                logger.error(
+                    "下载内容与 pin 住的 sha256 不符（%s）；本地 .part 已丢弃",
+                    context,
+                )
                 _unlink_quietly(target)
                 raise EngineHashMismatch(
                     archive=target,
@@ -719,14 +1045,24 @@ def atomic_download(
                 target=target,
                 kind=kind,
                 status=exc.code,
-                detail=str(getattr(exc, "reason", "")),
+                detail=f"{getattr(exc, 'reason', '')}（{context}）",
             ) from exc
         except urllib.error.URLError as exc:  # DNS / 连接失败 / TLS
             raise EngineDownloadFailed(
                 url=url,
                 target=target,
                 kind=DownloadFailure.NETWORK,
-                detail=str(exc.reason),
+                detail=f"{exc.reason}（{context}）",
+            ) from exc
+        except (TimeoutError, ConnectionError, http.client.IncompleteRead) as exc:
+            # 重试耗尽后的**网络类**失败。必须单独成档：它们是 `OSError` 的子类
+            # （`IncompleteRead` 不是），落到下面那档会被报成 `WRITE_ERROR`
+            # —— 用户会去查磁盘权限，而真因是断流。
+            raise EngineDownloadFailed(
+                url=url,
+                target=target,
+                kind=DownloadFailure.NETWORK,
+                detail=f"{type(exc).__name__}: {exc}（{context}）",
             ) from exc
         except OSError as exc:
             # 裸 OSError 绝不许逃出本模块：runtime 只 except EngineError，
@@ -742,16 +1078,24 @@ def atomic_download(
                 kind=kind,
                 # 只有 NO_SPACE 才带容量数字：EACCES/EROFS 是权限问题，
                 # 给它写"还剩多少 MB"会把人引去清磁盘（错误的自救方向）。
-                detail=_io_failure_detail(
-                    target.parent,
-                    exc,
-                    need_bytes=release.size,
-                    with_capacity=kind is DownloadFailure.NO_SPACE,
+                detail=(
+                    _io_failure_detail(
+                        target.parent,
+                        exc,
+                        need_bytes=release.size,
+                        with_capacity=kind is DownloadFailure.NO_SPACE,
+                    )
+                    + f"（{context}）"
                 ),
             ) from exc
         finally:
             # 唯一清理点。成功时 part 已被 os.replace 吃掉 → no-op；
             # 其余所有路径（含 CancelledError / KeyboardInterrupt）都删干净。
+            #
+            # 注意这一句的**边界**：`.part` 只在一趟调用的重试之间保留，最终失败会删。
+            # 跨进程续传靠的是"上次被硬杀（宿主 terminate / 断电）时 finally 没跑"，
+            # 那种残留才会在下次 `_resumable_prefix` 里被认出来。这样做是为了守住
+            # "失败不留垃圾"（P17/P25 的口径），同时不放弃"断一次不用从头下"。
             part.unlink(missing_ok=True)
 
 
@@ -838,6 +1182,32 @@ def _io_failure_detail(
     )
 
 
+def _long_path_hint(exc: BaseException, target: Path) -> str:
+    """Windows 长路径（>260）的**诊断后缀**（不是修复）。
+
+    为什么不修：要真支持得给每个落盘路径加长路径前缀，那会关掉 Win32 的路径规范化
+    （尾点、短名、`..` 全部原样落到 API），正好和 ``_check_part`` 那套判据打架；而且
+    失败形态是**响亮的** ``WRITE_ERROR``、不损坏任何已有文件。所以本轮只做"让用户
+    知道自己撞的是哪堵墙"，把"要不要真支持"留给有真机数据之后的决定。
+
+    判据刻意收窄成两条"能站得住"的：``winerror == 206``（``ERROR_FILENAME_EXCED_RANGE``，
+    语义唯一就是名字太长）或路径长度 ≥230（启发式：260 上限减去 ``.unpacking-<12 hex>``
+    这类追加段）。**不把 ``winerror == 3`` 算进来**：``ERROR_PATH_NOT_FOUND`` 在
+    "父目录没了"和"路径太长"上都会出现，拿它去提示长路径等于给用户指错自救方向。
+    """
+    if os.name != "nt":
+        return ""
+    text = str(target)
+    winerror = getattr(exc, "winerror", None)
+    if winerror != 206 and len(text) < 230:
+        return ""
+    tail = "把宿主数据目录移到更浅的位置再试。本插件不改写长路径前缀"
+    if len(text) >= 230:
+        return f"（疑似路径过长：目标路径 {len(text)} 字符，接近 Windows 260 上限；{tail}）"
+    # 路径看起来不长、但系统明确报了"文件名超长"：不编字符数，只报错误码事实。
+    return f"（疑似路径过长：系统报了文件名超长（winerror=206）；{tail}）"
+
+
 def _path_usable(path: Path) -> bool:
     """粗校验目标路径可用（不替代 OS，只拦"一定会炸"的形态）。"""
     try:
@@ -868,16 +1238,20 @@ def safe_extract(
 ) -> ExtractResult:
     """把 ``archive`` 安全解压到 ``dest``（``dest`` 必须不存在）。
 
-    三道闸，顺序不可换：
+    四道闸，顺序不可换：
 
-    1. **路径校验**（对**所有**条目，含被排除的）：拒绝绝对路径、``..``、盘符、
-       UNC、NTFS ADS、Windows 保留名、尾点/尾空格、反斜杠、符号链接条目、加密条目。
-       这一步必须跑在"排除"之前，否则 ``externals/../../evil.dll`` 会被"排除
-       externals"静默跳过——攻击样本在测试里永远看不见（A15）。
+    1. **穿越档校验**（对**所有**条目，含被排除的）：拒绝空名/NUL、反斜杠、绝对路径、
+       盘符、``..``、层级与总长超限、符号链接条目、加密条目。这一步必须跑在"排除"
+       之前，否则 ``externals/../../evil.dll`` 会被"排除 externals"静默跳过——
+       攻击样本在测试里永远看不见（A15 / P11）。
     2. **硬排除**：``externals/**``、``MAA.exe``、``*.pdb``。
     3. **白名单放行**：``resource/**``、归档根目录文件、``bin/**``、``lib/**``。
        其余计入 ``skipped``（合法、只是不需要）。**``skipped`` 只装"正常跳过"**，
        被拒绝的条目一律抛异常，绝不混进去——否则安全事件会伪装成"跳过了些无关文件"。
+    4. **严格档校验**（只对**真正落盘**的条目）：非法字符（含 NTFS ADS 冒号）、
+       控制字符、Windows 保留名、尾点/尾空格、单段超长。这些规则唯一的用途是防
+       "Windows 把 ``a.`` 规范化成 ``a``，两个名字绕成同一落点"——对从不写出的
+       ``externals/**`` 没有意义，却能把一个真实上游包判成"安全事件"（⑫）。
 
     Args:
         archive: 已通过 sha256 校验的 zip。
@@ -973,13 +1347,17 @@ def safe_extract(
                         member=info.filename,
                         detail="拒绝符号链接/特殊文件条目",
                     )
-                parts = _check_member_name(info.filename, zp, destp)
+                parts = _normalize_member(info.filename, zp, destp)
                 declared_total += info.file_size
-                if info.is_dir():
-                    continue
                 if _is_excluded(parts):
                     continue
                 if not _is_included(parts):
+                    continue
+                # 严格档**只对真正落盘的条目**：保留名/尾点/非法字符这些规则存在的
+                # 唯一理由是"落盘时会被 NTFS 规范化成另一个名字"，对一个从不写出的
+                # `externals/**` 条目没有任何安全收益，却能让整包被判成安全事件。
+                _check_member_name(info.filename, zp, destp)
+                if info.is_dir():
                     continue
                 if info.file_size > MAX_SINGLE_FILE:
                     raise EngineUnpackFailed(
@@ -1018,7 +1396,9 @@ def safe_extract(
             written_total = 0
 
             for info in infos:
-                parts = _check_member_name(info.filename, zp, destp)  # 二次校验：防 TOCTOU
+                # 二次校验：防 TOCTOU。穿越档对**所有**条目照旧跑一遍（顺序与预检一致：
+                # 穿越校验先于排除），严格档只对真正落盘的条目跑（见预检处的说明）。
+                parts = _normalize_member(info.filename, zp, destp)
                 if _is_excluded(parts):
                     if not info.is_dir():
                         excluded += 1
@@ -1031,6 +1411,8 @@ def safe_extract(
                         if len(skipped_sample) < 8:
                             skipped_sample.append(info.filename)
                     continue
+
+                _check_member_name(info.filename, zp, destp)
 
                 if info.is_dir():
                     _ensure_dir_no_symlink(
@@ -1167,17 +1549,21 @@ def safe_extract(
                 if exc.errno == errno.ENOSPC
                 else UnpackFailure.WRITE_ERROR
             )
+            detail = _io_failure_detail(
+                destp.parent,
+                exc,
+                need_bytes=declared_selected,
+                with_capacity=kind is UnpackFailure.NO_SPACE,
+            )
+            # 长路径不修，但必须能认出来：否则用户只看到一句"拒绝访问"，
+            # 而真正的动作是"把数据目录挪浅一点"（见 _long_path_hint）。
+            detail += _long_path_hint(exc, destp)
             raise EngineUnpackFailed(
                 archive=zp,
                 target_dir=destp,
                 kind=kind,
                 # 只有 NO_SPACE 带容量数字（权限错误给容量 = 指错自救方向）。
-                detail=_io_failure_detail(
-                    destp.parent,
-                    exc,
-                    need_bytes=declared_selected,
-                    with_capacity=kind is UnpackFailure.NO_SPACE,
-                ),
+                detail=detail,
             ) from exc
         raise
 
@@ -1213,10 +1599,14 @@ def _locate_core(dest: Path, release: ReleaseSpec) -> Path:
 # ---------------------------------------------------------------------------
 # 路径 / 条目校验（解压的安全核心）
 # ---------------------------------------------------------------------------
-def _check_member_name(
+def _normalize_member(
     name: str, archive: Path, target_dir: Path
 ) -> tuple[str, ...]:
-    """把条目名规范化成安全 ``parts``；不安全直接抛 ``UNSAFE_MEMBER``。
+    """**穿越档**：把条目名规范化成 ``parts``，任何"落点不由包决定"的名字都拒绝。
+
+    这一档对**所有**条目都要跑，包括从不落盘的 ``externals/**`` —— 因为它防的是
+    "解压写到 dest 之外"，而 `externals/../../evil.dll` 这种名字一旦被"排除 externals"
+    静默跳过，攻击样本在测试里就永远看不见（A15 / P11 就是这条）。
 
     这里**不做"修正后继续"**：任何需要修正的名字都直接拒绝。因为"修一下还能用"
     意味着实现里存在一条"攻击者能控制落点"的代码路径，而这条路径平时不执行、
@@ -1224,6 +1614,11 @@ def _check_member_name(
 
     刻意**不抽工厂函数**：``raise EngineUnpackFailed(...)`` 逐处直写，这样
     ``tests`` 的 AST 不变量（R17）能看见每个 raise 的类型。
+
+    与 :func:`_check_member_name` 的分工（⑫）：本档只管"会不会跑到外面去"，
+    保留名/尾点/非法字符那些**只在落盘时才有意义**的规则留在严格档 —— 对
+    ``externals/`` 的 20 万条目跑严格档，换来的唯一结果是有机会把一个真实上游包
+    判成"安全事件"（用户看到"别用它"，且重下无效）。
     """
     if not name or "\x00" in name:
         raise EngineUnpackFailed(
@@ -1293,6 +1688,24 @@ def _check_member_name(
                 member=name,
                 detail="含 .. 路径段",
             )
+    return parts
+
+
+def _check_member_name(
+    name: str, archive: Path, target_dir: Path
+) -> tuple[str, ...]:
+    """**严格档** = 穿越档 + 逐段名规则；只对**真正落盘**的条目调用。
+
+    逐段规则（``_check_part``）全部服务于同一件事：Windows 会把 ``a.`` / ``a `` /
+    ``CON`` / ``a:b`` 规范化成**另一个名字**，于是"先校验名字、再写盘"可以被两个
+    不同名字绕成同一落点。所以它们必须在校验之后、写盘之前生效 —— 这也正是它们
+    只对落盘条目有意义的原因。
+
+    返回值与 :func:`_normalize_member` 相同（同一份 ``parts``），调用点不必关心
+    走的是哪一档，只按"要不要落盘"选择调哪个。
+    """
+    parts = _normalize_member(name, archive, target_dir)
+    for part in parts:
         _check_part(part, name, archive, target_dir)
     return parts
 
@@ -1359,8 +1772,9 @@ def _is_unsafe_mode(info: zipfile.ZipInfo) -> bool:
 def _is_excluded(parts: tuple[str, ...]) -> bool:
     """硬排除：``externals/**`` + ``MAA.exe`` + ``*.pdb``（按 basename，大小写不敏感）。
 
-    **排除不是安全机制**：它只缩落盘面。安全来自 :func:`_check_member_name`，
-    所以这个函数永远跑在名字校验**之后**。
+    **排除不是安全机制**：它只缩落盘面。安全来自 :func:`_normalize_member`
+    （穿越档，对**所有**条目先跑）与 :func:`_check_member_name`（严格档，只对
+    落盘条目后跑）。所以本函数永远夹在两档之间：**穿越档之后、严格档之前**。
     """
     if parts[0].lower() in _EXCLUDED_PREFIXES_LOWER:
         return True
