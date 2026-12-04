@@ -381,6 +381,9 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
    `release-assets.githubusercontent.com`（https；白名单写死在 `maa/provision.py:ALLOWED_HOSTS`），
    跟随 302 到资产主机。默认沿用系统代理，因此会读 `HTTP(S)_PROXY` / `ALL_PROXY`
    （`use_env_proxy = false` 可关掉）。
+   声明的三个 `hosts` 是**插件自己要访问的 URL 主机**，仅供面板展示，宿主今天不据此校验
+   任何连接（门禁未开启）。开启系统代理时，真正建立 TCP 连接的是**代理主机**，因此隐私面板 /
+   审计里记录的网络目标可能显示为代理地址而非 `github.com` —— 这不代表连接到了别的服务。
 2. **`ctypes` 加载 DLL**：从 `data_path("maa")` 加载 `MaaCore.dll` 及其随包依赖。
    静态扫描把它记为 `native_loader` 盲点——**宿主词表里没有"加载本机库"这个权限 id，声明不了**，
    这一条只能靠盘外手段约束（见下）。

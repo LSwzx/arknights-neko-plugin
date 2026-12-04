@@ -2143,7 +2143,7 @@ def test_a06_async_call_ret_true_counts_as_connected():
     """
     A = _adapter_mod()
     with _tmpdir() as tmp:
-        adapter, fake, _w = _adapter_full(tmp, connect_timeout=1.0, resolution_grace=0.05)
+        adapter, fake, _w = _adapter_full(tmp, connect_timeout=3.0, resolution_grace=0.05)
 
         async def scenario():
             loop = adapter.bind_loop()
@@ -2160,7 +2160,7 @@ def test_a06_async_call_ret_true_counts_as_connected():
                     "details": {"ret": True, "cost": 12},
                 },
             )
-            profile = await asyncio.wait_for(task, 2.0)
+            profile = await asyncio.wait_for(task, 5.0)
             return profile, loop.time() - t0
 
         profile, elapsed = asyncio.run(scenario())
@@ -2170,7 +2170,12 @@ def test_a06_async_call_ret_true_counts_as_connected():
         f"没收到分辨率事件时必须诚实地是 UNKNOWN，实际 {profile.resolution.status}"
     )
     assert profile.resolution.width is None and profile.resolution.height is None
-    assert elapsed < 0.5, f"耗时 {elapsed:.2f}s —— 在空等分辨率（终态判据用错了）"
+    # 判据是"≪ connect_timeout"（3.0s），不是"机器有多快"：等超时的话这里会是 3s 级。
+    # 阈值取 1.5s 而不是 0.5s —— 后者在有并行负载的机器上会假红（A1920 实测同一棵树
+    # 抖动到 0.8s），而"空等分辨率"这种错误的表现是**秒级**，不会被 1.5s 放过。
+    assert elapsed < 1.5, (
+        f"耗时 {elapsed:.2f}s（connect_timeout=3.0s）—— 在空等分辨率（终态判据用错了）"
+    )
 
 
 @case("A07", "adapter", "connect")
@@ -6101,6 +6106,24 @@ def test_r29_tls_interruption_retries_but_cert_failure_does_not():
       ② `ssl.SSLCertVerificationError` —— 证书链不符是**安全结论**：
          **1 次尝试**（不许重试）+ 归因仍不是 `WRITE_ERROR`（不许把证书问题说成磁盘问题）。
          重试它只会再被拒一次，还会把"可能有人在中间"拖成"网络有点抖"。
+
+    扩展（A1920 N4 第三条 —— 上面两段只压了"第一读就抛"这一个形状）：
+
+      ③ **收到部分字节后断流**（`_PCutResp`）→ 下一趟必须带 `Range: bytes=<half>-`、
+         206 + `Content-Range` 被接受、**只补剩下那一段**、最终成功且内容全等；
+         请求次数恰好 2（一次断、一次补完）。这是"断一次不用重下 295 MB"的真链路 ——
+         只断不断流（②③ 之外的形状）用 `raise_after=0` 是断不到的；
+      ④ `SSLEOFError` **同族**的类型判据：`ssl.SSLZeroReturnError`（报文刻意不带任何
+         `_TLS_INTERRUPTED_MARKERS`）→ 3 次、`NETWORK`、`tls=interrupted`。
+         判据若退化成 `isinstance(exc, ssl.SSLEOFError)`，这条立刻红
+         （实测二者在 CPython 里是**兄弟**，不是父子：`SSLEOFError` / `SSLZeroReturnError`
+         都直接继承 `ssl.SSLError`——"子类"这个词在这里要说清，否则会写出一个空转断言）；
+      ⑤ 握手期 `URLError(reason=ssl.SSLError(...))` 的**拆解**（`_RaisingOpener`）：
+         裸 `SSLError` + EOF 报文（只能靠报文判中断）→ 3 次；裸 `SSLError` +
+         证书报文 → 1 次。两条都用 `detail` 里的 `attempt=N/3` 作判据 ——
+         R27 ⑨ 压的是 `reason` 是**具体子类**的形态，裸基类落进 `reason` 这条分支
+         此前没有用例（`_is_retryable` 拆不到 `reason` 就会一次都不重试、或者把
+         安全结论重试三次）。
     """
     E = _errors_mod()
     payload = _engine_zip()
@@ -6153,6 +6176,140 @@ def test_r29_tls_interruption_retries_but_cert_failure_does_not():
         )
         assert not part_exists and not lock_exists, "证书失败后留下了 .part / .lock"
         assert not dest.exists(), "证书失败后归档仍然存在"
+
+    # ------------------------------------------------------------------ #
+    # 扩展（A1920 N4）：真·断流续传 + SSLEOFError 同族类型 + 握手期拆解
+    # ------------------------------------------------------------------ #
+    # ③ 收到**部分字节**后断流 → 下一趟带 Range 续传，只补剩下的，最终成功
+    with _tmpdir() as tmp:
+        half = len(payload) // 2
+        assert 0 < half < len(payload), (
+            f"前置不成立：payload 只有 {len(payload)} 字节，切不出「部分字节」"
+        )
+        cut_resp = _PCutResp(
+            payload,
+            cut=half,
+            exc=ssl.SSLEOFError("EOF occurred in violation of protocol"),
+        )
+        range_resp = _PRangeResp(payload[half:], start=half, total=len(payload))
+        opener = _PSeqOpener([lambda: cut_resp, lambda: range_resp])
+        kind, value, dest, part_exists, lock_exists = _p_dl(tmp, payload, opener=opener)
+        assert kind == "value", (
+            f"断一次之后没能续传补完：{type(value).__name__}: {value} —— "
+            "用户会因为一次 TLS 抖动重下整个 295 MB"
+        )
+        assert len(opener.calls) == 2, (
+            f"请求 {len(opener.calls)} 次（期望 2：一跳断在 {half} 字节、一跳补完）—— "
+            "1 次 = 没重试；3 次 = 每趟都从头下"
+        )
+        assert opener.ranges[0] is None, (
+            f"首跳带了 Range {opener.ranges[0]!r} —— 当时盘上没有 .part，"
+            "带 Range 等于向服务端要一个不存在的区间"
+        )
+        assert opener.ranges[1] == f"bytes={half}-", (
+            f"第二跳的 Range 是 {opener.ranges[1]!r}（期望 'bytes={half}-'）—— "
+            "没有 Range = 断流后从头重下，报告 ④ 的诉求（断一次只补剩下的）没实现"
+        )
+        assert cut_resp.served == half, (
+            f"首跳只发出 {cut_resp.served} 字节（期望 {half}）—— 注入没打到'部分字节'，"
+            "用例会变成空转"
+        )
+        assert range_resp.served == len(payload) - half, (
+            f"第二跳补了 {range_resp.served} 字节（期望 {len(payload) - half}）—— "
+            "补的字节数不对：多了说明在重下，少了说明拼出来的包是残的"
+        )
+        assert dest.read_bytes() == payload, "续传拼出来的内容不对"
+        assert not part_exists and not lock_exists, (
+            f"成功后续传残留：.part={part_exists} .lock={lock_exists}"
+        )
+
+    # ④ `SSLEOFError` 同族的**类型**判据：报文刻意不带任何标记
+    with _tmpdir() as tmp:
+        P = _provision_mod()
+        assert not issubclass(ssl.SSLZeroReturnError, ssl.SSLEOFError), (
+            "前置不成立：本解释器里 `SSLZeroReturnError` 已经是 `SSLEOFError` 的子类，"
+            "这条用例就不再压「判据不许只写 SSLEOFError」"
+        )
+        exc = ssl.SSLZeroReturnError("close_notify received (case injected)")
+        blob = f"{exc}".upper()
+        assert not any(marker in blob for marker in P._TLS_INTERRUPTED_MARKERS), (
+            f"前置不成立：注入的报文自带可重试标记（{blob[:80]!r}）—— "
+            "那这条测的是「看报文」而不是「看类型」，判据退化成只认 SSLEOFError 也会绿"
+        )
+        opener = _POpener(factory=lambda: _PResp(payload, raise_after=0, exc=exc))
+        kind, value, dest, part_exists, lock_exists = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error", f"`SSLZeroReturnError` 断流竟然被当成成功：{value!r}"
+        assert isinstance(value, E.EngineDownloadFailed), type(value).__name__
+        assert len(opener.calls) == 3, (
+            f"`ssl.SSLZeroReturnError`（对端 close_notify）只尝试了 {len(opener.calls)} 次"
+            "（期望 3）—— 它是同族里最典型的一种'对端把连接关了'，"
+            "判据写成只认 `SSLEOFError` 就会一次都不重试"
+        )
+        assert value.kind is E.DownloadFailure.NETWORK, (
+            f"kind={value.kind}（期望 NETWORK）—— `ssl.SSLError` 是 `OSError` 子类，"
+            "漏判就会落进裸 OSError 那档被报成'写盘失败'"
+        )
+        detail = str(getattr(value, "detail", ""))
+        assert detail.startswith("tls=interrupted"), (
+            f"detail 没有以 'tls=interrupted' 开头：{detail[:120]!r}"
+        )
+        assert not part_exists and not lock_exists and not dest.exists(), (
+            f"失败后残留：.part={part_exists} .lock={lock_exists} dest={dest.exists()}"
+        )
+
+    # ⑤ 握手期 `URLError(reason=裸 ssl.SSLError)`：拆 `reason` 才分得清断流与证书
+    with _tmpdir() as tmp:
+        opener = _RaisingOpener(
+            urllib.error.URLError(
+                ssl.SSLError(ssl.SSL_ERROR_EOF, "EOF occurred in violation of protocol")
+            )
+        )
+        kind, value, dest, part_exists, lock_exists = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error", f"握手期 TLS 关流竟然被当成成功：{value!r}"
+        assert isinstance(value, E.EngineDownloadFailed), type(value).__name__
+        assert len(opener.calls) == 3, (
+            f"握手期 `URLError(reason=裸 SSLError+EOF 报文)` 只尝试了 {len(opener.calls)} 次"
+            "（期望 3）—— 裸基类没有具体子类可 `isinstance`，`_is_retryable` 必须拆到"
+            "`reason` 再用报文标记判，否则一次握手抖动就是整包失败"
+        )
+        assert value.kind is E.DownloadFailure.NETWORK, f"kind={value.kind}（期望 NETWORK）"
+        detail = str(getattr(value, "detail", ""))
+        assert "attempt=3/3" in detail, (
+            f"detail 里没有 'attempt=3/3'：{detail[:160]!r} —— "
+            "无法从报障文本判断「重试完了」还是「一次都没重试」"
+        )
+        assert not part_exists and not lock_exists and not dest.exists(), (
+            f"握手期失败后残留：.part={part_exists} .lock={lock_exists} dest={dest.exists()}"
+        )
+
+    with _tmpdir() as tmp:
+        opener = _RaisingOpener(
+            urllib.error.URLError(
+                ssl.SSLError(
+                    ssl.SSL_ERROR_SSL,
+                    "certificate verify failed: unable to get local issuer certificate",
+                )
+            )
+        )
+        kind, value, dest, part_exists, lock_exists = _p_dl(tmp, payload, opener=opener)
+        assert kind == "error", f"握手期证书失败竟然被当成成功：{value!r}"
+        assert len(opener.calls) == 1, (
+            f"握手期证书失败重试了 {len(opener.calls)} 次（期望 1）—— "
+            "`URLError.reason` 里的证书错误必须被判成'不重试'："
+            "把'可能有人在中间'拖成'网络有点抖'，只会让用户一直重试"
+        )
+        assert value.kind is E.DownloadFailure.NETWORK, (
+            f"kind={value.kind}（期望 NETWORK：与握手期同一种事件的归类保持一致，"
+            "但**不许**变成 WRITE_ERROR 把用户推去查磁盘）"
+        )
+        detail = str(getattr(value, "detail", ""))
+        assert "attempt=1/3" in detail, (
+            f"detail 里没有 'attempt=1/3'：{detail[:160]!r} —— "
+            "无法证明「这是安全结论、一次都没重试」"
+        )
+        assert not part_exists and not lock_exists and not dest.exists(), (
+            f"证书失败后残留：.part={part_exists} .lock={lock_exists} dest={dest.exists()}"
+        )
 
 
 @case("R30", "runtime", "progress")
@@ -6320,6 +6477,523 @@ async def _status_text(snapshot: dict[str, Any]) -> str:
     return outcome.user_text
 
 
+# --------------------------------------------------------------------------- #
+# R31–R35 · A1920：错误留痕的"什么时候该清、什么时候不许清"
+#
+# 同一把纪律的两面（`docs/02-test-plan.md` §3.3 R31–R35）：
+#   * **新一轮开始**（`_start_download` 无条件清）与**进 `LOADED`**（`_set_state` 里按
+#     错误码家族清）必须把**上一轮准备阶段**的痕迹清掉 —— 否则 `state=loaded` 的快照长期
+#     挂着一条下载故障，`handle_status` 播"最近一次故障码是…"，用户去修一个早已被新引擎
+#     取代掉的问题；
+#   * 但**取消**（用户点暂停）与**运行期故障**（掉线 / 截图超时）一个字都不许动 ——
+#     清错了是"拿一个 bug 换另一个"：状态页说"一切就绪"，用户却查不到为什么截图不了。
+#
+# 家族判据必须是 `exc.code in PROVISION_CODES`：不是"进 LOADED 就清"（会抹掉掉线），
+# 也不是 `isinstance`（`errors.py` §3 明令家族用码集合表达）。
+# --------------------------------------------------------------------------- #
+@case("R31", "runtime", "error-retention", "new-round")
+async def test_r31_new_download_round_clears_previous_error():
+    """R31 · 新一轮引导（`_start_download`）**无条件**清 `last_error`；取消的痕不许被抹。
+
+    真实故障（A1920 A1）：`_start_download` 不清 `last_error`，于是"上一轮失败 → 用户再点
+    一次 → 新一轮已经在下载"这段最长的窗口里，`status` 仍然播着**上一轮**的故障码。用户
+    正在等第二次下载，插件却在说"下载失败，先看看网络或代理" —— 他会去点修复/重下，
+    把**正在跑**的那一轮打断。
+
+    两段（同一套装配，两个方向）：
+      ① 正常路径：fetcher 第 1 次抛 `EngineDownloadFailed(NETWORK)`、第 2 次正常交付 →
+         第一次收尾后 `last_error` 是 `EngineDownloadFailed`（留痕在）；**第二次
+         `bootstrap()` 返回 `DOWNLOADING` 之后立刻**断 `last_error is None`
+         （旧实现这里是上一条错误）；整条链走完断 `state=loaded` **且**
+         `status_snapshot()['error'] is None`（公开面也干净，不只是内部字段）；
+      ② 反面守卫：**取消不是"新一轮"**。`bootstrap()` → `cancel_download()` 这条路径
+         **不经过** `_start_download`，所以那条 `download.cancelled` 必须原样留着
+         （内部字段 + `status_snapshot()['error']` 两侧都断）—— 用户点了暂停，状态页却
+         一片空白，等于"我什么都没做，插件自己回退了"。
+    """
+    M, E = _runtime_mod(), _errors_mod()
+    payload = _engine_zip()
+    spec = _release(payload)
+
+    # ① 新一轮无条件清
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        attempts: list[int] = []
+
+        def _fetch(release, target, on_progress):
+            attempts.append(len(attempts) + 1)
+            if len(attempts) == 1:
+                raise E.EngineDownloadFailed(
+                    url=release.url,
+                    target=Path(target),
+                    kind=E.DownloadFailure.NETWORK,
+                    detail="网络抖动（第一次，用例注入）",
+                )
+            return _fetcher_ok(payload)(release, target, on_progress)
+
+        rt = _runtime(env, spec, fetcher=_fetch)
+        try:
+            await rt.bootstrap()
+            await _await_download(rt)
+            first = rt.last_error
+            assert isinstance(first, E.EngineDownloadFailed), (
+                f"第一次失败后 last_error 是 {type(first).__name__}（期望 EngineDownloadFailed）"
+                "—— 这条用例的前提（有一条旧痕迹）不成立"
+            )
+            assert first.kind is E.DownloadFailure.NETWORK
+
+            state = await rt.bootstrap()
+            assert state is M.EngineState.DOWNLOADING, (
+                f"第二次 bootstrap 应返回 DOWNLOADING，实际 {state}"
+            )
+            assert rt.last_error is None, (
+                f"新一轮已经开始下载，`last_error` 仍是上一轮那条 {rt.last_error!r} —— "
+                "`status` 会在这段最长的窗口里播一个早已作废的故障码，用户会去点修复/"
+                "重下，把正在跑的这一轮打断"
+            )
+            assert rt.status_snapshot()["error"] is None, (
+                f"公开面还带着旧错误：{rt.status_snapshot()['error']!r} —— "
+                "内部字段清了、快照没清等于没清（用户读的是快照）"
+            )
+
+            await _await_download(rt)
+            assert rt.state is M.EngineState.LOADED, (
+                f"重试成功却没走完装载链：state={rt.state} err={rt.last_error}"
+            )
+            assert len(attempts) == 2, f"fetcher 应被调 2 次，实际 {len(attempts)}"
+            assert rt.last_error is None, f"成功之后仍挂着错误：{rt.last_error!r}"
+            assert rt.status_snapshot()["error"] is None
+        finally:
+            await rt.destroy()
+
+    # ② 反面守卫：取消留下的痕不能被"顺手清"掉
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        gate = threading.Event()
+        rt = _runtime(env, spec, fetcher=_fetcher_blocking(gate))
+        try:
+            await rt.bootstrap()
+            assert rt.state is M.EngineState.DOWNLOADING, f"前置失败：{rt.state}"
+            await rt.cancel_download()
+            cancelled = rt.last_error
+            assert isinstance(cancelled, E.EngineDownloadFailed), (
+                f"取消后 last_error 是 {type(cancelled).__name__} —— "
+                "用户点了暂停却什么都没留下，看起来像「插件自己回退了」"
+            )
+            assert cancelled.kind is E.DownloadFailure.CANCELLED, (
+                f"取消的 kind={cancelled.kind}（期望 CANCELLED：文案上叫「已暂停」，"
+                "落成 NETWORK 会让用户对着「网络错误」反复重试一个自己取消掉的操作）"
+            )
+            assert rt.state is M.EngineState.ABSENT, f"取消后 state={rt.state}"
+            snapshot = rt.status_snapshot()
+            error = snapshot["error"]
+            assert isinstance(error, dict), (
+                f"取消后 `status_snapshot()['error']` 是 {error!r} —— "
+                "取消这条路径不经过 `_start_download`，那条留痕必须还在（它不是新一轮）"
+            )
+            assert error.get("code") == E.ErrorCode.ENGINE_DOWNLOAD_FAILED.value, (
+                f"快照里的错误码是 {error.get('code')!r}"
+            )
+            assert error["context"].get("kind") == E.DownloadFailure.CANCELLED.value, (
+                f"快照里的 kind 是 {error['context'].get('kind')!r}（期望 cancelled）"
+            )
+        finally:
+            gate.set()          # 放行门控，别让 destroy 卡在等 worker
+            await rt.destroy()
+
+
+@case("R32", "runtime", "error-retention", "family")
+async def test_r32_entering_loaded_clears_only_provision_family():
+    """R32 · 进 `LOADED` 按**错误码家族**清上一轮准备痕迹（手动放置路径，不经过下载）。
+
+    真实故障（A1920 A1b）：进 `LOADED` 的路不止"下载链走完"这一条 —— 用户手动把解压结果
+    放进 `data_path("maa")`，`bootstrap()` 发现三件套齐全就直接装载，**根本没经过**
+    `_start_download` 的那次无条件清。于是上一轮的 `download.cancelled` / `hash_mismatch` /
+    `unpack_failed` 原封不动留下，快照变成"`state=loaded` + 一条下载故障"。
+
+    三段：
+      ① 端到端：起下载 → `cancel_download()`（`last_error` 是 `download.cancelled`）→
+         摆好布局 → 再 `bootstrap()` → 断 `state=loaded` **且** `last_error is None`
+         **且** `status_snapshot()['error'] is None`；
+      ② 表驱动：准备阶段**五个码**（`PROVISION_CODES` 全部成员）各造一条 → 从 `READY`
+         落 `LOADED` → 全部被清（这是"按家族判"的正面证明，漏一个码就是一个用户可见的
+         假故障）；
+      ③ 边界：`last_error` 本来就是 `None` → 清空动作不许凭空造出东西（`_clear_stale_
+         provision_error` 的早退分支）。
+
+    反面守卫（运行期码不许被家族判据抹掉）在 R33。
+    """
+    E, M = _errors_mod(), _runtime_mod()
+    payload = _engine_zip()
+    spec = _release(payload)
+
+    # ① 端到端：手动放置路径也要清
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        gate = threading.Event()
+        rt = _runtime(env, spec, fetcher=_fetcher_blocking(gate))
+        try:
+            await rt.bootstrap()
+            await rt.cancel_download()
+            cancelled = rt.last_error
+            assert isinstance(cancelled, E.EngineDownloadFailed) and (
+                cancelled.kind is E.DownloadFailure.CANCELLED
+            ), f"前置失败：取消应留下 CANCELLED 痕，实际 {rt.last_error!r}"
+            assert rt.state is M.EngineState.ABSENT, f"前置失败：{rt.state}"
+
+            _install_layout(env.engine_root)      # 用户手动放置的"已安装"布局
+            state = await rt.bootstrap()
+            assert state is M.EngineState.LOADED, (
+                f"手动放置布局后 bootstrap 应到 LOADED，实际 {state}（err={rt.last_error!r}）"
+            )
+            assert rt.last_error is None, (
+                f"进 LOADED 之后仍留着上一轮的 {rt.last_error!r} —— "
+                "这条路径不经过 `_start_download`，所以家族的第二个清空点必须存在；"
+                "否则快照是「state=loaded + 一条下载故障」，用户去修一个早被新引擎取代的问题"
+            )
+            assert rt.status_snapshot()["error"] is None, (
+                f"公开面还带着上一轮错误：{rt.status_snapshot()['error']!r}"
+            )
+        finally:
+            gate.set()
+            await rt.destroy()
+
+    # ② 五码表驱动：家族里的每一条都该被清
+    provisions = (
+        ("download_failed", lambda: E.EngineDownloadFailed(
+            url="http://127.0.0.1:9/maa.zip", target=Path("x.zip"),
+            kind=E.DownloadFailure.NETWORK,
+        )),
+        ("hash_mismatch", lambda: E.EngineHashMismatch(
+            archive=Path("x.zip"), expected="a" * 64, actual="b" * 64,
+        )),
+        ("unpack_failed", lambda: E.EngineUnpackFailed(
+            archive=Path("x.zip"), target_dir=Path("x"), kind=E.UnpackFailure.BAD_ARCHIVE,
+        )),
+        ("layout_invalid", lambda: E.EngineLayoutInvalid(
+            root=Path("x"), missing=("library",),
+        )),
+        ("load_failed", lambda: E.EngineLoadFailed(
+            library_path=None, symbol=None, reason="probe（用例注入）",
+        )),
+    )
+    with _tmpdir() as tmp:
+        for label, factory in provisions:
+            exc = factory()
+            assert exc.code is not None and exc.code in E.PROVISION_CODES, (
+                f"[{label}] {type(exc).__name__} 的码 {exc.code!r} 不在 PROVISION_CODES 里 —— "
+                "用例自身的前提不成立（这条不是「实现错了」，是表驱动选错了样本）"
+            )
+            rt, fake = await _fresh_loaded(Path(tmp) / label)
+            try:
+                await _rt_connect(rt, fake)
+                assert rt.state is M.EngineState.READY, f"[{label}] 前置失败：{rt.state}"
+                rt._last_error = exc
+                rt._set_state(M.EngineState.LOADED)      # READY → LOADED（合法迁移）
+                assert rt.last_error is None, (
+                    f"[{label}] 进 LOADED 后仍留着准备阶段的 {rt.last_error!r} —— "
+                    "家族判据漏了这个码，用户会在 state=loaded 的快照里看到一条假故障"
+                )
+            finally:
+                await rt.destroy()
+
+    # ③ 边界：本来没有错误时不许凭空造
+    with _tmpdir() as tmp:
+        rt, _fake = await _fresh_loaded(Path(tmp) / "clean")
+        try:
+            assert rt.last_error is None, f"前置失败：刚装载就有错误 {rt.last_error!r}"
+            rt._clear_stale_provision_error()
+            assert rt.last_error is None, (
+                f"清空动作在「没有错误」时凭空造出一条：{rt.last_error!r}"
+            )
+            assert rt.state is M.EngineState.LOADED
+        finally:
+            await rt.destroy()
+
+
+@case("R33", "runtime", "error-retention", "guards")
+async def test_r33_loaded_clearing_never_erases_runtime_faults():
+    """R33 · 家族清空的**反面守卫**：运行期故障落到 `LOADED` 时一个字都不许动。
+
+    没有这一条，R32 就等于"把 bug 从一个地方搬到另一个地方"：`_sink_to_loaded()` 会带着
+    一条 **`AdbDisconnected`** 落到 `LOADED`（掉线就是 `READY→LOADED`）。如果清空判据写成
+    「进 LOADED 就清」，用户看到的是"引擎已连接可用"，却查不到为什么会掉线 —— 与
+    "准备痕迹清不掉"是同一类"文案与诊断不一致"，方向相反。
+
+    三段：
+      ① `READY` + 注入 `Disconnect` → 读快照收敛 → `state=loaded`、
+         `snapshot['error']['code'] == 'adb.disconnected'`、`isinstance(last_error, AdbDisconnected)`；
+      ② 再走一次进 `LOADED` 的路径（`READY → LOADED`）+ 直接调一次家族清空 →
+         **同一个对象**（`is`，不是"等值"）：证明抹掉的判据是码家族，不是"进了 LOADED"。
+         注意先分清**两条清空路径**：`connect()` 成功出口会清 `last_error`（"最近一次失败"
+         在恢复后就该是空的，这是合法的另一条线）；本条守的是 `_set_state(LOADED)` 里那一次；
+      ③ 表驱动另外两个运行期码（`CaptureTimeout` / `CaptureFailed`）同一条判据 ——
+         只压 `AdbDisconnected` 一个样本，将来给家族换了判据（比如按 `state`）会漏。
+    """
+    E, M = _errors_mod(), _runtime_mod()
+    A = _adapter_mod()
+
+    with _tmpdir() as tmp:
+        rt, fake = await _fresh_loaded(tmp)
+        try:
+            await _rt_connect(rt, fake)
+            assert rt.state is M.EngineState.READY, f"前置失败：{rt.state}"
+            _rt_event(rt, {"what": "Disconnect", "details": {"why": "adb gone（用例注入）"}})
+            await _until(
+                lambda: rt.adapter.link_state is A.LinkState.DISCONNECTED,
+                what="adapter 已把链路标成 DISCONNECTED",
+            )
+
+            snapshot = rt.status_snapshot()      # 惰性收敛点
+            assert rt.state is M.EngineState.LOADED, (
+                f"掉线后状态应收敛到 loaded，实际 {rt.state}"
+            )
+            error = snapshot["error"]
+            assert isinstance(error, dict), (
+                f"掉线落到 LOADED 后 `status_snapshot()['error']` 是 {error!r} —— "
+                "清空判据若写成「进 LOADED 就清」，用户就永远看不到掉线原因"
+            )
+            assert error.get("code") == E.ErrorCode.ADB_DISCONNECTED.value, (
+                f"快照里的错误码是 {error.get('code')!r}（期望 adb.disconnected）"
+            )
+            first = rt.last_error
+            assert isinstance(first, E.AdbDisconnected), (
+                f"last_error 是 {type(first).__name__}（期望 AdbDisconnected）"
+            )
+
+            # ② 再走一次进 LOADED 的路径（READY → LOADED）：运行期故障必须原样留着。
+            #
+            # 注意**先分清两条清空路径**：`connect()` 成功出口会 `_last_error = None`
+            # （语义是"最近一次失败"——恢复之后它就该是空的，这是合法的另一条线，
+            # 与本条要守的家族判据是两件事）。所以这里重连拿到干净的 READY 之后，
+            # **亲手**放一条运行期故障进去，再走一次 READY→LOADED。
+            await _rt_connect(rt, fake)
+            assert rt.state is M.EngineState.READY, f"重连后应是 READY，实际 {rt.state}"
+            assert rt.last_error is None, (
+                f"成功重连后 `last_error` 应是 None（connect() 的合法清空口径），"
+                f"实际 {rt.last_error!r} —— 前置不成立"
+            )
+            injected = E.AdbDisconnected(
+                address="127.0.0.1:5555", why="adb gone（用例注入，第二次）"
+            )
+            rt._last_error = injected
+            rt._set_state(M.EngineState.LOADED)          # 合法迁移 READY → LOADED
+            assert rt.last_error is injected, (
+                "再进一次 LOADED 就把运行期的 AdbDisconnected 抹掉了（"
+                f"现在是 {rt.last_error!r}）—— 家族判据写成了「进 LOADED 就清」"
+            )
+            rt._clear_stale_provision_error()
+            assert rt.last_error is injected, (
+                f"直接调家族清空抹掉了运行期故障：{rt.last_error!r} —— "
+                "抹掉的判据必须是 `exc.code in PROVISION_CODES`，不是「有没有 error」"
+            )
+        finally:
+            await rt.destroy()
+
+    # ③ 另外两个运行期码：同一条判据
+    runtime_codes = (
+        ("capture_timeout", lambda: E.CaptureTimeout(address="127.0.0.1:5555", timeout_s=2.0)),
+        ("capture_failed", lambda: E.CaptureFailed(call_id=7, ret=False, cost_ms=12.5)),
+    )
+    with _tmpdir() as tmp:
+        for label, factory in runtime_codes:
+            exc = factory()
+            assert exc.code not in E.PROVISION_CODES, (
+                f"[{label}] 样本的码 {exc.code!r} 竟然在 PROVISION_CODES 里 —— "
+                "用例前提不成立（这条应该由准备家族清掉，不该拿它当反面样本）"
+            )
+            rt, fake = await _fresh_loaded(Path(tmp) / label)
+            try:
+                await _rt_connect(rt, fake)
+                rt._last_error = exc
+                rt._set_state(M.EngineState.LOADED)
+                assert rt.last_error is exc, (
+                    f"[{label}] 运行期码 {exc.code.value} 被家族清空抹掉了 —— "
+                    "用户会看到「就绪」却查不到为什么截图不了"
+                )
+            finally:
+                await rt.destroy()
+
+
+@case("R34", "runtime", "ensure-ready", "observable")
+async def test_r34_ensure_ready_sinks_disconnect_into_snapshot():
+    """R34 · `ensure_ready()` 的"状态说 READY 但探针说没连着"必须**落进快照**。
+
+    旧行为：`raise AdbDisconnected(...)` 之前只 `_set_state(LOADED)`，原因**随 `raise`
+    走了** —— 用户拿到一句"掉线"，事后 `status_snapshot()['error']` 却是 `None`。
+    快照说"loaded 但没错误"、用户说"刚才提示我掉线"，这是同一类"文案与诊断不一致"。
+
+    现在走 `_sink_to_loaded(exc)` 这个**唯一收口**（写 error → 丢会话缓存 → READY→LOADED），
+    所以三段都要断：
+      ① 抛的仍然是 `AdbDisconnected`，且**它就是** `last_error` 那个对象（同一性：不是重新
+         构造一个同值异常，否则诊断里的 why 可能已经漂了）；
+      ② `state == "loaded"`、`snapshot['error']['code'] == 'adb.disconnected'`；
+      ③ 会话缓存**丢了**：`snapshot['device'] is None`（掉线后还留着 connected=True 的旧
+         设备快照，是"显示一切正常"的另一种来源）。
+    边界：探针说连着（`_is_connected()` 真）→ `ensure_ready()` 正常返回、**不许**动
+    `last_error`（否则每次截图都把上一条真故障清掉）。
+    """
+    E, M = _errors_mod(), _runtime_mod()
+
+    with _tmpdir() as tmp:
+        rt, fake = await _fresh_loaded(tmp)
+        try:
+            await _rt_connect(rt, fake)
+            assert rt.state is M.EngineState.READY, f"前置失败：{rt.state}"
+            assert rt.last_error is None, f"前置失败：连上之后就有错误 {rt.last_error!r}"
+
+            rt._is_connected = lambda: False       # 注入：C 侧探针说没连着
+            kind, value = await _aoutcome(rt.ensure_ready())
+            assert kind == "error", (
+                f"状态 READY 但探针说没连着，`ensure_ready()` 却成功返回了：{value!r} —— "
+                "调用方会拿一个已经断掉的会话去截图"
+            )
+            assert isinstance(value, E.AdbDisconnected), (
+                f"抛的是 {type(value).__name__}（期望 AdbDisconnected）"
+            )
+            assert rt.state is M.EngineState.LOADED, (
+                f"`ensure_ready()` 失败后状态是 {rt.state}（期望 loaded）—— "
+                "停在 READY 会让状态页继续报「一切就绪」"
+            )
+            assert rt.last_error is value, (
+                f"`last_error` 不是刚抛的那条（{rt.last_error!r}）—— "
+                "原因被 raise 带走、快照里什么都不留，就是这条要修的旧行为"
+            )
+            snapshot = rt.status_snapshot()
+            error = snapshot["error"]
+            assert isinstance(error, dict) and (
+                error.get("code") == E.ErrorCode.ADB_DISCONNECTED.value
+            ), (
+                f"`status_snapshot()['error']` 是 {error!r}（期望 code=adb.disconnected）—— "
+                "用户拿到一句「掉线」，事后查快照却什么都没有"
+            )
+            assert snapshot["device"] is None, (
+                f"掉线后 device 缓存还在：{snapshot['device']!r} —— "
+                "一份 connected=True 的旧设备快照会让状态页看起来一切正常"
+            )
+        finally:
+            await rt.destroy()
+
+    # 边界：探针说连着 → 正常返回，且不许动 last_error
+    with _tmpdir() as tmp:
+        rt, fake = await _fresh_loaded(tmp)
+        try:
+            await _rt_connect(rt, fake)
+            marker = E.CaptureTimeout(address="127.0.0.1:5555", timeout_s=2.0)
+            rt._last_error = marker                # 一条"与 ensure_ready 无关"的真故障
+            assert await _aoutcome(rt.ensure_ready()) == ("value", None), (
+                "READY + 探针说连着时 `ensure_ready()` 应正常返回"
+            )
+            assert rt.last_error is marker, (
+                f"成功路径把上一条真故障清了：{rt.last_error!r} —— "
+                "每次截图都顺手清错误，用户就再也看不到那条偶发失败的记录了"
+            )
+            assert rt.state is M.EngineState.READY
+        finally:
+            await rt.destroy()
+
+
+@case("R35", "runtime", "load-stall", "race")
+async def test_r35_stall_placeholder_claims_are_race_free():
+    """R35 · 装载超时占位的**三态判据**：公布与"flight 已 done"必须分开判（⑩ N2）。
+
+    真实竞态（微秒级，端到端复现不了）：线程**先公布结论、后 `set_result`**，而超时分支
+    在这两步之间判 `flight.done()` → 看到 `False` → 写下占位 error；可此时
+    `_publish_load_success()` 已经跑过了，**没有第二个人会来清它**。症状：引擎明明装好了
+    （`state=loaded`），快照里却长期挂着一条
+    `engine.load_failed: reason='load still running after 60s'`，用户去点修复/重下。
+
+    修法是把"判"和"写"放进同一把 `_load_lock`，并用 **flight 身份**（`_load_published_flight`）
+    判"公布过没有"，**不是** `flight.done()`。下面三段把三种返回值逐一钉死：
+      ① 已公布、flight 尚未 done（**正是真实时序**）→ `_STALL_PUBLISHED`，
+         `last_error is None`（不许写占位）。这一段就是护栏：谁把判据退回
+         "先查 `flight.done()` 再写占位"，这里立刻变红（旧写法会返回 `_STALL_INSTALLED`）；
+      ② 未公布、flight pending → `_STALL_INSTALLED`：占位写进 `last_error` **且**
+         `_load_stall_error` 记下**同一个对象**；随后 `_publish_load_success()` →
+         `last_error is None`（占位按身份被收掉，不是"清掉所有错误"）；
+      ③ flight 已 done 但不是经由 publish（例如被外部取消）→ `_STALL_SETTLED`：
+         **不覆盖** `last_error`（真因由 `_load_chain` 公布，这里只补落态）。
+    """
+    M, E = _runtime_mod(), _errors_mod()
+
+    def _placeholder() -> Any:
+        return E.EngineLoadFailed(
+            library_path=None, symbol=None, reason="load still running after 60s（用例注入）"
+        )
+
+    # ① 已公布、未 done：不许写占位（真实时序）
+    with _tmpdir() as tmp:
+        rt, _fake = await _fresh_loaded(Path(tmp) / "published")
+        try:
+            flight: asyncio.Future = asyncio.get_running_loop().create_future()
+            rt._load_flight = flight
+            rt._publish_load_success()             # 线程：成功了，公布结论
+            assert flight.done() is False, (
+                "前置不成立：这里 flight 必须还没 done —— 公布早于 `set_result` 正是 N2 的"
+                "真实时序，少了这一步这条用例就变成「测一个不存在的窗口」"
+            )
+            outcome = rt._claim_stall_placeholder(flight, _placeholder())
+            assert outcome == M._STALL_PUBLISHED, (
+                f"公布过结论却返回 {outcome!r}（期望 published）—— "
+                "判据退回 `flight.done()` 就会在这里返回 installed，写下一条"
+                "**永远清不掉**的占位 error（`_publish_load_success` 已经跑过了）"
+            )
+            assert rt.last_error is None, (
+                f"占位被写进了 last_error：{rt.last_error!r} —— "
+                "引擎其实装好了，快照却长期挂着一条引擎加载失败"
+            )
+        finally:
+            await rt.destroy()
+
+    # ② 未公布、pending：占位写入 + 随后按身份收掉
+    with _tmpdir() as tmp:
+        rt, _fake = await _fresh_loaded(Path(tmp) / "installed")
+        try:
+            flight = asyncio.get_running_loop().create_future()
+            rt._load_flight = flight
+            placeholder = _placeholder()
+            outcome = rt._claim_stall_placeholder(flight, placeholder)
+            assert outcome == M._STALL_INSTALLED, (
+                f"pending 且未公布时返回 {outcome!r}（期望 installed：占位该写下去，"
+                "否则超时那一刻用户什么都看不到）"
+            )
+            assert rt.last_error is placeholder, (
+                f"占位没写进 last_error：{rt.last_error!r}"
+            )
+            assert rt._load_stall_error is placeholder, (
+                "`_load_stall_error` 没记下**同一个对象** —— 事后 `_publish_load_success` "
+                "按身份清，记错身份就清不掉（换成 bool 更会连带清掉别处的错误）"
+            )
+            rt._publish_load_success()
+            assert rt.last_error is None, (
+                f"线程随后成功，占位却还在：{rt.last_error!r} —— "
+                "快照会长期挂着「引擎加载失败」，而引擎此刻是可用的"
+            )
+            assert rt._load_stall_error is None, "占位身份没被清掉（下一次超时会误清别人的）"
+        finally:
+            await rt.destroy()
+
+    # ③ 已 settled 但不是经 publish：不许覆盖 last_error
+    with _tmpdir() as tmp:
+        rt, _fake = await _fresh_loaded(Path(tmp) / "settled")
+        try:
+            flight = asyncio.get_running_loop().create_future()
+            flight.set_result(None)                # 例如被外部 cancel/set_result
+            rt._load_flight = flight
+            marker = E.CaptureTimeout(address="127.0.0.1:5555", timeout_s=2.0)
+            rt._last_error = marker
+            outcome = rt._claim_stall_placeholder(flight, _placeholder())
+            assert outcome == M._STALL_SETTLED, (
+                f"flight 已 done 且未经 publish 时返回 {outcome!r}（期望 settled）"
+            )
+            assert rt.last_error is marker, (
+                f"SETTLED 分支把已有故障覆盖了：{rt.last_error!r} —— "
+                "真因已经由 `_load_chain` 公布过，这里只该补一次落态"
+            )
+        finally:
+            await rt.destroy()
+
+
 @case("S23", "infra", "wiring", "paths")
 def test_s23_entry_data_has_no_engine_root_and_carries_progress_phase():
     """S23 · entry 的两条 `data` 出口都**不含** `engine_root`；status 还要带 `progress_phase`。
@@ -6338,6 +7012,33 @@ def test_s23_entry_data_has_no_engine_root_and_carries_progress_phase():
          —— 没这两格，用户在最长的那两段（校验/解压）看不到任何推进（⑦）；
       ③ `_snapshot()` 已经是**无参**的：旧开关 `include_engine_root=` 必须 `TypeError`
          （留着参数就等于留着"有人能重新打开路径出口"的可能）。
+
+    ④ 扩展（A1920 N4 第四条，**纵深防御**）：引导失败时异常**本身**带绝对路径时，
+    `_startup_data()` 与 `arknights_status()` 的 `data` 里**扫不出**它，但 `boot_error`
+    仍可读。**这不是在补一个现存泄漏**：`_boot_steps` 里会抛错的点很少（`data_path()` /
+    `cache_path()` 只做路径拼接、`Runtime`/`Service` 构造函数只存 `Path`、`_read_config`
+    吞掉所有异常），没有哪条已知路径会抛出带绝对路径的异常 —— 守的是"将来谁在引导里加
+    一句 `open()` / `mkdir()` / `subprocess`"，那时 `PermissionError` /
+    `FileNotFoundError` 就会把 `C:\\Users\\<名字>\\…` 送进 `data`，而 `data` 是模型
+    读得到的地方（A1898 ②）。
+
+    `_describe_boot_failure` 分两条路，所以用**四种样本**各断一遍：
+      * `OSError` 族 → **结构式**：只出 `errno` / `winerror` 两个纯数字，**不读**
+        `str(exc)`（`PermissionError` 的路径在 `exc.filename` 里，靠正则折叠是赌白名单
+        长期正确）；
+      * 非 `OSError` → `sanitize_maa_text`（**先折路径、后截断**，顺序不可换），
+        并且"若结果里出现 `<路径>`，把 `<路径>` 之后整段砍掉"；
+      * **带空格的路径**（`C:\\Users\\Zhang San`）：这条专守上面那句"截尾"——
+        折叠在"末段是裸词"时会漏尾词（曾被折成 `<路径> San`），而 `San` 里既没有
+        `Users` 也没有 `:\\`，只有"尾词"断言咬得住。**删掉截尾这段，这条就红**；
+      * **超长摘要**：`len <= 160` 这条必须有牙（旧实现把类名与 `: ` 漏在预算外，能到 180+）。
+    断言只断四件**稳定**的事：`boot.startswith(类名)`、`len(boot) <= 160`（总长口径）、
+    `data` 序列化后不含 `:\\` / `Users`（大小写都扫）、以及各样本点名的"尾词"。
+    **不锁 message**；**`winerror=` 分支不进门禁**（手构造的 `PermissionError(13, …)` 没有
+    winerror，真 OS 调用在非 Windows runner 上必红）—— 那一条留给 Windows-only / 真机冒烟。
+
+    端到端（真跑 `on_startup` → 入口触发 `_boot` → 读两个出口）而不是只测纯函数：
+    `data` 是模型读得到的地方，"净化函数返回什么"不等于"用户/模型最终看到什么"。
 
     为什么放在 `test_contract.py` 而不是 `test_service.py`：① 段要真跑一遍 `__init__.py`
     （接线层），而 S 组刻意只造 `__path__` 占位包、从不执行接线层 —— 把插件根加载塞进
@@ -6418,6 +7119,111 @@ def test_s23_entry_data_has_no_engine_root_and_carries_progress_phase():
                 "就有人能把绝对路径重新接回 entry 的 data；旧口径是'唯一保留的路径'，"
                 "本轮已裁决为'出口不含任何绝对路径'"
             )
+
+    # ④ 引导失败：异常消息里的绝对路径**不许**跟着进 `data`（`boot_error` 是出口）
+    #
+    # 这是**纵深防御**，不是在补一个现存泄漏：`_boot_steps` 里会抛错的点很少
+    # （`data_path()` / `cache_path()` 只做路径拼接、两个构造函数只存 `Path`、
+    # `_read_config` 吞掉所有异常），没有哪条已知路径会抛出带绝对路径的异常。
+    # 守的是"将来谁在引导里加一句 open()/mkdir()/subprocess" —— 那时
+    # `PermissionError` / `FileNotFoundError` 就会把 `C:\\Users\\<名字>\\…` 带进
+    # `arknights_status` 的 `data`，而 `data` 是**模型读得到**的地方（A1898 ②）。
+    #
+    # 两种形态都要断（`_describe_boot_failure` 分两条路，见 `__init__.py`）：
+    #   * `OSError` 族 → **结构式**：只出 `errno` / `winerror` 两个纯数字，根本不读
+    #     `str(exc)`，所以消息里塞什么路径都出不来；
+    #   * 其余异常 → `sanitize_maa_text`（先折路径、后截断，顺序不可换）。
+    # 因此这里**不锁 message**：只断「含类名 + 不含路径 + 总长 ≤ 160」。
+    # 特别**不**断 `winerror=`：手构造的 `PermissionError(13, …)` 的 `getattr(exc,
+    # "winerror", None)` 是 `None`（实测），期望串里写 winerror 只会在 Windows 上绿。
+    leaked = r"C:\Users\zhangsan\AppData\Local\Temp\x"
+    variants = (
+        # (标签, 异常工厂, 额外不许出现的 token)
+        ("OSError 族（结构式）", lambda: PermissionError(13, "Permission denied", leaked), ()),
+        ("非 OSError（走 sanitize）", lambda: RuntimeError(f"failed to prepare {leaked}"), ()),
+        # 超长摘要：`len <= 160` 这条**必须有牙** —— 旧实现是
+        # `f"{类名}: {str(exc)[:160]}"`，类名与 `: ` 没算进预算，能到 180+。
+        # 只喂短消息的话，"总长"这条断言永远咬不到东西（假绿）。
+        ("非 OSError + 超长摘要",
+         lambda: RuntimeError("failed to prepare " + leaked + " token " + "x" * 300), ()),
+        # **路径带空格且末段是裸词**（A1920 裁决：这条就是"截尾逻辑唯一的守门"）：
+        # `sanitize_maa_text` 的路径折叠在"末段带空格"时会漏掉尾词 ——
+        # `C:\Users\Zhang San` 曾被折成 `<路径> San`，而 `San` 里既没有 `Users`
+        # 也没有 `:\`，所以上面那两条断言**放过**它。云雨现在的实现是
+        # "sanitize 之后若结果里出现 `<路径>`，把 `<路径>` 之后整段砍掉"，于是尾词不留。
+        # 谁把那段截尾删掉，这条立刻红（这不是"放松断言"能换来的绿）。
+        ("非 OSError + 带空格的路径（守尾词截断）",
+         lambda: RuntimeError(r"failed: C:\Users\Zhang San"), ("San",)),
+    )
+    for label, factory, extra_forbidden in variants:
+        expected_name = type(factory()).__name__
+        with _tmpdir() as tmp:
+            plugin = plugin_module.ArknightsNekoCompanion(SDK.FakeCtx(tmp))
+            started = asyncio.run(plugin.on_startup())
+            assert isinstance(started, SDK.Ok), (
+                f"[{label}] 前置不成立：startup 没回 Ok：{started!r}"
+            )
+
+            def _deny(*_parts: str, _factory=factory):
+                raise _factory()
+
+            plugin.data_path = _deny      # 引导第一步就炸（真 `_boot` → `_boot_steps` → 这里）
+
+            # 先用**入口**触发一次引导（`_ready_service` → `_ensure_bootstrapped` → `_boot`），
+            # 再读 `_startup_data()`：两个出口必须给出同一份事实，且都拿不到路径。
+            status = asyncio.run(plugin.arknights_status())
+            assert isinstance(status, SDK.Ok), (
+                f"[{label}] `arknights_status` 在引导失败时也必须恒成功，实际 {status!r} —— "
+                "它是用户唯一能看见「卡在哪」的入口"
+            )
+            entry_data = status.value
+            startup_data = dict(plugin._startup_data())
+            assert entry_data.get("boot_error") == startup_data.get("boot_error"), (
+                f"[{label}] 两个出口的 boot_error 不一致："
+                f"{entry_data.get('boot_error')!r} vs {startup_data.get('boot_error')!r} —— "
+                "同一个值应当只有一处生成（`_describe_boot_failure`）"
+            )
+
+            for where, data in (
+                ("_startup_data()", startup_data),
+                ("arknights_status()", entry_data),
+            ):
+                assert data.get("service_ready") is False, (
+                    f"[{label}][{where}] 引导失败后 service_ready="
+                    f"{data.get('service_ready')!r} —— 这条用例要靠「没起来」才走到 boot_error"
+                )
+                boot = data.get("boot_error")
+                assert isinstance(boot, str) and boot, (
+                    f"[{label}][{where}] 引导失败但 boot_error 是 {boot!r} —— "
+                    "构造失败与「还没开始」在 data 里必须可区分"
+                    "（否则用户只看到「引擎还没准备好」）"
+                )
+                assert boot.startswith(expected_name), (
+                    f"[{label}][{where}] boot_error 不是以类名开头：{boot!r} —— "
+                    "脱敏可以摘路径，但不许把「卡在哪一类」这条唯一线索也摘掉"
+                )
+                assert len(boot) <= 160, (
+                    f"[{label}][{where}] boot_error 长 {len(boot)} > 160：{boot!r} —— "
+                    "旧实现（`str(exc)[:160]` 再拼类名）能到 180+，"
+                    "总长口径（含类名与 `: `）才是这条测试真正的价值点"
+                )
+                blob = json.dumps(data, ensure_ascii=False, default=str)
+                assert ":\\" not in blob, (
+                    f"[{label}][{where}] `data` 里出现了 `:\\` 形态：{blob!r} —— "
+                    "`data` 是模型读得到的地方，绝对路径会带出用户名与目录结构"
+                )
+                assert "Users" not in blob and "users" not in blob.lower(), (
+                    f"[{label}][{where}] `data` 里扫出了 `Users`：{blob!r} —— "
+                    "光断 `:\\` 不够：路径被折成 `<路径>` 之后仍可能残留尾段，"
+                    "`Users` 这一段是「有没有把用户目录带出去」最稳的判据"
+                )
+                for token in extra_forbidden:
+                    assert token not in blob, (
+                        f"[{label}][{where}] `data` 里残留了路径**尾段** {token!r}：{blob!r} —— "
+                        "`sanitize_maa_text` 在「带空格的路径」上会漏掉最后一个词"
+                        "（`C:\\Users\\Zhang San` → `<路径> San`），而 `San` 既不含 `Users` 也"
+                        "不含 `:\\`，所以只断前两条会放过它；把 `<路径>` 之后整段砍掉才是真修好"
+                    )
 
 
 @case("X01", "infra")
@@ -7682,6 +8488,95 @@ class _RaisingOpener:
     def open(self, req=None, timeout=None):
         self.calls.append(getattr(req, "full_url", str(req)))
         raise self.exc
+
+
+class _PCutResp:
+    """**第一次尝试**的假响应：先给前 ``cut`` 字节，下一次 ``read()`` 直接抛。
+
+    真实形状（报告 ④ 的痛点）：TLS 层中途断流时，对端往往已经发过来**一部分**字节。
+    `_PResp(raise_after=0)` 那种"第一读就抛"永远走不到"断点前移 + 下一趟 Range 续传"，
+    于是"断一次只补剩下的"这条真链路一直没人压（A1920 N4）。
+
+    刻意把单次 ``read`` 限制在 ``cut``：`CHUNK` 是 1 MiB，若照常把整包吐出来，
+    第二次读就再也到不了（`raise_after` 不触发），用例会变成空转。
+    """
+
+    def __init__(self, data: bytes, *, cut: int, exc: BaseException) -> None:
+        self._data = bytes(data)
+        self._cut = max(0, min(int(cut), len(self._data)))
+        self._pos = 0
+        self._exc = exc
+        # 声明**全长**：这一跳是"从头开始下"，`Content-Length` 必须等于 `release.size`
+        self.headers = {"Content-Length": str(len(self._data))}
+        self.served = 0
+
+    def read(self, n: int) -> bytes:
+        if self._pos >= self._cut:
+            raise self._exc
+        chunk = self._data[self._pos: min(self._pos + int(n), self._cut)]
+        self._pos += len(chunk)
+        self.served += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        pass
+
+
+class _PRangeResp:
+    """**206** 形态的假响应：`_PResp` 没有 `.status`，而续传判定第一眼看的就是它。
+
+    `_stream_to_part` 的续传三条件：`status == 206`、`Content-Range` 的起点/总长对得上、
+    `Content-Length == size - n`。用不带 `.status` 的假响应时，实现会一律走
+    "服务端不支持 Range → 丢弃 `.part` 从头下"—— 最终内容**仍然正确**，"续传"却
+    一次都没发生。那是最坏的一种假绿：绿着，但测的是重下。
+    """
+
+    def __init__(self, data: bytes, *, start: int, total: int) -> None:
+        self._data = bytes(data)
+        self._pos = 0
+        self.start = int(start)
+        self.total = int(total)
+        self.status = 206
+        self.headers = {
+            "Content-Range": f"bytes {self.start}-{self.total - 1}/{self.total}",
+            "Content-Length": str(len(self._data)),
+        }
+        self.served = 0
+
+    def read(self, n: int) -> bytes:
+        chunk = self._data[self._pos: self._pos + int(n)]
+        self._pos += len(chunk)
+        self.served += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        pass
+
+
+class _PSeqOpener:
+    """按"第几跳"返回不同响应，并记下每一跳的 `Range` 头。
+
+    `_POpener.calls` 只存 URL，读不到请求头；而"下一跳到底带没带 `Range`"正是
+    "断一次只补剩下的"的**判据本身**，不能从总字节/总耗时倒推。
+    """
+
+    def __init__(self, factories) -> None:
+        self._factories = list(factories)
+        self.calls: list[str] = []
+        self.ranges: list[str | None] = []
+        self.responses: list[Any] = []
+
+    def open(self, req=None, timeout=None):
+        index = len(self.calls)
+        self.calls.append(getattr(req, "full_url", str(req)))
+        found: str | None = None
+        for key, value in dict(getattr(req, "headers", None) or {}).items():
+            if str(key).lower() == "range":
+                found = str(value)
+        self.ranges.append(found)
+        resp = self._factories[min(index, len(self._factories) - 1)]()
+        self.responses.append(resp)
+        return resp
 
 
 def _p_dl(tmp: Path, data: bytes, *, sha=None, size=None, resp=None, opener=None,

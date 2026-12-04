@@ -1866,7 +1866,7 @@ def _extras_entry(connection_extras: Any, *, key_present: bool = True) -> dict[s
 
 @case("S16", "copy", "connect-extras")
 def test_s16_connection_extras_are_sanitized_before_entry_data():
-    """S16 · `connection_extras` 进 entry 的 `data` 前必须过消毒，且**不许消毒成"没信息"**。
+    r"""S16 · `connection_extras` 进 entry 的 `data` 前必须过消毒，且**不许消毒成"没信息"**。
 
     为什么这个字段非进 `data` 不可：``[FACT]`` C 侧 ``AsstSetConnectionExtras`` 返回
     ``void``、JSON 解析失败也只是静默 return —— "配了 MuMu12 却没生效"在用户侧
@@ -2557,6 +2557,512 @@ def test_s22_stage_input_is_validated_and_unknown_stage_is_not_remembered():
         )
         assert "last_stage" not in writes_bad.sets, (
             f"[{label}] 形状不合规的 stage 被写进了 last_stage（{writes_bad.sets!r}）"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# S24 · `_state_line` 的**渲染文字**：校验 / 解压 / 落定 / 装载 四个阶段
+#
+# 复审原文（A1920 N4 第一条）：「没有任何用例断言 `_state_line` 在 verify / unpack
+# 阶段渲染出的文字（全 tests 搜不到"正在校验"）。S23 只验 data 字段。」
+#
+# 为什么这条必须存在（A1898 ⑦ 的另一半）：R26 / R30 压的是 `download_progress` 这个
+# **数字**能不能到用户面前；而用户真正读到的是**那句话**。数字到了、词却仍写死
+# "正在下载"，于是用户在"295 MB 重读做哈希"那一段看到"正在下载 55%" ——
+# 数字对、解释错，与"卡住了"的观感没有区别。
+#
+# 断语义、不锁整句：断言只认"这段阶段必须有这个词 + 百分比照实 + 不许出现矛盾组合"，
+# 不把 `"引擎包下好了，正在校验喵，已经 55% 了。"` 整句钉死 —— 文案层改标点/语气
+# （本层归 ADR-003 的"词"）不该让用例红，判据改错才该红。
+# --------------------------------------------------------------------------- #
+_PHASE_WORD: tuple[tuple[str, str, int, str], ...] = (
+    # (state, progress_phase, percent, 该阶段必须出现在**用户文案**里的词)
+    ("verified", "verify", 55, "校验"),
+    ("unpacked", "unpack", 60, "解压"),
+    ("unpacked", "commit", 90, "落定"),
+    ("unpacked", "finalize", 100, "装载"),
+)
+
+
+def _render_status(snapshot: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """用**真** `handle_status` 渲染一句用户可见的文案，并取回 entry 的 `data`。
+
+    刻意走 `handle_status()` 而不是直接调 `_state_line()`：中间还隔着
+    `_snapshot()` 的逐键白名单（`progress_phase` 在那里过封闭词表），少这一步就测不到
+    "runtime 给了阶段、文案却没拿到"这种断链。
+    """
+    with _env(runtime=_FakeRuntime(snapshot=dict(snapshot))) as env:
+        outcome = asyncio.run(env.service.handle_status())
+    assert outcome.ok is True, f"查状态恒成功，实际 ok=False：{outcome.user_text!r}"
+    return outcome.user_text, dict(outcome.to_entry_dict())
+
+
+@case("S24", "service", "copy", "progress-phase")
+def test_s24_state_line_renders_the_phase_and_never_contradicts_progress():
+    """S24 · 四阶段的**渲染文字**：词按 `progress_phase` 选，且不许出现矛盾组合。
+
+    四段 + 一条错误输入：
+
+      ① 表驱动 `verify / unpack / commit / finalize`（state 取 `verified` / `unpacked`，
+         与 runtime 的 `_PROVISIONING_STATES` 同形）：文案里必须出现该阶段的**语义词**
+         （校验 / 解压 / 落定 / 装载）**和**真实百分比；同时**不许**出现 `"正在下载"`
+         —— 四段里没有一段在下 295 MB，那句一出现就等于把"在重读/在落盘"说成"在下"；
+      ② `state=verified` 专项：**不许**出现 `"校验通过"` 与百分比同句。
+         `STATE_TEXT["verified"]` 是"引擎包下好了、校验通过"，把它当句子主干再拼
+         "已经 55% 了"就是自相矛盾（通过了怎么才 55%）—— 这正是上一轮复审抓到的坑，
+         修法是有 phase 时用 phase 的**词**作主干；
+      ③ 边界（有阶段、没数字）：`commit` + `download_progress=None` → 仍然说"落定"，
+         且**不许**把 `None` 渲染成进度（断 `已经 0%` / `还是 0%`，**不**断裸 `"0%"`：
+         该分支的说明句合法地写着"别当成 0% 就行"，断裸串是假红）；
+      ④ 错误输入：`progress_phase` 塞一段带绝对路径的自由文本 → 白名单丢弃它、
+         文案里一个字都不许出现、也不许编百分比（这个字段是 runtime 的自由字段）。
+
+    **已知相邻风险（不在本条断言范围，见本轮回传）**：`progress_phase` **缺失**而
+    `download_progress` 有值时，`_state_line` 会退回 `STATE_TEXT` 整句，于是
+    `verified + 55%` 仍会拼出"校验通过…已经 55%"。当前 runtime 的 `_apply_progress`
+    把两者成对写入（`phase` 默认 `"download"`），所以这条路只在**老 runtime**
+    （没有 `progress_phase` 属性）上才可达；要守它需要 `_state_line` 在
+    `progress is not None and state == "verified"` 时也不许说"校验通过"。
+    """
+    # ① 四阶段：词按 phase 选，百分比照实
+    for state, phase, percent, word in _PHASE_WORD:
+        text, data = _render_status(
+            {"state": state, "download_progress": percent, "progress_phase": phase}
+        )
+        assert word in text, (
+            f"`state={state} + phase={phase}` 的文案里没有「{word}」：{text!r} —— "
+            "用户在最长的两段（295 MB 重读校验 / ≈1 GB 落盘解压）里看到的必须是他"
+            "此刻在做的那件事，否则「进度在动」和「卡住」没有区别"
+        )
+        assert f"{percent}%" in text, (
+            f"`state={state} + phase={phase}` 的文案里没有真实百分比 {percent}%：{text!r} —— "
+            "data 里有数字、文案里没有，等于用户仍看不到推进"
+        )
+        assert "校验通过" not in text, (
+            f"`state={state} + phase={phase}` 的文案里出现了「校验通过」：{text!r} —— "
+            "它与同一句里的百分比自相矛盾（通过了怎么才走到一半）"
+        )
+        assert "正在下载" not in text, (
+            f"`state={state} + phase={phase}` 的文案把这一段说成「正在下载」：{text!r} —— "
+            "词写死成下载，用户会以为 295 MB 还没下完，而其实是在本地重读做哈希"
+        )
+        assert phase not in text, (
+            f"文案里出现了内部阶段键 {phase!r}：{text!r} —— "
+            "封闭词表是诊断字段，进聊天窗就是把「给机器看的值」当文案发出去"
+        )
+        # data 侧交叉验证：证明 `_state_line` 真的拿到了这一对值（否则 ① 只证明了
+        # "恰好有个词"，没证明"词是按 phase 选的"）
+        assert data.get("progress_phase") == phase, (
+            f"entry 的 data 里 progress_phase={data.get('progress_phase')!r}（期望 {phase!r}）"
+            "—— 文案断言的**前置**不成立：阶段根本没传到 service 的渲染口"
+        )
+        assert data.get("download_progress") == percent, (
+            f"entry 的 data 里 download_progress={data.get('download_progress')!r}"
+            f"（期望 {percent}）"
+        )
+
+    # ② `state=verified` 专项：不许"校验通过"与百分比同句（上一轮抓到的坑）
+    text, _ = _render_status(
+        {"state": "verified", "download_progress": 55, "progress_phase": "verify"}
+    )
+    contradicting = "校验通过" in text and "%" in text
+    assert not contradicting, (
+        f"`state=verified` 的文案同时出现「校验通过」与百分比：{text!r} —— "
+        "这是「已通过」式的自相矛盾句，用户会认为插件在胡说"
+    )
+
+    # ③ 边界：有阶段、没数字
+    text, _ = _render_status(
+        {"state": "unpacked", "download_progress": None, "progress_phase": "commit"}
+    )
+    assert "落定" in text, (
+        f"`phase=commit` + 无百分比时文案丢了阶段词：{text!r} —— "
+        "没有数字时更要靠阶段词说清「在干什么」"
+    )
+    for fabricated in ("已经 0%", "还是 0%"):
+        assert fabricated not in text, (
+            f"`progress=None` 被渲染成了进度：{text!r} —— "
+            "None 的意思是「还没报上来 / 确实没有进度可报」，说成 0% 会让用户以为卡在起跑线"
+        )
+
+    # ④ 错误输入：白名单外的阶段值（含绝对路径的自由文本）
+    poison = r"C:\Users\qax_neko\secret\maa"
+    text, data = _render_status(
+        {"state": "unpacked", "download_progress": None, "progress_phase": poison}
+    )
+    assert "secret" not in text and poison not in text, (
+        f"白名单外的 `progress_phase` 被渲染进用户文案：{text!r} —— "
+        "这个字段是 runtime 的自由字段，含路径的自由文本会带出用户名与目录结构"
+    )
+    assert "progress_phase" not in data, (
+        f"白名单外的 `progress_phase` 进了 entry 的 data：{data.get('progress_phase')!r} —— "
+        "`PROGRESS_PHASES` 是封闭词表，表外的值一律丢弃（S23 只压了合法值的放行）"
+    )
+    for fabricated in ("已经 0%", "还是 0%"):
+        assert fabricated not in text, (
+            f"阶段值被丢弃后凭空编了个百分比：{text!r}"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# S25 · repair 成功路径：文案按 phase 选词 + 去重键必须带 phase
+#
+# A1920 复审：「`service.py:1936-1955` 刚加的 `phase` 传递、`dedupe_key =
+# repair:{state}:{phase}:{progress}`、`diagnostics["phase"]` 三条**一条用例都没有**。」
+# 这三条正好是"照抄 status 的修法"最容易漏掉的一半：`handle_status` 那边有 S24 守着，
+# repair 是**另一个人写的另一处调用**。
+# --------------------------------------------------------------------------- #
+@case("S25", "service", "repair", "progress-phase")
+def test_s25_repair_success_text_and_dedupe_carry_phase():
+    """S25 · `handle_engine_repair` 成功路径：文案/诊断/去重键三处都要带 `phase`。
+
+    真实故障形态（A1920）：`handle_repair` 只把 `(state, progress)` 传给 `_state_line`，
+    于是"重下到校验段"时用户看到 `引擎包下好了、校验通过喵，已经 55% 了。` —— 与
+    `handle_status` 曾经那句一模一样；去重键同样少了 `phase`，`49% 下载` 与 `55% 校验`
+    会撞成同一条，**后一段的首报被吞掉**（用户在最长的那一段完全听不到动静）。
+
+    三段：
+      ① 文案：`verified + 55 + verify` → 含「校验」与 `55%`、**不含**「校验通过」；
+         `steps == ("bootstrap",)`、`ok is True`（repair 只是 kick，不等下载）；
+      ② 诊断与 `data` 一致：`diagnostics["phase"] == "verify"`、`diagnostics["state"] ==
+         "verified"`，且 `to_entry_dict()["progress_phase"]` 也是 `verify`（两个出口同一份事实）；
+      ③ **去重键带 phase（关键）**：同一个 service 上
+         —— 换 phase（`verify → unpack`，state/progress 都不变）→ **必须推第二条**，
+            文案的词也跟着换（含「解压」）；
+         —— 同 phase 同 progress 再来一次 → `pushed is False` / `reason == "deduped"`、
+            `parts == ()`，且 `push` 的真实调用次数**不再增长**。
+    """
+    with _env(
+        runtime=_FakeRuntime(
+            snapshot={"state": "verified", "download_progress": 55, "progress_phase": "verify"}
+        )
+    ) as env:
+        # ① 文案
+        first = asyncio.run(env.service.handle_engine_repair())
+        assert first.ok is True, f"repair 成功路径不该失败：{first.user_text!r}"
+        assert first.steps == ("bootstrap",), f"repair 的 steps 不对：{first.steps!r}"
+        assert "校验" in first.user_text, (
+            f"repair 文案里没有阶段语义词（校验）：{first.user_text!r} —— "
+            "重下走到校验段时，用户必须看得出此刻在读 295 MB 做哈希"
+        )
+        assert "55%" in first.user_text, (
+            f"repair 文案里没有真实百分比：{first.user_text!r}"
+        )
+        assert "校验通过" not in first.user_text, (
+            f"repair 文案同时出现「校验通过」与百分比：{first.user_text!r} —— "
+            "这正是 `handle_status` 已修掉的那句自相矛盾，不能在 repair 再长一遍"
+        )
+
+        # ② 诊断与 data 一致
+        assert first.diagnostics.get("phase") == "verify", (
+            f"diagnostics 里没有 phase（{first.diagnostics!r}）—— "
+            "repair 的 `phase` 是运行时排障唯一能看到「这句文案按哪个阶段选的」的字段"
+        )
+        assert first.diagnostics.get("state") == "verified", (
+            f"diagnostics['state'] = {first.diagnostics.get('state')!r}"
+        )
+        data = first.to_entry_dict()
+        assert data.get("progress_phase") == "verify", (
+            f"entry 的 data 里 progress_phase = {data.get('progress_phase')!r}（期望 verify）—— "
+            "文案与 data 必须是同一份事实，否则用户与模型看到两个版本"
+        )
+
+        pushes_after_first = env.push.count
+        assert first.diagnostics.get("pushed") is True, "首报应当推出去"
+
+        # ③ 换 phase、state/progress 不变 → 必须再推一条
+        env.runtime._snapshot["progress_phase"] = "unpack"
+        second = asyncio.run(env.service.handle_engine_repair())
+        assert second.diagnostics.get("phase") == "unpack", (
+            f"换 phase 后 diagnostics 仍是 {second.diagnostics.get('phase')!r}"
+        )
+        assert second.diagnostics.get("pushed") is True, (
+            "同一个 state + 同一个百分比、只是 phase 从 verify 变成 unpack，"
+            f"却被判成重复（{second.diagnostics!r}）—— 去重键里少了 phase，"
+            "把「49% 下载」与「55% 校验」撞成同一条，后一段的首报被吞掉"
+        )
+        assert env.push.count == pushes_after_first + 1, (
+            f"push 调用次数 {env.push.count}（期望 {pushes_after_first + 1}）"
+        )
+        assert "解压" in second.user_text, (
+            f"换 phase 后文案的词没跟着换：{second.user_text!r} —— "
+            "同一条数字在不同阶段是两件不同的事"
+        )
+
+        # 同 phase 同 progress → 不推
+        third = asyncio.run(env.service.handle_engine_repair())
+        assert third.diagnostics.get("pushed") is False, (
+            f"完全相同的 (state, phase, progress) 又推了一次：{third.diagnostics!r}"
+        )
+        assert third.diagnostics.get("reason") == "deduped", (
+            f"去重原因不是 'deduped'：{third.diagnostics.get('reason')!r}"
+        )
+        assert third.parts == (), f"被去重的那次不该带 parts：{third.parts!r}"
+        assert env.push.count == pushes_after_first + 1, (
+            f"被去重的那次仍然调了 push（{env.push.count}）"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# S26 · `phase` 缺失时**不许**说矛盾句（`verified` + 百分比）
+#
+# A1920：`handle_status` 忘传 phase 一次、`handle_engine_repair` 又忘一次 ——
+# 兜底如果只建立在"调用方记得传 phase"上，就一定会有第三次。所以 `_state_line` 里
+# 有一条**独立于调用方**的兜底分支：`verified` + 有百分比 + 无 phase + `progress < 100`
+# → 改用中性措辞（"引擎包已就绪，正在收尾"），不许宣布"校验通过"。
+# --------------------------------------------------------------------------- #
+@case("S26", "service", "copy", "progress-phase", "fallback")
+def test_s26_verified_without_phase_never_announces_pass_before_100():
+    """S26 · `verified` + 百分比 + **无 phase**：不许「校验通过」与百分比同句。
+
+    实测（A1920，云雨实现）：`verified, 55, None` → `引擎包已就绪，正在收尾喵，已经 55% 了。`
+    —— 55% 明摆着没走完，说"通过"就是自相矛盾，用户会以为"通过了怎么还卡着 55%"。
+
+    四段：
+      ① `verified + 55 + phase 缺失`：文案**含 `55%`**、**不含「校验通过」**；
+         同一个 service 再调一次（走节流分支，措辞变成 `还是 55%`）也**同样不许**出现
+         —— 兜底分支自己也有节流出口，别让它成为唯一不节流的出口；
+      ② **反向守卫**：`verified + 100 + phase 缺失` → **允许并应当**出现「校验通过」
+         （进度走完了，那是实话）。防的是"把兜底写成 verified 一律不许说通过"——
+         那会把真话一起删掉；
+      ③ 回归（行为不变）：`downloading + 49` / `unpacked + 77` 仍用 `STATE_TEXT` 的
+         状态整句 + 百分比；`verified + None` 仍说「校验通过」（没有百分比就没有矛盾）；
+      ④ 全程不许用"整句格式"当判据：只断"含 `STATE_TEXT[state]` 那句"与"含百分比"，
+         不抄字面量、不锁"已经/还是"（节流措辞）。
+
+    **口径依赖（已与云雨/主理人对齐）**：`progress < 100` 才走中性措辞；100% 时照旧
+    "校验通过"。若哪天把这条否掉，② 会红 —— 那时该改的是②的期望，不是放松①。
+    """
+    service_mod = _svc_mod()
+    verified_label = service_mod.STATE_TEXT["verified"]
+
+    # ① verified + 55 + 无 phase：不许「校验通过」
+    with _env(runtime=_FakeRuntime(snapshot={"state": "verified", "download_progress": 55})) as env:
+        first = asyncio.run(env.service.handle_status())
+        second = asyncio.run(env.service.handle_status())     # 第二次必然走节流分支
+    for label, outcome in (("首报", first), ("节流重复", second)):
+        text = outcome.user_text
+        assert "55%" in text, (
+            f"[{label}] `verified + 55%` 的文案里没有真实百分比：{text!r} —— "
+            "兜底分支也必须把数字说出来，否则用户在最长的校验段看不到推进"
+        )
+        assert "校验通过" not in text, (
+            f"[{label}] `verified + 55%` 的文案说了「校验通过」：{text!r} —— "
+            "55% 明摆着没走完，两句拼在一起用户会以为插件在胡说"
+        )
+        assert verified_label not in text, (
+            f"[{label}] 文案整句复用了 `STATE_TEXT['verified']`（{verified_label!r}）：{text!r} —— "
+            "有百分比时不许再用那句整句，这正是本条要守的兜底分支"
+        )
+
+    # ② 反向守卫：100% 时「校验通过」是实话，不许被兜底一起删掉
+    text, _data = _render_status({"state": "verified", "download_progress": 100})
+    assert "100%" in text, f"`verified + 100%` 的文案里没有 100%：{text!r}"
+    assert "校验通过" in text, (
+        f"`verified + 100%` 的文案不再说「校验通过」：{text!r} —— "
+        "进度走完时「通过」是实话；兜底只该管「还没走完却说通过」，"
+        "写成「verified 一律不许说通过」就是把真话也删了"
+    )
+
+    # ③ 回归：其余状态行为不变（断"用的是 STATE_TEXT 那句"，不抄字面量）
+    for state, percent in (("downloading", 49), ("unpacked", 77)):
+        text, _data = _render_status({"state": state, "download_progress": percent})
+        assert service_mod.STATE_TEXT[state] in text, (
+            f"`{state} + {percent}%` 的文案不再用状态整句"
+            f"（{service_mod.STATE_TEXT[state]!r}）：{text!r} —— "
+            "兜底只该改 `verified` 那一档，别的状态被顺带改了就是回归"
+        )
+        assert f"{percent}%" in text, (
+            f"`{state} + {percent}%` 的文案里没有百分比：{text!r}"
+        )
+
+    # `verified + None`：没有百分比 → 没有矛盾 → 照旧说通过
+    text, _data = _render_status({"state": "verified", "download_progress": None})
+    assert verified_label in text, (
+        f"`verified + 无百分比` 的文案不再说「校验通过」：{text!r} —— "
+        "没有数字就没有矛盾，这一档必须保持原样（否则用户连「校验完了」都不知道）"
+    )
+    for fabricated in ("已经 0%", "还是 0%"):
+        assert fabricated not in text, (
+            f"`progress=None` 被兜底分支渲染成了进度：{text!r}"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# S27 · `[permissions.require]` 声明自检（纯解析，不需要宿主）
+#
+# A1920：「这张表至今**没有任何用例守着**」。风险的形状很具体：id 打错一个字，宿主侧是
+# **error（`unknown_permission`）**，而插件自己完全不会红 —— 直到用户装的那一刻才炸；
+# 反过来"顺手多声明一个 high 档权限"，也是谁都不会发现的事。
+#
+# 宿主词表来源：`plugin/sdk/shared/permissions/catalog.py@350ac324` 的 10 个 id。
+# **本机没有那份 catalog**（只有插件的这份 checkout），所以下面的常量只收**能在本仓
+# 文档/清单里核实到**的 8 个，并把这 2 个缺口写在注释里 —— 宁可少收，不猜一个假全集：
+# 一条"⊆ 假全集"的断言会把将来合法的 id 判成错，那比不写更糟。
+# --------------------------------------------------------------------------- #
+_KNOWN_PERMISSION_IDS: frozenset[str] = frozenset({
+    # 本插件声明、并能在宿主 catalog 词表里核到名字的三个
+    "system.network:connect",
+    "system.env:read",
+    "plugin_sdk.main_agent.messages:push",
+    # 以下五个来自本仓注释里的"刻意不声明"清单（plugin.toml 与 README 都点了名），
+    # 词表里确有这些名字 → 用来做"打错一个字"的判据
+    "system.fs:read",
+    "system.fs:write",
+    "system.process:spawn",
+    "system.network:listen",
+    "plugin_sdk.models:invoke",
+    # 最后两个由云安在 `plugin/sdk/shared/permissions/catalog.py@350ac324` 复核给出
+    # （`lock=True`，旧名分别是 `memory.read` / `conversations.read`）：
+    # 它们**同样必须**出现在本集合里 —— 否则"把 id 打错成这两族之一"就查不出来；
+    # 而它们又在 `_FORBIDDEN_PERMISSIONS` 的"不许声明"一侧，两件事互不冲突（见下）。
+    "plugin_sdk.main_agent.memory:read",
+    "plugin_sdk.main_agent.conversations:read",
+})
+"""宿主 catalog（`permissions/catalog.py@350ac324`）里的**全部 10 个**权限 id。
+
+两个用途，方向相反、并不矛盾：
+  * 本集合 = "这个词在宿主词表里**存在**"（用来抓一字符漂移：`network:connect` 打成
+    `network.connnect` 一定落在集合外 → 宿主侧是 error `unknown_permission`）；
+  * `_FORBIDDEN_PERMISSIONS` = "本插件**不许声明**它"（`memory/conversations` 两族
+    就在这一侧：不读写对话与记忆）。
+
+也就是说：`memory:read` **是合法 id，但不是本插件该声明的** —— 前者查拼写，后者查越权。
+"""
+
+_FORBIDDEN_PERMISSIONS: frozenset[str] = frozenset({
+    "system.fs:read",
+    "system.fs:write",
+    "system.process:spawn",
+    "system.network:listen",
+    "plugin_sdk.models:invoke",
+})
+"""**刻意不声明**的清单（注释也要跟着写这句：少声明是要解释的）。
+
+* `system.fs:*` —— 只写自己的数据目录，属宿主审计豁免目录；
+* `system.process:spawn` —— Python 层不 spawn 任何子进程（没有 subprocess 调用）；
+* `system.network:listen` —— 只做出站下载，不开端口；
+* `plugin_sdk.models:invoke` —— 不直接调模型（文案由宿主/agent 解释）。
+
+**这里刻意不收 `memory:read` / `conversations:read`**：它们由用例里那条
+"`"memory" in pid or "conversation" in pid`"的族判据统一守住（两族都属"不许声明"），
+因此不需要在集合里重复一遍；而它们**在** `_KNOWN_PERMISSION_IDS` 里 —— 那是查拼写用的
+词表（宿主 catalog 全量 10 个），与"许不许声明"是两件事。
+"""
+
+_PERMISSION_ID_SHAPE = re.compile(r"^[a-z_.]+:[a-z_]+$")
+
+
+@case("S27", "service", "manifest", "permissions")
+def test_s27_plugin_toml_permissions_are_exactly_the_three_needed():
+    """S27 · `[permissions.require]` 恰好三项、每项有 `reason`、`hosts` 只挂在网络项上。
+
+    为什么这条值得单列（A1920）：宿主对**未知 id** 是 error（`unknown_permission`），
+    而插件侧不会有任何红 —— 直到用户装的时候；而"顺手多声明一个 high 档权限"是
+    审阅时最容易滑过去的一行 diff（它不改变任何行为，只改变声明）。
+
+    五段：
+      ① 存在 `[permissions.require]`，且键集**恰好**三项（多一个少一个都红）；
+      ② 每项 `reason` 是非空字符串（`declarations.py` 里缺 reason 是 **error**）；
+      ③ `hosts` **只**出现在 `system.network:connect` 上，且是三个非空字符串、与
+         `maa/provision.ALLOWED_HOSTS` **集合相等**（从模块导入，绝不抄字面量 ——
+         抄一份就是下一处会漂的地方）；
+      ④ **不出现** `_FORBIDDEN_PERMISSIONS` 里的任何一项，也不出现 memory/conversations
+         两族（"刻意不声明"必须能被机器守住，否则下一次有人加回来谁都不会发现）；
+      ⑤ id 形状 `^[a-z_.]+:[a-z_]+$`，且全部落在 `_KNOWN_PERMISSION_IDS`（**宿主 catalog
+         的 10 个 id 全量**）里 —— 守"打错一个字"这类漂移：`network:connect` 打成
+         `network.connnect` 一定落在集合外，而宿主侧是 error、插件侧一声不响。
+
+    注意"在词表里"与"许不许声明"是两件事：`memory:read` / `conversations:read` 是**合法 id**
+    （所以进 `_KNOWN_PERMISSION_IDS`），但本插件**不许声明**它们（所以也在
+    `_FORBIDDEN_PERMISSIONS` 里）。前者查拼写，后者查越权。
+
+    这条顺带守住 `plugin_sdk.models:invoke` 的注释口径：注释里写错 id，人看不出来，
+    但真声明一旦漂到这里就会红。
+    """
+    import tomllib
+
+    # 先走一次 `_svc_mod()`：它的 import 期副作用里装着**占位包**
+    # （`arknights_neko_plugin`）。少了这一步，`--id S27` 单独跑时下面那行
+    # `import arknights_neko_plugin.maa.provision` 会 ModuleNotFoundError ——
+    # 而"单条能跑"是用例的基本要求（runner 支持 --id）。
+    _svc_mod()
+    provision = importlib.import_module("arknights_neko_plugin.maa.provision")
+    manifest_path = PLUGIN_ROOT / "plugin.toml"
+    assert manifest_path.is_file(), f"找不到插件清单：{manifest_path}"
+    manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+
+    require = manifest.get("permissions", {}).get("require")
+    assert isinstance(require, dict), (
+        f"`[permissions.require]` 不是表：{require!r} —— "
+        "没有它，宿主/市场 CI 的「声明 vs 扫描」比对会把实际用到的能力报成未声明"
+    )
+
+    # ① 恰好三项
+    expected = {
+        "system.network:connect",
+        "system.env:read",
+        "plugin_sdk.main_agent.messages:push",
+    }
+    assert set(require) == expected, (
+        f"`[permissions.require]` 的键集是 {sorted(require)}（期望恰好 {sorted(expected)}）—— "
+        "多一项 = 顺手声明了不需要的能力（审阅时最难看出来的一行 diff）；"
+        "少一项 = 宿主 CI 报「用了却没声明」（error）"
+    )
+
+    # ② reason 非空
+    for perm_id, spec in require.items():
+        assert isinstance(spec, dict), (
+            f"[{perm_id}] 声明不是表：{spec!r}（形如 {{ reason = \"…\" }}）"
+        )
+        reason = spec.get("reason")
+        assert isinstance(reason, str) and reason.strip(), (
+            f"[{perm_id}] 缺 reason：{spec!r} —— "
+            "`declarations.py` 里缺 reason 是 **error**，而且隐私面板上会显示空白"
+        )
+
+    # ③ hosts 只挂在网络项上，且与 ALLOWED_HOSTS 同源
+    hosts_specs = {pid: spec.get("hosts") for pid, spec in require.items() if "hosts" in spec}
+    assert set(hosts_specs) == {"system.network:connect"}, (
+        f"`hosts` 出现在 {sorted(hosts_specs)} 上（应当只出现在 system.network:connect）—— "
+        "别处给 hosts 只会让声明与代码不一致（代码里根本没有第二处出站白名单）"
+    )
+    hosts = hosts_specs["system.network:connect"]
+    assert isinstance(hosts, list) and len(hosts) == 3, (
+        f"`hosts` 不是三个元素的列表：{hosts!r}"
+    )
+    for host in hosts:
+        assert isinstance(host, str) and host.strip(), f"`hosts` 里有空值/非字符串：{hosts!r}"
+    assert set(hosts) == set(provision.ALLOWED_HOSTS), (
+        f"清单里声明的 hosts {sorted(hosts)} 与 `maa/provision.ALLOWED_HOSTS` "
+        f"{sorted(provision.ALLOWED_HOSTS)} 不一致 —— 两处各写一份就一定会漂，"
+        "声明的那份是给宿主/隐私面板看的，代码那份才是真正生效的"
+    )
+
+    # ④ 刻意不声明的，不许偷偷加回来
+    forbidden = set(require) & _FORBIDDEN_PERMISSIONS
+    assert not forbidden, (
+        f"声明了刻意不用的权限：{sorted(forbidden)} —— 见 `_FORBIDDEN_PERMISSIONS` 的注释；"
+        "多声明 high 档权限不改变行为，只改变宿主给用户的隐私提示"
+    )
+    vague = [
+        pid for pid in require
+        if "memory" in pid or "conversation" in pid
+    ]
+    assert not vague, (
+        f"声明了 memory/conversations 族权限：{vague} —— "
+        "本插件不读写对话/记忆（`last_stage` 走的是 plugin.store，不需这两族）"
+    )
+
+    # ⑤ id 形状 + ⊆ 已知超集（守一字符漂移）
+    for perm_id in require:
+        assert _PERMISSION_ID_SHAPE.match(perm_id), (
+            f"权限 id 形状不对：{perm_id!r}（期望 `^[a-z_.]+:[a-z_]+$`）"
+        )
+        assert perm_id in _KNOWN_PERMISSION_IDS, (
+            f"权限 id {perm_id!r} 不在已知词表里（{sorted(_KNOWN_PERMISSION_IDS)}）—— "
+            "宿主对未知 id 是 error（unknown_permission），而插件侧不会有任何红，"
+            "直到用户装的时候才炸"
         )
 
 

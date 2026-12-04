@@ -15,11 +15,14 @@
 而实际既不是回归、也不是本插件的问题 —— 是入口搞错了（实测 6 failed / 121 passed，
 失败的 6 条全是 Windows 专属或按 POSIX 路径断言）。
 
-所以这里显式只保留 pytest 形状的冒烟用例；三套真用例仍按文档跑：
+所以这里显式只保留 pytest 形状的冒烟用例；三套真用例（合计 179 条）仍按文档跑：
 
-    python tests/test_contract.py     # 110 条
-    python tests/test_service.py      # 16 条
-    python tests/test_lifecycle.py    # 16 条（L 组：复刻宿主三次 asyncio.run）
+    python tests/test_contract.py     # 131 条
+    python tests/test_service.py      # 26 条
+    python tests/test_lifecycle.py    # 22 条（L 组：复刻宿主三次 asyncio.run）
+
+条数**会随用例增长**，别照抄：先跑 `python tests/test_x.py --list | tail -1`
+取真值（A1920 复审时这三个数字已经跟实际对不上了）。
 
 `_mut_*.py` / `_fakelib.py` / `_fakesdk.py` / `_runner.py` / `_bootstrap.py`
 不匹配 `test_*.py`，本来就不会被收集，列在这里只是把意图写死，防止将来有人改

@@ -40,6 +40,7 @@ from typing import Any, Final, TypeVar
 
 from .adapter import DeviceProfile, LinkState, MaaAdapter, Resolution
 from .errors import (
+    PROVISION_CODES,
     AdbDisconnected,
     CaptureTimeout,
     DownloadFailure,
@@ -198,6 +199,13 @@ _PROVISIONING_STATES: Final[frozenset[EngineState]] = frozenset({
 取值窗口**必须**是同一集合，否则会出现"推得进去但读不出来"（旧实现正是这个形态：
 60/90/100 被推进入 ``_progress``，而属性窗口只有 ``DOWNLOADING``）。
 """
+
+# `_claim_stall_placeholder()` 的三种返回。用常量而不是布尔：三个结果对调用方的
+# **处置**完全不同（写占位 / 直接返回 / 补一次 FAILED 落态），折成 bool 就必然要
+# 在调用侧再猜一次"false 是哪一种"，而这正是 N2 那条竞态当初被写错的地方。
+_STALL_INSTALLED: Final = "installed"
+_STALL_PUBLISHED: Final = "published"
+_STALL_SETTLED: Final = "settled"
 
 _PROVISION_PHASE_TEXT: Final[Mapping[str, str]] = {
     "download": "下载引擎中…",
@@ -480,6 +488,13 @@ class MaaRuntime:
         # 存对象而不是 bool 是为了能在装载真的成功时**按身份**清掉它：
         # 只清自己写的那一条，别的错误（比如一次真实 adb 掉线）不许被抹掉。
         self._load_stall_error: EngineError | None = None
+        # **哪一份 flight 已经公布过结论**（⑩ N2 窄竞态的另一半）。
+        # 存 flight 身份而不是 bool / 计数器：超时分支要判的正是"**我等的这一份**有没有
+        # 给出结论"。bool 会被上一轮/下一轮的 True 污染；计数器只能靠"等之前拍快照"比较，
+        # 而"线程在我拍快照之前就成功、结果在我超时之后才被我看见"这条缝它盖不住
+        # （公布发生在 future 置 done **之前**，中间差着一次 `set_result`）。
+        # 身份比较对陈旧值天然免疫：旧 flight 的登记不会被我误认成自己。
+        self._load_published_flight: Future[None] | None = None
         # 本进程是否曾经"等装载等到超时"（粘性，只在新一轮引导开始时归零）。
         # 与 `_load_stall_error` 分开：error 会被成功清掉，而这个事实**不该**跟着消失
         # —— 否则"这下怎么慢了一分钟"在事后快照里再也查不到。
@@ -533,7 +548,16 @@ class MaaRuntime:
 
     @property
     def last_error(self) -> EngineError | None:
-        """最近一次失败的异常。**派生快照**，不是可变共享字段。"""
+        """最近一次**当前仍然成立**的失败原因。**派生快照**，不是可变共享字段。
+
+        清空点一共四处（其余地方一律只写不清）：
+          * :meth:`_start_download` —— 新一轮引导开始，上一轮的准备阶段错误全部过期；
+          * :meth:`_clear_stale_provision_error` —— 进 ``LOADED`` 时按**错误码家族**
+            （``PROVISION_CODES``）清，运行期故障（``AdbDisconnected`` 等）不在家族里，
+            因此不会被顺带抹掉；
+          * :meth:`_publish_load_success` —— 按**对象身份**清掉"装载等超时"那条占位；
+          * :meth:`connect` 的成功出口 —— 连上了就是"现在没有故障"，无条件清。
+        """
         return self._last_error
 
     @property
@@ -994,12 +1018,27 @@ class MaaRuntime:
             if link_down is not None:
                 raise link_down
             if not self._is_connected():
-                self._set_state(EngineState.LOADED)
-                raise AdbDisconnected(
+                # 状态说 READY、C 侧探针却说没连着：必须落回 `LOADED`，而且**这条掉线原因
+                # 必须落进 `last_error`**。
+                #
+                # 旧实现只 `_set_state(LOADED)` 就 raise：用户拿到一句"掉线"，事后
+                # `status_snapshot()['error']` 却是 `None` —— 原因被 `raise` 带走了，
+                # 谁都没留下记录。快照说"loaded 但没错误"、用户说"刚才提示我掉线"，
+                # 这是同一类"文案与诊断不一致"（A1920 同源）。
+                #
+                # 走 `_sink_to_loaded()` 而不是手写"写 error + 落状态"两行：它是"沉到
+                # LOADED"的**唯一收口**（写 error → 丢会话缓存 → READY→LOADED），
+                # 与 `note_link_down()` / `mark_degraded()` 同一条路径；手写就是第二份真相，
+                # 下次加字段（比如会话缓存里再多一样）又会漏一处。
+                #
+                # `raise` 序列不变：仍然是 `AdbDisconnected`，仍然在状态落定之后抛。
+                exc = AdbDisconnected(
                     address=self._address,
                     why="engine state was READY but is_connected() is false",
                     adb_path=self._adb_path,
                 )
+                self._sink_to_loaded(exc)
+                raise exc
             return
         if self._state is EngineState.FAILED and isinstance(self._last_error, EngineLoadFailed):
             raise self._last_error
@@ -1042,6 +1081,24 @@ class MaaRuntime:
         # 会永久挂在状态页上（用户会以为现在也慢）。
         self._load_wait_timed_out = False
         self._load_stall_error = None
+        # **无条件**清 `last_error`：走到这里必然意味着"要下/要装一份新引擎"
+        # （`bootstrap` 在 `READY`/`LOADED` 已经提前返回，缺引擎才会落到这里），
+        # 所以此刻磁盘上没有可用引擎、也就不存在"正在生效的运行期故障"可被抹掉 ——
+        # 而上一轮的下载/校验/解压/装载错误在**新一轮开始**这一刻已经过期。
+        #
+        # 不清的后果（复审原文）：下载被取消或失败 → 重下成功 → 用户没配 `adb_address`
+        # → 状态是 `loaded` 却带着旧的 `download.cancelled` / `download_failed`；
+        # `handle_status` 照样播"最近一次故障码是…"，用户被推去修一个不存在的故障。
+        # 取消那条尤其明显：`cancel_download()` 为了"取消也要留痕"写了 CANCELLED，
+        # 而 `bootstrap(force=True)` 紧接着就 `_start_download()` —— 新一轮已经开始，
+        # 那条留痕不该跟到下一轮的结果里（它属于**上一轮**的结束，不是这一轮的原因）。
+        #
+        # 那"完整重装"（destroy → ABSENT → bootstrap）顺手清掉一条旧 `AdbDisconnected`
+        # 算不算抹掉真故障？**不算**：`destroy()` 已经把会话拆了，那条 error 描述的是
+        # 一个**已经不存在的**连接；"生效中的故障"必须有一个还活着的对象来承载，
+        # 这里没有。留下它反而会让新一轮的 fast-path 短路（见 `bootstrap` 对
+        # `FAILED` + `EngineLoadFailed` 的短路逻辑）与状态页读到一个双主语快照。
+        self._last_error = None
         self._set_state(EngineState.DOWNLOADING)
         self._emit(0, _PROVISION_PHASE_TEXT["download"])
         self._download_task = asyncio.create_task(self._run_provision(), name="maa-provision")
@@ -1481,6 +1538,8 @@ class MaaRuntime:
             "装不起来、要人介入"。
           * 线程**已经结束**（超时与完成撞在同一刻）→ 真因已由 ``_load_chain`` 公布，
             这里只补一次 ``FAILED`` 落态（与旧行为一致），**不覆盖** ``last_error``。
+          * 线程**已经公布过结论、但 flight 还没被置 done**（N2）→ 同上：不写占位。
+            这一段不能用"先查 ``flight.done()`` 再写占位"两步来做 —— 见 :attr:`_load_published_flight`。
 
         **"晚到的成功"怎么收尾（A1898 ⑩）**：这条线程成功时 ``_load_chain`` 会调
         :meth:`_publish_load_success` 把上面那条占位 ``last_error`` 清掉，并把状态推到
@@ -1523,22 +1582,37 @@ class MaaRuntime:
                 return
             raise
         except asyncio.TimeoutError:
-            if flight.done():
-                if self._state is EngineState.UNPACKED:
-                    self._set_state(EngineState.FAILED)
-                return
-            # 仍在飞：**不落 FAILED**（见 docstring）。`last_error` 只说明"我等到超时了"，
-            # 不代表装载失败；线程稍后会用真正的结果改写它。
+            # 「我等到了超时」是**事实**，不论下面走哪个分支都要留痕（粘性的，
+            # 只在新一轮引导时由 `_start_download` 归零）。旧实现只在"仍在飞"那一条
+            # 分支里置它，另外两条（flight 恰好完成 / 线程已公布结论）明明是同一件事
+            # 却没留痕 —— 那两条恰恰是"事后想查'为什么慢了'时最需要痕迹"的路径。
+            #
+            # ⚠️ A1920 定案：**有意扩到三条分支**，不是回归。判据是 docstring 那句
+            # "本进程曾经等到装载超时" —— 到点了就是到点了，与线程当时在干什么无关。
+            # 改回去之前先想清楚：这三条里只有第一条落占位，"有占位"与"留过痕"本来就是
+            # 两件事（`load_inflight` 那一位承担"现在还在装吗"）。
+            self._load_wait_timed_out = True
             placeholder = EngineLoadFailed(
                 library_path=self.layout.library_path,
                 symbol=None,
                 reason=f"load still running after {self._load_timeout}s",
             )
-            self._last_error = placeholder
-            # 把这条 error 的**身份**记下来（⑩ 的接手面）：线程随后成功时，只有它允许
-            # 被 `_publish_load_success` 清掉 —— 换成一个 bool 就会连带清掉别处的错误。
-            self._load_stall_error = placeholder
-            self._load_wait_timed_out = True
+            outcome = self._claim_stall_placeholder(flight, placeholder)
+            if outcome == _STALL_PUBLISHED:
+                # 线程已经给出了**结论**（真因/真成功），它自己会（或已经）落态；
+                # 这里写占位就是拿"我等到超时了"去尾随一个已知的真结果 —— 而且那条
+                # 占位**永远不会**被清（清它的 `_publish_load_success` 已经跑过了）。
+                logger.debug(
+                    "load chain published its own outcome while we timed out; "
+                    "not installing the stall placeholder"
+                )
+                return
+            if outcome == _STALL_SETTLED:
+                # 超时与完成撞在同一刻，且不是经由 publish（例如 flight 被外部取消）：
+                # 真因已由 `_load_chain` 公布过，这里只补一次落态，**不覆盖** last_error。
+                if self._state is EngineState.UNPACKED:
+                    self._set_state(EngineState.FAILED)
+                return
             logger.warning(
                 "load chain still running after %.1fs; not marking FAILED — the daemon "
                 "thread keeps going and publishes LOADED/FAILED itself (load_inflight=True)",
@@ -1557,6 +1631,71 @@ class MaaRuntime:
             )
             self._set_state(EngineState.FAILED)
 
+    def _claim_stall_placeholder(
+        self, flight: Future[None], placeholder: EngineError
+    ) -> str:
+        """装载等超时的占位能不能写下去：判据与写入在**同一把** ``_load_lock`` 里（⑩ N2）。
+
+        为什么需要一把锁而不是"写完占位后再复核一次状态"：复核只能把窗口**缩小**，
+        它不是原子性的 —— 线程依旧可以在"复核"和"再次写入"之间公布成功。锁是唯一能
+        把"判"和"写"合并成一个不可分割步骤的东西，而这里恰好只需要临界区内的两次赋值
+        （没有 ``await``、没有 I/O、没有 C 调用），代价接近零。
+
+        Returns:
+          * :data:`_STALL_INSTALLED` —— 线程还没给出结论，占位已写入（并在
+            ``_load_stall_error`` 里留下**身份**，供 ``_publish_load_success`` 事后按身份清）；
+          * :data:`_STALL_PUBLISHED` —— 这份 flight 已经公布过结论（成功或失败）。
+            公布发生在 flight 被置 done **之前**，所以这个判据**必须**用 flight 身份，
+            不能用 ``flight.done()``：那就是 N2 那条微秒级窗口的形状；
+          * :data:`_STALL_SETTLED` —— flight 已 done 但没经由 publish（例如被外部取消），
+            真因由 ``_load_chain`` 公布，调用方只需补一次落态。
+
+        **锁序**：本方法只持 ``_load_lock``，临界区内不调用任何会取别的锁的东西
+        （不 ``_set_state``、不 ``_emit``、不碰 provision 的文件锁 ``_exclusive_lock``）；
+        反方向也没有 —— ``_ensure_load_flight`` / ``_on_load_flight_done`` 同样只取这把锁。
+        因此不会与下载侧的 ``_exclusive_lock`` 形成嵌套死锁。
+        """
+        with self._load_lock:
+            if self._load_published_flight is flight:
+                return _STALL_PUBLISHED
+            if flight.done():
+                return _STALL_SETTLED
+            self._last_error = placeholder
+            # 把这条 error 的**身份**记下来（⑩ 的接手面）：线程随后成功时，只有它允许
+            # 被 `_publish_load_success` 清掉 —— 换成 bool 会连带清掉别处的错误。
+            self._load_stall_error = placeholder
+            return _STALL_INSTALLED
+
+    def _clear_stale_provision_error(self) -> None:
+        """进 ``LOADED`` 时清掉**上一轮准备阶段**留下的错误（按错误码家族判，不按状态判）。
+
+        为什么需要第二个清空点（第一个是 ``_start_download`` 的无条件清）：进 ``LOADED``
+        的路不只"下载链走完"这一条 —— 用户手动把解压结果放进 ``data_path("maa")``、
+        ``bootstrap`` 发现三件套齐全就直接装载，**根本没经过** ``_start_download``。
+        上一轮失败的痕迹（``download_failed`` / ``hash_mismatch`` / ``unpack_failed`` /
+        ``layout_invalid`` / ``load_failed``）会原封不动留下，于是快照变成
+        "``state=loaded`` + 一条下载故障"，``handle_status`` 播"最近一次故障码是…"，
+        用户跑去修一个早就被新引擎取代掉的问题。
+
+        为什么按**家族**判（``exc.code in PROVISION_CODES``）而不是"进 LOADED 就清"：
+        复审要求里有反面守卫 —— ``_sink_to_loaded()`` 会带着一条 **``AdbDisconnected``**
+        落到 ``LOADED``（掉线就是 READY→LOADED）。那是**运行期**的真实故障，抹掉它等于
+        "拿一个 bug 换另一个"（用户看到"已连接可用"的引擎，却查不到为什么截不了图）。
+        ``PROVISION_CODES`` 恰好就是"准备/引导"这一族（errors.py 已经按**处置**给它分好
+        了类），运行期码（adb / capture / guard）不在里面，家族判据天然把它们保住。
+
+        为什么不按 ``phase`` 标记判：进度阶段（``download``/``verify``/…）在 ``LOADED``
+        之前就被 ``_reset_progress()`` 清空了，用它判等于"永远判不出上一轮是什么错"；
+        而错误码是**随异常一起活着**的，只有它能在事后回答"这条 error 属于哪一段"。
+        少一个字段（phase 标记）就少一处"两处写入必须同步"的维护点。
+        """
+        error = self._last_error
+        if error is None:
+            return
+        code = error.code
+        if code is not None and code in PROVISION_CODES:
+            self._last_error = None
+
     def _publish_load_failure(self, exc: EngineError) -> None:
         """把**线程里**发生的装载失败公布到状态机上（幂等）。
 
@@ -1566,9 +1705,17 @@ class MaaRuntime:
 
         占位 error 在这里**作废**：真因已经来了，就不再允许"成功后清掉"那条路径去动它
         （时序上不该发生，但身份标记一旦留错就会在下一次成功时误清一条真实故障）。
+
+        **"我这份 flight 公布过了"必须和现场的写入同一把锁**（⑩ N2）：`_load_engine` 的
+        超时分支靠它判断"该不该再写占位"，两步之间若没有共同的临界区，就存在"线程公布
+        成功 → 占位后写 → 永不清理"的顺序。
         """
-        self._load_stall_error = None
-        self._last_error = exc
+        with self._load_lock:
+            self._load_published_flight = self._load_flight
+            self._load_stall_error = None
+            self._last_error = exc
+        # `_set_state` 放在锁外：它可能抛 `EngineNotReady`，而临界区里只做赋值 ——
+        # 既不给锁引入"短暂持有 + 异常"的复杂度，也保证锁从不跨状态迁移。
         if self._state is EngineState.UNPACKED:
             self._set_state(EngineState.FAILED)
 
@@ -1581,12 +1728,18 @@ class MaaRuntime:
         而引擎此刻**是可用的**（`ensure_ready()` 会按 loaded 报"要连接"，不会拦他）。
 
         为什么按**身份**清而不是按状态清：`LOADED` 这个状态还有别的入口（例如
-        `_sink_to_loaded()` 会带着一条 `AdbDisconnected` 落到这里）。在状态上做
-        "进 LOADED 就清 error" 会把一次真实的掉线原因抹掉 —— 那是拿一个 bug 换另一个。
+        `_sink_to_loaded()` 会带着一条 `AdbDisconnected` 落到这里），而
+        `_clear_stale_provision_error()` 只清**准备阶段家族**的码；一条运行期连接故障
+        在家族之外，靠家族判据就保住了。身份判据仍必须留着：幂等快路走完时状态**已经**
+        是 `LOADED`，`_set_state` 会提前返回、不走家族的清 —— 那条占位只能靠这里收掉。
+
+        清完之后占位就不再指任何东西：下一次超时会写一条**新的**，不会误清别人的。
         """
-        placeholder, self._load_stall_error = self._load_stall_error, None
-        if placeholder is not None and self._last_error is placeholder:
-            self._last_error = None
+        with self._load_lock:
+            self._load_published_flight = self._load_flight
+            placeholder, self._load_stall_error = self._load_stall_error, None
+            if placeholder is not None and self._last_error is placeholder:
+                self._last_error = None
 
     def _load_chain(self) -> None:
         """**跑在 ``maa-load`` 线程上**：装载三步 + 失败自我公布（⑩ M4）。
@@ -2510,6 +2663,13 @@ class MaaRuntime:
         if new not in allowed:
             raise EngineNotReady(state=self._state.value, required=(new.value,))
         self._state = new
+        if new is EngineState.LOADED:
+            # 放在**唯一的状态写入口**里，而不是 `_load_chain_inner`：进 `LOADED` 的入口
+            # 现有五个（`create_instance` / `_load_chain_inner` 幂等快路 / `_sink_to_loaded`
+            # / `ensure_ready` 的 READY→LOADED / 未来新增的），漏掉任何一个都会让
+            # "装好了却带着上一轮的准备阶段错误"重新出现。清法本身按**错误码家族**判，
+            # 不按状态判 —— 理由见 `_clear_stale_provision_error`。
+            self._clear_stale_provision_error()
 
     def _is_connected(self) -> bool:
         if self._adapter is not None:

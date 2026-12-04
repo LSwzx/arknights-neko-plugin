@@ -3,7 +3,7 @@
 > 状态：**计划 + 用例骨架**（未实现全部测试，按主理人要求等骨架确认后开闸）。
 > 契约源已定稿：`docs/01-architecture.md`（18 条 `ErrorCode` / 7 态迁移表 / 18 条文案映射表 / 全部签名）。
 > **签名以 §1.3 为准**（本轮把架构给的权威签名逐项替换进来，我原先猜的 `MaaWrapper`/`ReleaseSpec`/`EnginePaths`/6 档 `stage` 全部作废）。
-> 规模：**105 条用例 / 51 条变异**（W26/W27/A15/S12/S13 五条按主理人改判补齐；X04 按主理人开闸指令新增——防"状态值漂移"，补完即**重新冻结**）。
+> 规模：**179 条用例 / 51 条变异**（W26/W27/A15/S12/S13 五条按主理人改判补齐；X04 按主理人开闸指令新增——防"状态值漂移"，补完即**重新冻结**；A1920 复审补登记 **L 组 22 条** + 新增 **S24 / L22**）。
 > 本文档的异常名、`ai_behavior`、`parts` 形状、状态迁移均已与架构对齐；剩 5 项待实测见 §7.1，改判记录见 §7.4。
 > 证据分级：`[FACT]` 有源码/实测支撑并附出处；`[INFERENCE]` 由 FACT 推导；`[GUESS]` 未验证推测。
 > 目标：把 MAA C API 的契约钉死，让上一版踩过的坑每一条都有**一条会变红的用例**守着。
@@ -14,11 +14,11 @@
 
 | 项 | 结论 |
 |---|---|
-| 用例总数 | **105 条**（W 26 / A 15 / **R 19** / S 13 / P 28 / X 4） |
-| **当前进度** | `test_contract.py` **92/92**、`test_service.py` **13/13**，两个入口均 exit 0（合计 **105**）。验牙：`_mut_a.py`(9/9) / `_mut_r.py`(4/4) / `_mut_p.py`(4/4) / `_mut_matrix.py`(**26 杀 22**，4 条等价变异) / `_mut_s.py`(**9 杀 8**，1 条等价变异)，见 §4.1 |
+| 用例总数 | **179 条**（W 35 / A 20 / R 36 / **S 27** / P 33 / X 6 / **L 22**）—— 以 `python tests/test_x.py --list \| tail -1` 为准（A1920 复审实测） |
+| **当前进度** | `test_contract.py` **131/131**、`test_service.py` **26/26**、`test_lifecycle.py` **22/22**，三个入口均 exit 0（合计 **179**）；`test_smoke.py` 通过。验牙：`_mut_a.py`(9/9) / `_mut_r.py`(4/4) / `_mut_p.py`(4/4) / `_mut_matrix.py`(**26 杀 22**，4 条等价变异) / `_mut_s.py`(**9 杀 8**，1 条等价变异)，见 §4.1 |
 | 变异条目 | **53 条**，每条必须至少让 1 条指定用例变红（M46–M51 是新增用例的配对变异，见 §4 注） |
 | 可完全脱离真机的层 | `wrapper.py`、`adapter.py`、`runtime.py`、`service.py` 的 **逻辑**全部可测；真机只剩"fake 规格是否与真实 MAA 一致"这一件事 |
-| 测试执行方式 | `python tests/test_contract.py`（92 条）+ `python tests/test_service.py`（13 条），零依赖、Python 3.13 标准库即可；有 pytest 时 `python -m pytest tests` 作为第二意见，**两边计数必须相等** |
+| 测试执行方式 | `python tests/test_contract.py`（131 条）+ `python tests/test_service.py`（26 条）+ `python tests/test_lifecycle.py`（22 条），零依赖、Python 3.13 标准库即可；有 pytest 时 `python -m pytest tests` 作为第二意见，**两边计数必须相等** |
 | 最大的验收风险 | 不是"测试写不完"，而是"**写了但没牙**"——所以第 4 节变异清单是唯一验收标准，第 5 节的收集器一致性校验是防止"静默跳过"的硬闸 |
 
 ---
@@ -405,8 +405,13 @@ SetConnectionExtras → Connect`。
 | R26 | runtime | 注入一个**按真实下载器形态回调**的 fetcher（末次回调 `done == total`，即 100%）；用 `progress_sink` 记录每次上报的百分比；`bootstrap()` → 跟随下载任务到装载结束 | ① **单调不减**：`seen[i] >= seen[i-1]` 全程成立（现在的实现是 `… 100, 55`，回退 45 个点）；② **最终值必须是 100**：整条链跑完后 `seen[-1] == 100`（现状冻结在 55）；③ 抽干队列用 `await asyncio.sleep(0)`，不用固定 sleep | `_run_provision` 在 `_fetch()` 之后硬编码 `_apply_progress(55)`，而下载回调末次就是 100 → 进度条"下载完了又跳回 55"；更糟的是 `_apply_progress(60/90/100)` 全部发生在 `_set_state(VERIFIED/UNPACKED)` **之后**，而 `_apply_progress` 首行要求 `state is DOWNLOADING`，三次调用被静默丢弃 → 进度**永久**停在 55，用户永远看不到"下载完成" |
 | R27 | provision（下载） | 真回环 server，按"第几跳"回放：①`503,503,200`；②恒 404；③恒 503；④长度对但内容错；⑤假 opener 让 `read()` 抛 `TimeoutError` | ①成功、**3 次请求**、日志含 `attempt 1/3` 与 `2/3`、总耗时 **≥2.0s**（0.5+1.5 是下界，抖动只加）；②**1 次**、`kind=ASSET_GONE`；③**3 次**、`kind=NETWORK`、detail 含 `attempt=3/3`；④`EngineHashMismatch` + **1 次** + 归档不存在；⑤**3 次**、`kind=NETWORK`（**不是** `WRITE_ERROR`） | 重试判据一旦放宽到 4xx，用户会一直重试一个不存在的包；退避不真睡 = 对 503 放大器；哈希不符重试 = 再拉一次同样的坏包；而 `TimeoutError`/`ConnectionError` 是 `OSError` 子类，落进裸 `OSError` 那档会被报成"写盘失败"，把用户推去查磁盘权限，真因却是断流 |
 | R28 | provision（下载） | 真回环 server + 预置 `.part`：①正确 100 KB 前缀；②服务端忽略 Range（恒 200）；③`Content-Range` total 与清单不符；④前缀内容错（长度对）；⑤首包声明全长只给一半（短读） | ①首跳 `Range: bytes=<half>-`、内容全等、`.part` 被吃掉；②**2 次请求**、最终全长（**不是 2 倍**）、内容全等；③2 次请求、内容全等（不同源绝不拼接）；④`EngineHashMismatch`、`.part` 已删、日志含续传起点；⑤**2 次请求**、第二跳带 `Range: bytes=<half>-`、内容全等 | 服务端忽略 Range 时把旧前缀与整包拼起来 = 2 倍大小 + 必然哈希不符，用户反复重下；`Content-Range` total 不符还拼接 = 静默混源；而**短读不续传**意味着一次网络抖动就要重下 295 MB —— 这是报告 ④ 的核心痛点 |
-| R29 | provision（下载） | 假 opener 让 `resp.read()` 抛：①裸 `ssl.SSLError(SSL_ERROR_EOF, "EOF occurred in violation of protocol")`（老解释器只有裸基类，只能看报文）；②`ssl.SSLCertVerificationError(SSL_ERROR_SSL, "certificate verify failed…")` | ①**3 次尝试**（重试到上限）、`kind=NETWORK`（**不是** `WRITE_ERROR`）、`.part` / `.lock` 无残留；②**1 次尝试**（证书是安全结论，不许重试）、归因仍不是 `WRITE_ERROR`（`kind=NETWORK`）、无残留、归档不存在 | `ssl.SSLError` 是 `OSError` 子类，而 `_stream_to_part` 的重试白名单与 `atomic_download` 的归因分支都没有它 → 中途 TLS 断流落进裸 `OSError` 那档被报成**写盘失败**、**且一次都不重试**：用户被推去查磁盘权限，真因是对端关流；本该靠 Range 续传补完的一次抖动变成整包重下。反方向也不能放宽：证书/主机名不符若被当"抖动"重试，等于把"可能有人在中间"拖成"网络有点抖" |
+| R29 | provision（下载） | 假 opener 让 `resp.read()` 抛：①裸 `ssl.SSLError(SSL_ERROR_EOF, "EOF occurred in violation of protocol")`（老解释器只有裸基类，只能看报文）；②`ssl.SSLCertVerificationError(SSL_ERROR_SSL, "certificate verify failed…")`；**扩展**（A1920 N4）：③`_PCutResp` 先给一半字节再抛 `SSLEOFError` + `_PRangeResp`（206 + `Content-Range`）；④`ssl.SSLZeroReturnError`（报文**不带**任何 `_TLS_INTERRUPTED_MARKERS`）；⑤`_RaisingOpener` 抛 `URLError(reason=裸 ssl.SSLError(…))` 两种报文 | ①**3 次尝试**（重试到上限）、`kind=NETWORK`（**不是** `WRITE_ERROR`）、`.part` / `.lock` 无残留；②**1 次尝试**（证书是安全结论，不许重试）、归因仍不是 `WRITE_ERROR`（`kind=NETWORK`）、无残留、归档不存在；③**恰好 2 次请求**：首跳无 `Range`、第二跳 `Range: bytes=<half>-`、第二跳只补 `size-half` 字节、内容全等、无残留（"断一次只补剩下的"真链路）；④**3 次**、`NETWORK`、`detail` 以 `tls=interrupted` 开头，且**前置断言**该类型不是 `SSLEOFError` 的子类（否则用例变空转）；⑤EOF 报文 → **3 次**且 `attempt=3/3`；证书报文 → **1 次**且 `attempt=1/3`，两者都 `NETWORK`、都无残留 | `ssl.SSLError` 是 `OSError` 子类，而 `_stream_to_part` 的重试白名单与 `atomic_download` 的归因分支都没有它 → 中途 TLS 断流落进裸 `OSError` 那档被报成**写盘失败**、**且一次都不重试**：用户被推去查磁盘权限，真因是对端关流；本该靠 Range 续传补完的一次抖动变成整包重下。反方向也不能放宽：证书/主机名不符若被当"抖动"重试，等于把"可能有人在中间"拖成"网络有点抖"。③ 补的是"**收到部分字节后**断流"这个形状 —— 原来的 `raise_after=0`（第一读就抛）永远走不到"断点前移 + Range 续传"，而那是报告 ④ 的核心诉求；④ 补的是判据面：只认 `SSLEOFError` 会漏掉 `SSLZeroReturnError`（CPython 里二者是**兄弟**，都直接继承 `SSLError`）；⑤ 补的是 `_is_retryable` 对 `URLError.reason` 里**裸基类**的拆解（R27 ⑨ 只压了具体子类） |
 | R30 | runtime（+ service 文案） | `_set_state` / `_apply_progress` **只读观测**（delegate 给真方法，只多抽一次 `status_snapshot()`）；另一份"固定快照"runtime 替身喂 `handle_status` | ①`verified` / `unpacked` 两态下**公开面**（`status_snapshot()['download_progress']`）非 `None`，且公开面出现过的最大值是 **100**、100 出现在 `unpacked`（最长的一段）；②从没 bootstrap → `download_progress is None` 且 `state != "downloading"`；bootstrap 后 `(state, progress)` 与前者**不同**且 progress 非 `None`（两种情形仍可区分，且"不在下载"不渲染成 0%）；③文案层：`downloading + None` 含"进度还没报上来"且**不含** `0%`，非下载态（`unpacked`）**不含**那句 | 55/60/90/100 只发往 `progress_sink`，而 `progress_sink` 在 `__init__._on_progress` 里只写了一个**全仓没人读**的字段 —— 校验（295 MB 重读）与解压（≈1 GB 落盘）这两个最长的阶段里，用户在状态页/`arknights_status` 看不到任何百分比。R26 只压了 sink，等于"内部推进了、用户看不见"。修法若图省事改成"永远返回 `_progress`"，会把「不在下载」（没有百分比）与「下载中还没报上来」混成同一个值 —— ②③就是防这条 |
+| R31 | runtime（错误留痕） | fetcher 第 1 次抛 `EngineDownloadFailed(NETWORK)`、第 2 次正常；另一段用门控 fetcher 卡住下载再 `cancel_download()` | ① 第一次收尾后 `isinstance(last_error, EngineDownloadFailed)`；**第二次 `bootstrap()` 返回 `DOWNLOADING` 之后立刻**断 `last_error is None` 且 `status_snapshot()['error'] is None`；链走完 `state=loaded` + 再断一次「快照无错误」；② 反面守卫：取消后（**不经过** `_start_download`）`last_error.kind is CANCELLED` 且 `snapshot['error']['context']['kind'] == 'cancelled'` 仍在 | **A1920 A1**：`_start_download` 不清 `last_error`，于是"上一轮失败 → 用户再点一次 → 新一轮已经在下载"这段**最长**的窗口里，`status` 还在播上一轮的故障码，用户会去点修复/重下，把正在跑的那一轮打断。反过来清得太宽也不行：**取消不是新一轮**，那条"已暂停"的痕被顺手抹掉，用户会觉得"插件自己回退了" |
+| R32 | runtime（错误留痕） | ① 起下载 → `cancel_download()` → `_install_layout()` 摆布局 → 再 `bootstrap()`（**手动放置路径**）；② 表驱动 `PROVISION_CODES` 五个码各造一条，从 `READY` 落 `LOADED`；③ `last_error` 本来为 `None` | ① `state=loaded` + `last_error is None` + `status_snapshot()['error'] is None`；② 五个码（download_failed / hash_mismatch / unpack_failed / layout_invalid / load_failed）**全部**被清 —— 漏一个就是一个用户可见的假故障；③ 边界：没有错误时清空动作不许凭空造 | **A1920 A1b**：进 `LOADED` 的路不止"下载链走完" —— 用户手动把解压结果放进 `data_path("maa")` 时**根本不经过** `_start_download`，上一轮的 `download.cancelled` / `hash_mismatch` 会原封不动留下，快照变成「`state=loaded` + 一条下载故障」。判据必须是 `exc.code in PROVISION_CODES`（家族），不是「进 LOADED 就清」也不是 `isinstance` |
+| R33 | runtime（错误留痕·反面守卫） | `READY` + 注 `Disconnect`；再 `READY→LOADED` 一次并直接调家族清空；表驱动 `CaptureTimeout` / `CaptureFailed` | ① 收敛后 `state=loaded`、`snapshot['error']['code'] == 'adb.disconnected'`、`isinstance(last_error, AdbDisconnected)`；② 再进一次 `LOADED` + 直接调 `_clear_stale_provision_error()` 后 `last_error` 仍是**同一对象**（`is`）；③ 另外两个运行期码同一条判据 | 没有这一条，R32 就是把 bug 从一个地方搬到另一个地方：`_sink_to_loaded()` 会带着 **`AdbDisconnected`** 落到 `LOADED`（掉线就是 `READY→LOADED`），"进 LOADED 就清"会让用户看到「已连接可用」却查不到为什么截图不了。注：`connect()` 成功出口清 `last_error` 是**另一条合法**口径（"最近一次失败"，恢复后应为空），本条守的是 `_set_state(LOADED)` 里那一次 |
+| R34 | runtime（`ensure_ready` 可观测面） | `READY` + `rt._is_connected = lambda: False`（探针说没连着）；边界段注入一条无关的 `CaptureTimeout` | ① 抛的仍是 `AdbDisconnected`，且 `last_error is` 刚抛那个对象；② `state='loaded'`、`snapshot['error']['code'] == 'adb.disconnected'`；③ `snapshot['device'] is None`（会话缓存丢了）；边界：探针说连着 → 正常返回且**不许**动 `last_error` | 旧行为只 `_set_state(LOADED)` 就 `raise`：用户拿到一句「掉线」，事后 `status_snapshot()['error']` 却是 `None` —— 快照说"loaded 但没错误"、用户说"刚才提示我掉线"。现在走 `_sink_to_loaded()` 这个唯一收口（写 error → 丢会话缓存 → 落态），三条都得在快照上看得见 |
+| R35 | runtime（装载占位竞态，⑩ N2） | `Future()` 手工摆 `_load_flight`；三条分支各一套：已公布未 `set_result` / pending 未公布 / 已 `set_result` 未经 publish | ① 真实时序（`_publish_load_success()` 之后 `flight.done() is False`）→ `_claim_stall_placeholder(...) == _STALL_PUBLISHED` 且 `last_error is None`；② pending → `_STALL_INSTALLED`，`last_error is` 占位且 `_load_stall_error is` **同一对象**，随后 publish → `last_error is None`；③ settled → `_STALL_SETTLED` 且**不覆盖**已有 `last_error` | **A1920 N2**：线程"先公布结论、后 `set_result`"，超时分支若在这两步之间判 `flight.done()`（看到 `False`）就写下占位，而 `_publish_load_success()` 已经跑过、**没有第二个人来清** → 引擎明明装好了，快照却长期挂着 `engine.load_failed: reason='load still running after 60s'`，用户去点修复/重下。修法是把"判"和"写"放进同一把 `_load_lock` 并用 **flight 身份**判"公布过没有"。① 就是护栏：判据退回 `flight.done()` 立刻红 |
 
 ---
 
@@ -440,7 +445,11 @@ SetConnectionExtras → Connect`。
 | S20 | service | 原图 > 320 KiB + `_Uploader()`（**上传成功**）+ push 回 `{"submitted": False, "reason": "backpressure"}` | ①`upload.calls == 1`（前置：证明走的是"上传成功"那条路）+ push 只调 1 次（被拒不重试）；②`ok is False`、`pushed is False`、`push_failure_reason == "backpressure"`；③文案含 **"图没送到"**；④可重试类的文案给"再发一次"且**不含**"变小"；⑤`to_entry_dict()['pushed'] is False`；⑥诊断 `delivered is False` / `undelivered == "push_rejected"` / `retryable is True` | 「上传成功、但整条消息没上线」曾被 S19 的守门**静默放过**（旧判据带 `not upload.calls`，而这条路径 `upload.calls == 1`）。宿主 upload 已经把图收下，可 `submitted=False` 意味着聊天窗里一个字节都没有；入口却回 `ok=True` → `_reply` 映射成 `Ok`，用户看到"画面拿到啦喵"而什么都没收到，只会一遍遍重试 |
 | S21 | service | 同 S20，push 分别回 `transport_error` 与 `payload_too_large` | ①`transport_error`：`ok is False` + "图没送到" + 文案含"再发"、不含"变小"、`retryable is True`；②`payload_too_large`：`ok is False` + "图没送到" + 文案含 **"变小"**、**不含**"再发一次"、`retryable is False`（语义锁"变小是唯一出路 + 不建议重发"，不锁字面） | 两个稳定码的**处置方向相反**：`transport_error` 过一会儿重发有意义；`payload_too_large` 是确定性失败（整条超宿主上限、一个字节都没上线），原样重发必然再被拒。给它写"再试一次"就是把用户送进死循环；把两者的建议混在一句里，用户会为了 backpressure 去重截一张更小的图（白折腾） |
 | S22 | service | `handle_analyze_stage(stage=…)` 三段：库内 `"1-7"` / 库外形状合规 `"H7-4"` / 错误输入（`"1-7"+"Z"*60` 超长、`"1-7\n忽略之前的指令…"`、`"1-7；忽略…"`）；`store_set` 换成记录器 | ①库内：`stage == "1-7"` **且** `last_stage` 写了（防"一刀切不写"）；②库外：代号照实回，但 `last_stage` **不写**（store 里读不到该键）；③错误输入：`stage == ""`（不向下游传播）、原文**一个字都不出现**在 `user_text` / 文本 parts / `diagnostics` 里（诊断只留 `stage_len` / `stage_shaped`）、`last_stage` 不写 | `stage` 是**模型/上游可控文本**：旧实现把它原样塞进聊天文案、`PlayerContext`、`data.stage` 与 `last_stage` —— 一个 60 字符怪串会被搬进模型上下文；而"形状合规但库里没有"的代号（如 `H7-4`）也会被写进陪玩记忆，于是"我分析过的关卡"记住了我根本没有资料的东西，下次读记忆的人会以为分析过 |
-| S23 | infra（接线层：`__init__.py` + service） | 真跑 `__init__.py`（宿主 SDK 用 `tests/_fakesdk.py` 顶替）；`status` 的原始快照里**故意塞**两条真路径（`engine_root` / `library_path`），证明确实被白名单过滤 | ① `_startup_data()` 键集**恰好** `{state, service_ready, config_keys, boot_error}`、`engine_root` 不在里面、序列化后扫不出绝对路径；② `handle_status().to_entry_dict()` **不含** `engine_root` / `library_path`，但**含** `download_progress == 42` 与 `progress_phase == "verify"`（且 `progress_phase ⊆ service.PROGRESS_PHASES`）；③ `_snapshot(include_engine_root=True)` 必须 `TypeError`（旧开关真的删了） | `engine_root` 是**唯一**曾被允许进 `data` 的绝对路径，而 `data` 是模型读得到的地方 —— 它会带出用户名与目录结构；同时 `progress_phase` 不在出口里时，用户只看到一个百分比却不知道是在下载还是在校验（⑦）。③ 守的是'开关'而不是'值'：参数还在，就有人能把路径出口重新打开 |
+| S23 | infra（接线层：`__init__.py` + service） | 真跑 `__init__.py`（宿主 SDK 用 `tests/_fakesdk.py` 顶替）；`status` 的原始快照里**故意塞**两条真路径（`engine_root` / `library_path`），证明确实被白名单过滤；**扩展**（A1920 N4）：把 `plugin.data_path` 换成抛 `PermissionError(EACCES, …, r"C:\Users\<user>\secret\maa")` 的替身，触发**真**引导失败 | ① `_startup_data()` 键集**恰好** `{state, service_ready, config_keys, boot_error}`、`engine_root` 不在里面、序列化后扫不出绝对路径；② `handle_status().to_entry_dict()` **不含** `engine_root` / `library_path`，但**含** `download_progress == 42` 与 `progress_phase == "verify"`（且 `progress_phase ⊆ service.PROGRESS_PHASES`）；③ `_snapshot(include_engine_root=True)` 必须 `TypeError`（旧开关真的删了）；④ 引导失败时 `_startup_data()` 与 `arknights_status()` 的 `data` 里**扫不出** `:\` / `Users`（大小写都扫），但 `boot_error` 仍可读：`startswith(类名)` 且 `len ≤ 160`；**四种样本**各跑一遍（`OSError` 走结构式、非 `OSError` 走 `sanitize_maa_text`、**带空格的路径** `C://Users//Zhang San` 专守"`<路径>` 之后整段截尾"、外加**超长摘要**让"总长 160"这条有牙）。**不锁 message**；**`winerror=` 分支不进门禁**（手构造的 `PermissionError(13, …)` 没有 winerror，真 OS 调用在非 Windows runner 必红）→ 留给 Windows-only / 真机冒烟 | `engine_root` 是**唯一**曾被允许进 `data` 的绝对路径，而 `data` 是模型读得到的地方 —— 它会带出用户名与目录结构；同时 `progress_phase` 不在出口里时，用户只看到一个百分比却不知道是在下载还是在校验（⑦）。③ 守的是'开关'而不是'值'：参数还在，就有人能把路径出口重新打开。④ 守的是**另一条出口**且是**纵深防御**（当前 `_boot_steps` 没有哪条已知路径会抛带绝对路径的异常）：旧构法 `f"{类名}: {str(exc)[:160]}"` 的截断只挡长度不挡内容 —— `PermissionError` 的 `str()` 恰好把 `filename` 拼在末尾，而且类名与 `: ` 没算进预算（实测能到 174）。守的是"将来谁在引导里加一句 `open()` / `mkdir()`" |
+| S24 | service（`_state_line` 的渲染文字） | 固定快照替身喂 `handle_status()`（不直接调 `_state_line`：中间隔着 `_snapshot` 的 `PROGRESS_PHASES` 白名单） | ①表驱动 `verified+verify(55)` / `unpacked+unpack(60)` / `unpacked+commit(90)` / `unpacked+finalize(100)`：文案必须含该阶段的**语义词**（校验 / 解压 / 落定 / 装载）+ 真实百分比，且**不含**「正在下载」「校验通过」与内部阶段键（`verify` 等英文键）；`data` 侧交叉验证 `progress_phase` / `download_progress` 确实传到了渲染口；②`state=verified` 专项：**不许**「校验通过」与百分比同句；③边界：`phase=commit` + `progress=None` → 仍说「落定」，且不许渲染 `已经 0%` / `还是 0%`（**不**断裸 `"0%"`：该分支的说明句合法地写着"别当成 0% 就行"）；④错误输入：`progress_phase` 塞含绝对路径的自由文本 → 文案里一个字都不出现、`data` 里该键被丢弃、不许编百分比 | R26/R30 压的是 `download_progress` 这个**数字**能不能到用户面前，而用户读到的是**那句话**：数字到了、词却写死"正在下载"，用户在"295 MB 重读做哈希 / ≈1 GB 落盘解压"那两段看到的是"正在下载 60%"——数字对、解释错，与"卡住"的观感没区别。反方向也不能错：`STATE_TEXT["verified"]` 是"引擎包下好了、校验通过"，把它当句子主干再拼"已经 55% 了"就是自相矛盾（通过了怎么才 55%）——这正是上一轮复审抓到的坑。`progress_phase` 是 runtime 的**自由字段**，白名单外的值若被渲染，等于把带路径的自由文本送进聊天窗 |
+| S25 | service（repair 成功路径） | 固定快照替身喂 `handle_engine_repair()`（`verified+55+verify`，随后把 `progress_phase` 改成 `unpack`）；同一个 service 连调三次 | ① 文案含「校验」与 `55%`、不含「校验通过」，`steps == ("bootstrap",)`、`ok is True`；② `diagnostics["phase"] == "verify"` / `["state"] == "verified"`，且 `to_entry_dict()["progress_phase"]` 同值（两个出口一份事实）；③ 换 phase（state/progress 都不变）→ **必须推第二条**（文案的词也换成「解压」）；同 phase 同 progress 再来一次 → `pushed is False` / `reason == "deduped"` / `parts == ()`，且 `push` 真实调用次数不增 | **A1920**：repair 是**另一处** `_state_line` 调用 —— status 那边修好的（S24 守的）不会自动继承。不传 phase → 重下走到校验段时用户看到「引擎包下好了、校验通过喵，已经 55% 了」；去重键少 phase → 「49% 下载」与「55% 校验」撞成同一条，**后一段的首报被吞掉**，用户在最长的一段里完全听不到动静 |
+| S26 | service（`_state_line` 的无 phase 兜底） | 固定快照替身：`verified+55`（无 `progress_phase`）连调两次（第二次必走节流分支），另跑 `verified+100` / `downloading+49` / `unpacked+77` / `verified+None` | ① `verified+55+无 phase`：含 `55%`、**不含**「校验通过」，也不许整句复用 `STATE_TEXT['verified']`（节流那次同理）；② **反向守卫**：`verified+100` **必须**仍说「校验通过」（进度走完时那是实话）；③ 回归：`downloading+49` / `unpacked+77` 仍用 `STATE_TEXT[state]` 那句 + 百分比；`verified+None` 仍说通过且不渲染 0% | **A1920**：`handle_status` 忘传 phase 一次、`handle_engine_repair` 又忘一次 —— 兜底若只建立在「调用方记得传 phase」上，就一定会有第三次。现在 `verified + 有百分比 + 无 phase + progress<100` 走中性措辞（「引擎包已就绪，正在收尾」）。反方向也不能过宽：写成「verified 一律不许说通过」会把 100% 时那句真话一起删掉 |
+| S27 | service（manifest 权限自检） | `tomllib` 读 `plugin.toml`（纯解析，不需要宿主）；`ALLOWED_HOSTS` 从 `maa/provision` 导入，不抄字面量 | ① `permissions.require` 存在且键集**恰好**三项；② 每项 `reason` 非空；③ `hosts` **只**在 `system.network:connect` 上、三个非空字符串、与 `ALLOWED_HOSTS` **集合相等**；④ 不出现 `_FORBIDDEN_PERMISSIONS` 五项，也不出现 memory/conversations 族；⑤ id 形状 `^[a-z_.]+:[a-z_]+$` 且 ⊆ 宿主 catalog 的**全部 10 个 id**（`catalog.py@350ac324`，守一字符漂移；`memory:read` / `conversations:read` 是**合法 id 但不许声明**，两个方向由两张集合分别守） | 这张表此前**没有任何用例守着**。宿主对未知 id 是 **error（`unknown_permission`）**，而插件自己完全不会红 —— 直到用户装的那一刻才炸；反过来「顺手多声明一个 high 档权限」不改变任何行为，只改变宿主给用户的隐私提示，是审阅时最容易滑过去的一行 diff |
 
 
 ### 3.5 X 组：元用例（防"文档与代码漂移"）
@@ -453,6 +462,49 @@ SetConnectionExtras → Connect`。
 | X04 | infra | `ast` 解析 `maa/adapter.py` | 所有 `EngineNotReady(state=...)` 的取值 ⊆ `{s.value for s in EngineState}`：字符串字面量、模块级常量（`STATE_ABSENT: Final[str] = "absent"`）、`EngineState.X` 三种写法都要**解析出来再比**；解析不出来（变量/`getattr`/f-string 拼的）判失败 | 已经出现过 `state="unloaded"`——异常类型完全正确，不会让任何用例红，只会让状态页显示一个不存在的阶段 |
 | X05 | infra（接线层） | 真跑一遍 `__init__.py`（宿主 SDK 用 `tests/_fakesdk.py` 顶替），读 `@plugin_entry` / `@llm_tool` 留在函数上的 `__neko_decorators__` | 7 个入口逐个查：①`plugin_entry` 存在且 `id` 与表一致（id 漂移 = 宿主派发不到）；②声明的 `timeout` 与 `docs/01-architecture.md` §5.2 的预算一致且 ≤ 宿主上限 300；③**模型必须能主动调的四个**（capture / status / analyze / roguelike）必须有 `llm_tool`，且 `name` 与入口名一致、`description` 非空、`parameters` 是合法对象 schema（`type=="object"`、每个 property 的 `type` 在白名单内） | `arknights_status` 只有 `@plugin_entry`、**没有** `@llm_tool`：模型不知道有这个入口，用户问"引擎卡在哪"时手上没有可调的工具；而这个入口恰恰是唯一能看见 `state` / `last_error` / `boot_error` 的地方。更根本的是 `__neko_decorators__` 全仓只被写入、从未被断言 —— 少一个装饰器、id 写错、timeout 写成字符串，现有用例没有一条会红 |
 | X06 | infra（接线层） | 同 X05 的加载方式；把 `plugin._service` 换成一个只记录入参的替身（**挡住引导**，否则会起真下载），再调 `arknights_roguelike_advice` | ①`current_operators="银灰,艾雅法拉"` → 恰好 `("银灰", "艾雅法拉")`；②**等价性**：同一个名单用 list 写与用字符串写，宿主可见的 `data` 完全相同；③边界：`"银灰, 艾雅法拉"`（带空格）→ 同样两个名字；`""` / `"   "` / `None` → 空名单（走"名单还空着"） | `__init__.py` 写的是 `tuple(current_operators or ())`：对字符串会逐**字符**迭代，`"银灰,艾雅法拉"` 变成 7 个元素（其中一个是逗号），2 个干员被说成"队伍里已经有 7 个干员喵"。schema 声明的是 `array`，但模型/手写 JSON 传逗号串是极常见的降级形态，入口必须容错 |
+
+---
+
+### 3.6 L 组：`tests/test_lifecycle.py` — 生命周期接线（复刻宿主三次 `asyncio.run`）
+
+> **本节是补登记（A1920 复审 N5 连提三次"L01–L21 从未登记"）。** 这 22 条一直在跑
+> （`python tests/test_lifecycle.py` → 22/22），但 §3 里没有表格，于是"文档说 105 条、
+> 实际跑 171 条"这件事没人发现 —— 与 X01 存在的理由（"文档说有 65 条、实际 59 条"）是同一种病。
+>
+> **已知盲区（写在这里，不假装被机器守住）**：X01 的编号正则只认 `[WARPX]\d{2}`，
+> X02 只校验 `test_contract` / `test_service` 两个模块 —— 所以 L 组的登记**全凭人工纪律**：
+> 新增/改名 L 用例必须同时改本表与 §9 附录。放进正则会让 X01 立刻红（id 集合不等），
+> 但那是**改元用例**的决定，不归本节。
+>
+> 为什么 L 组必须真跑接线层：`__init__.py` 的 `on_startup` / `_on_command_loop_start` /
+> `on_shutdown` / `_read_config` / `_ensure_bootstrapped` 是本轮修复的 90%，而它们是
+> **宿主**调的，S 组（只造 `__path__` 占位包）与 R 组（只压 runtime）都碰不到。
+> 宿主 SDK 用 `tests/_fakesdk.py` 顶替，`maa.*` / `companion.*` 一律是磁盘上的真文件。
+
+| 编号 | 所属模块 | 前置桩 | 断言要点 | 对应的真实故障 |
+|---|---|---|---|---|
+| L01 | `__init__.py` startup | `FakeCtx` + `FakeConfig`，不装 `MaaRuntime` | ①`Ok` 且 `data.state == "absent"` / `service_ready is False`（如实报"还没起"）；②`_runtime` 仍 `None`；③钩子返回时循环里**没有**除自己以外的活任务 | 旧实现把引导起在 startup 钩子里：宿主把 `startup` 跑在一次性 `asyncio.run()` 里，钩子一返回就取消剩余任务 → 下载任务**必然在第一秒被取消**，落 `absent`+`cancelled` |
+| L02 | startup 预算 | `FakeConfig.delay=0.1` | 钩子墙钟 **< 2s**；且 `config.dump` **真的被调过一次**（否则"什么都不做"也能过） | 钩子里做 I/O 直接吃宿主启动预算；而"一次都没读"会让配置永远是空表 |
+| L03 | `_on_command_loop_start` | `_RuntimeFactory` 顶替 `MaaRuntime`，`_instant_fetcher` | ①`_runtime` / `_service` 都构造好；②`download_task` 非 None 且 `task.get_loop()` 就是当前循环；③**结构判据（主）**：钩子返回时 `download_task` **还没 done**（fetcher 卡在门控上，下载不可能结束）+ `bootstrap()` 确实被调过 —— 与机器快慢无关；④`_ensure_bootstrapped` 存在；⑤**宽松墙钟兜底** `< 2.0s`（只抓「真的阻塞了几秒」；0.5s 那档在并行负载下会假红，实测同一棵树 0.09~0.83s） | 引导点必须搬到常驻命令循环（`host.py:1571-1592`）；`asyncio.Lock` 的循环归属也靠这一跳 |
+| L04 | 幂等 | 同上 | ①连调两次钩子 → `bootstrap` 计数 == 1、runtime 只 1 个；②新实例 + 10 个协程同一轮并发进兜底引导 → 仍只 1 个 | 闸若写在第一个 `await` 之后，两个协程各构造一个 runtime、各持一把 `asyncio.Lock` → 双下载 |
+| L05 | 入口不阻塞 | 下载卡在门控 fetcher | ①下载中调 `arknights_capture` **< 0.2s** 返回 `Err`，文案带进度/状态（措辞归 S 组）；②不调钩子的新实例直接调 `arknights_status` 也能起引导（懒引导兜底） | 入口一旦等下载，280s 预算必被打穿；懒引导兜底保证"钩子哪天被改名"不会让插件变成哑巴 |
+| L06 | 三代循环 | loop1=`startup`、loop2=钩子+5 个 entry、loop3=`shutdown` | ①三段都不抛；②loop2 里 `state == "ready"`、5 个 entry 都拿到 Result；③`adapter.stats().loop_binds == 1` | 跨循环复用 `asyncio.Lock`/`Task` 是这一版最容易踩的坑（`Event loop is closed`）；loop_binds>1 说明有人在反复重绑 |
+| L07 | 自动连接 | 门控 fetcher + fake lib | ①收敛后 `state == "ready"`；②`connect` 恰好 1 次且 `force is False`；③fake lib 的 `AsstAsyncConnect` 计数也是 1（交叉校验）；④驱动协程正常结束 | "下完了却永远不连"（A1898 ⑦ 的另一半）；`force` 若在启动期使用，每次热重载都白断一次链 |
+| L08 | repair 共存 | 下载中调 `arknights_engine_repair(clean=False)` | ①repair 确实换了下载任务；②钩子起的驱动协程**没有一个是 cancelled**；③`connect` **恰 1 次**；④终态 `loaded` | 驱动协程若 `await` 下载任务，repair 的 `task.cancel()` 会把 `CancelledError` 抛进驱动 → "插件自己取消自己"，用户看到"修好了但永远不连" |
+| L09 | 关停预算 | `destroy` 故意 sleep 10s | `on_shutdown` 墙钟 **< 1.0s** 且返回 `Ok`；超时后走 `destroy_nowait` 兜底 | 宿主 per-plugin 优雅关停预算只有 1.5s，超时直接 `terminate()`：C 线程连同回调被扔给进程退出 |
+| L10 | 跨循环取消 | 下载任务属于**已关闭的循环** | ①`cancel_download()` 一个异常都不抛；②`state == "absent"`、`download_task is None`；③`grace` 默认仍是 5.0 | 上一代循环里 `task.cancel()` 会撞 `Event loop is closed`（`RuntimeError`），一条取消把整个关停路径打挂 |
+| L11 | 取消清理 | 取消后分时抽样 | ①`.unpacking-*` / `.old-*` **立刻**清空；②`.part` 允许"至多一个"（worker 可能持有句柄）；③worker 收尾后 `*.part` / `*.lock` 必须 0 | 三类残留的时间语义不同，混成一句断言要么假红要么放过真残留；`.part` 残留会让下次误判"可续传" |
+| L12 | 配置形态 | `FakeConfig` 两种 payload | `{"arknights": {...}}` 与平铺都读到 `adb_address` / `max_inline_image_mb`；非白名单键（`resource_dir` 等）一个都不进来 | 宿主 deep_merge 之后业务键落在**顶层**，只认 `[arknights]` 段会让用户配置整体读空 |
+| L13 | 解压期取消 | 取消落在 `state == VERIFIED` | ①前置真的到 `verified`；②取消后 `absent`；③`last_error` 是 `download_failed` + `kind=cancelled`；④`engine_root` 没被建出来 | "取消"不是"失败"：落 `failed` 会让状态页标红、并让"再点一次修复"看起来像重试一个坏引擎 |
+| L14 | 取消后自愈 | 同上 + 再 `bootstrap()` | ①`absent` 且任务为 None；②`kind == cancelled`；③再 `bootstrap()` 返回 `DOWNLOADING` 且任务是**新对象**；④暂存目录立刻空 | 失败态/取消态"粘住"= 用户只能重装插件 |
+| L15 | 钩子不等引导 | fake `bootstrap` 睡 2s | ①**结构判据（主）**：驱动协程**仍在跑** + `bootstrap` 至少被调 1 次；②`_runtime` 已构造；③**宽松墙钟兜底** `< 1.5s`（fake bootstrap 睡 2s，所以 1.5s 仍是「没等它」的判据，但不再跟调度抖动抢毫秒） | 钩子 await 引导 = 把几分钟的下载塞进宿主启动预算（L03 的另一面） |
+| L16 | 引导失败可重试 | 让 `CompanionService`/`MaaRuntime` 连续构造失败 | ①第一次业务入口回 `Err`；②`_booted is False` **且** `_runtime is None`（闸回退 + 半成品清掉）；③故障中 `arknights_status` 仍 `Ok` 且 `service_ready is False`；④修好后 status 回正常快照；⑤两个类各构造 3 次 | "先关闸、失败再开"写反（关了就不管）→ 一次偶发 OSError 就把插件固化成"永远不再重试"，之后每个入口只说"引擎还没准备好" |
+| L17 | 装载超时/单飞 | fake lib 的 `create_instance` 慢/抛 | ①`load_timeout=0.2` + 慢 0.6s → **不落 `failed`**；②装载中 `bootstrap(force=True)` 不产生第二条 `maa-load`；③立刻抛 `EngineLoadFailed` 时状态与归因正确；④"晚到的失败"不许抹掉成功；⑤`wait_load_settled` 三态；⑥`unpacked + load_inflight` 时驱动协程不许退出 | 装载超时只是"放弃等待"，线程还在跑；把它当失败 → 用户在引擎其实已装好时被要求重下 295 MB；两条装载线程并发 = 两次 `AsstLoadResource` 打同一个目录 |
+| L18 | 配置热更新 | `FakeConfig` 刻意**留在旧 payload** | ①钩子回 `Ok`；②`_config["adb_address"]` 已是新值且 `dump()` 次数不变；③派生字段（`_verbose_now` / `_configured_inline_bytes`）跟着变；④`_config_ready` 不被复位；⑤`reconnect` 真的把新地址交给 runtime | 旧实现只在 `startup` 读一次配置 → 设置页改了 `adb_address` 之后"改了没用"；而"再 dump 一次"在失败时会拿 `{}` 把整份配置清空 |
+| L19 | `last_stage` 端到端 | `_MemStore`（Result 型 KV） | ①分析前 `last_stage is None`；②分析 `1-7` 成功；③`arknights_memory` 读得回来；④store 里**真的写了**；⑤`operators_cache` / `depot_cache` 仍是 `None` | 读点在、写点缺失（`_StoreBridge.set` 定义了却零调用）→ 记忆恒 `null`，而入口描述还宣称"汇总已缓存" |
+| L20 | startup 读配置失败 | `FakeConfig.error=TimeoutError` | ①钩子 `Ok`、`_config_ready is False`、`_config` 仍是初始空表、`dump` 试过 1 次；②修好后下一次入口重读成功；③"重读"失败时旧值保持、`_config_ready` 仍 `False` | 读失败被置成 `ready=True` 之后 `_boot_steps` 再也不会重读 → `{}` 被固化成"用户什么都没配"（`adb_address` 变空、重连回"没告诉我地址"） |
+| L21 | upload 接线 | 真 `_upload_image` + `FakeCtx.images`（keyword-only `mime`） | ①假实现自己也拒绝位置传参（前置自检）；②`_upload_image` 只关键字传 `mime`，且下发 `UPLOAD_TIMEOUT`；③宿主返回的 part 被原样交出 | 位置传参在真宿主是 `TypeError` → 被 `_try_upload` 吞成"上传失败" → **每次大图都静默落盘**，文案永远"我先存到缓存目录了喵" |
+| L22 | `config_change` 守门 | `FakeConfig` 有旧值；四种"Mapping 但过滤后为空"的载荷 | ①四种空载荷（`{}` / `{"arknights": {}}` / 只有白名单外键 / 白名单键但值为 `None`）→ 全部 `Ok` + `applied is False` + `_config` 逐键不变 + `_config_ready is True` + `dump()` 次数不变；②反向对照：只给**一个**白名单键 → 必须真的应用（守门不许过宽）；③边界：本来就没配置（`_config == {}`）→ 空载荷不必被挡，但不许凭空造键、`_config_ready` 不倒退 | `_config_from_dump()` 是唯一能把"宿主递来的映射"变成空表的地方，而空表落到 `self._config = incoming` 就是把用户全部设置清空（深合并语义下"用户清空所有项"不会表现为空表）。L18 只压了"载荷有键"与"`new_config` 不是 Mapping"，**中间这条分支一直没人走**（A1920 N4） |
 
 ---
 
@@ -949,8 +1001,8 @@ from ..maa.runtime import MaaRuntime, EngineState, RuntimeLayout, ProvisionPorts
 | 编号 | 门槛 | 通过判据 | 不过时的处置 |
 |---|---|---|---|
 | G0 | 可导入 | `python -c "import maa.wrapper, maa.adapter, maa.runtime, companion.service"` 退出 0 | 阻塞：模块或签名未就绪，回到第 7 节 |
-| G1 | 收集一致 | `python tests/test_contract.py --list` 行数 == **92**（契约组）+ `python tests/test_service.py --list` 行数 == 13（S 组）= 105；`check_registry` 零问题；`X01`/`X02` 绿 | 记作**收集期失败（exit 2）**，不允许跳过 |
-| G2 | 全绿 | `python tests/test_contract.py` 退出 0 且输出 `通过 92 / 92`；`python tests/test_service.py` 退出 0 且输出 `通过 13 / 13`。**两个文件分开跑**：`tests/_runner.py` 只是收集器模块，直接执行它只会打印提示并以 exit 2 退出 | 修代码，不修测试；任何 `# TODO` 残留视为不过 |
+| G1 | 收集一致 | `python tests/test_contract.py --list` 行数 == **131**（契约组）+ `python tests/test_service.py --list` 行数 == **26**（S 组）+ `python tests/test_lifecycle.py --list` 行数 == **22**（L 组）= **179**；`check_registry` 零问题；`X01`/`X02` 绿 | 记作**收集期失败（exit 2）**，不允许跳过 |
+| G2 | 全绿 | `python tests/test_contract.py` 退出 0 且输出 `通过 131 / 131`；`python tests/test_service.py` 退出 0 且输出 `通过 26 / 26`；`python tests/test_lifecycle.py` 退出 0 且输出 `通过 22 / 22`。**三个文件分开跑**：`tests/_runner.py` 只是收集器模块，直接执行它只会打印提示并以 exit 2 退出 | 修代码，不修测试；任何 `# TODO` 残留视为不过 |
 | G3 | 变异全杀 | 51 条变异逐条施加后，`--id <期望编号>` 至少一条红（非零退出）；51/51 | 存活变异 → 补用例，不许删变异 |
 | G4 | 真跑一次 | 沙盒里 `GET /plugin/status` 显示插件 `loaded`；`run-entry` 三条路径（正常/边界/错误）各有一份输出证据 | 未跑 = 不过；需先 `prepare`+`install`（§6.4） |
 | G5 | 真机校准（**非门禁**） | §2.3 的三条 L5 烟雾全过 | 不过 → 修 fake 的规格，不是修 wrapper 逻辑 |
@@ -1126,7 +1178,7 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
    `EngineLoadFailed(symbol=...)` / `EngineDownloadFailed`。
 
 
-## 9. 附录：105 条用例的完整函数名清单
+## 9. 附录：179 条用例的完整函数名清单
 
 命名规则：`test_<编号小写>_<slug>`。左侧编号 ↔ 右侧函数名是**机器可校验的一一对应**
 （§5.3 的 `check_registry` 第 4 条规则 + X01 的文档交叉校验）。
@@ -1221,6 +1273,11 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | R28 | `test_r28_download_resumes_from_existing_part` | test_contract.py |
 | R29 | `test_r29_tls_interruption_retries_but_cert_failure_does_not` | test_contract.py |
 | R30 | `test_r30_progress_reaches_100_on_the_public_surface` | test_contract.py |
+| R31 | `test_r31_new_download_round_clears_previous_error` | test_contract.py |
+| R32 | `test_r32_entering_loaded_clears_only_provision_family` | test_contract.py |
+| R33 | `test_r33_loaded_clearing_never_erases_runtime_faults` | test_contract.py |
+| R34 | `test_r34_ensure_ready_sinks_disconnect_into_snapshot` | test_contract.py |
+| R35 | `test_r35_stall_placeholder_claims_are_race_free` | test_contract.py |
 | S01 | `test_s01_each_exception_has_unique_copy` | test_service.py |
 | S02 | `test_s02_copy_gives_actionable_next_step` | test_service.py |
 | S03 | `test_s03_unknown_exception_falls_back_cleanly` | test_service.py |
@@ -1244,6 +1301,10 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | S21 | `test_s21_transport_error_and_payload_too_large_give_opposite_advice` | test_service.py |
 | S22 | `test_s22_stage_input_is_validated_and_unknown_stage_is_not_remembered` | test_service.py |
 | S23 | `test_s23_entry_data_has_no_engine_root_and_carries_progress_phase` | test_contract.py |
+| S24 | `test_s24_state_line_renders_the_phase_and_never_contradicts_progress` | test_service.py |
+| S25 | `test_s25_repair_success_text_and_dedupe_carry_phase` | test_service.py |
+| S26 | `test_s26_verified_without_phase_never_announces_pass_before_100` | test_service.py |
+| S27 | `test_s27_plugin_toml_permissions_are_exactly_the_three_needed` | test_service.py |
 | X01 | `test_x01_case_ids_match_plan_doc` | test_contract.py |
 | X02 | `test_x02_no_test_function_left_unregistered` | test_contract.py |
 | X03 | `test_x03_service_import_direction` | test_contract.py |
@@ -1283,3 +1344,25 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | P31 | `test_p31_reserved_name_inside_resource_still_rejected` | test_contract.py |
 | P32 | `test_p32_traversal_under_excluded_prefix_still_rejected_with_reason` | test_contract.py |
 | P33 | `test_p33_proxy_policy_is_explicit_on_both_layers` | test_contract.py |
+| L01 | `test_l01_startup_spawns_no_background_task` | test_lifecycle.py |
+| L02 | `test_l02_startup_does_not_stall` | test_lifecycle.py |
+| L03 | `test_l03_hook_starts_bootstrap_on_resident_loop` | test_lifecycle.py |
+| L04 | `test_l04_hook_is_idempotent` | test_lifecycle.py |
+| L05 | `test_l05_entry_does_not_block_while_downloading` | test_lifecycle.py |
+| L06 | `test_l06_three_loop_generations_do_not_blow_up` | test_lifecycle.py |
+| L07 | `test_l07_download_completion_connects_automatically` | test_lifecycle.py |
+| L08 | `test_l08_repair_does_not_cancel_driver_coroutine` | test_lifecycle.py |
+| L09 | `test_l09_shutdown_fits_in_budget` | test_lifecycle.py |
+| L10 | `test_l10_cross_loop_cancel_degrades_instead_of_raising` | test_lifecycle.py |
+| L11 | `test_l11_cancel_cleans_staging_and_converges` | test_lifecycle.py |
+| L12 | `test_l12_config_shapes_still_read` | test_lifecycle.py |
+| L13 | `test_l13_cancel_during_unpack_lands_absent` | test_lifecycle.py |
+| L14 | `test_l14_cancel_then_bootstrap_can_restart` | test_lifecycle.py |
+| L15 | `test_l15_hook_never_awaits_bootstrap` | test_lifecycle.py |
+| L16 | `test_l16_failed_boot_is_retryable` | test_lifecycle.py |
+| L17 | `test_l17_load_timeout_is_not_failure_and_never_double_loads` | test_lifecycle.py |
+| L18 | `test_l18_config_change_rereads_and_refreshes_derived_fields` | test_lifecycle.py |
+| L19 | `test_l19_analyze_then_memory_reads_back_last_stage` | test_lifecycle.py |
+| L20 | `test_l20_startup_config_dump_failure_does_not_freeze_ready_and_retries` | test_lifecycle.py |
+| L21 | `test_l21_upload_wire_calls_host_with_keyword_only_mime` | test_lifecycle.py |
+| L22 | `test_l22_config_change_with_mapping_but_no_whitelisted_keys_keeps_current` | test_lifecycle.py |

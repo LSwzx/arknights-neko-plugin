@@ -43,7 +43,12 @@ from plugin.sdk.plugin import (
 
 from .companion import CompanionService
 from .companion.logic import CompanionLogic
-from .companion.service import normalize_operator_names, resolve_connect_params
+from .companion.service import (
+    _PATH_PLACEHOLDER,
+    normalize_operator_names,
+    resolve_connect_params,
+    sanitize_maa_text,
+)
 from .maa.errors import EngineError
 from .maa.provision import KNOWN_RELEASES, platform_key
 from .maa.runtime import MaaRuntime
@@ -115,6 +120,12 @@ _CONFIG_KEYS: Final = (
     "use_env_proxy",
 )
 
+# ``boot_error`` 的**总**长度预算（含 ``"<类名>: "`` 前缀，不是只算摘要）。
+# 类名必须算进来：否则 ``"CompanionServiceInitError: " + 160 字摘要`` 能到 190+，
+# 而 :meth:`ArknightsNekoCompanion._boot` 的注释说的是 160 —— 注释与实际不符本身
+# 就是下一轮复审的入口。
+_BOOT_ERROR_LIMIT: Final = 160
+
 
 class _StoreBridge:
     """把 ``self.store``（返回 ``Result``）桥接成普通 async KV。
@@ -154,9 +165,14 @@ class ArknightsNekoCompanion(NekoPluginBase):
         # 引导闸：只在事件循环线程上写（单写者），所以不需要锁。
         self._booted = False
         self._config_ready = False
-        # 最近一次引导失败的**结构化**原因（`类型: 摘要`，不含路径细节）。
+        # 最近一次引导失败的**结构化**原因（`类型: 摘要`，总长 ≤ `_BOOT_ERROR_LIMIT`）。
+        # 生成规则只有一处（:func:`_describe_boot_failure`）：OSError 族只出 errno/winerror
+        # 数字，其余走 `sanitize_maa_text`（先折叠路径、后截断），摘要为空时退成类名。
+        # 这是**纵深防御**：当前引导路径上没有任何一处会抛带绝对路径的异常，
+        # 但 `data` 是模型读得到的地方，将来谁加一句 open()/mkdir() 就轮到它兜。
         # 用途只有一个：`arknights_status` 在 service 没起来时仍能说出"卡在哪"，
         # 而不是回那句"引擎还没准备好" —— 后者把"构造失败"和"还没开始"混为一谈。
+        # **它是 data 字段，不是文案**：不许拼进聊天文本（那里只有猫娘的话）。
         self._boot_error: str | None = None
 
     # ------------------------------------------------------------------
@@ -620,8 +636,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
             self._runtime = None
             self._service = None
             self._booted = False
-            # 只留类型 + 摘要（截断），不写绝对路径：这个字段会进 status 的 data。
-            self._boot_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+            # 只留类型 + **消毒过的**摘要，总长 ≤ `_BOOT_ERROR_LIMIT`：
+            # 这个字段会进 ``arknights_status`` 的 ``data``（模型读得到），所以脱敏、
+            # 顺序（先折叠后截断）与空结果兜底都在 :func:`_describe_boot_failure` 里，
+            # 与 service 侧共用同一把消毒刀。别在这里再拼字符串 —— 拼法一分叉，
+            # "总长 160" 这条口径就只对其中一条路成立。
+            self._boot_error = _describe_boot_failure(exc)
             raise
 
     async def _boot_steps(self) -> None:
@@ -973,6 +993,74 @@ def _state_value(runtime: MaaRuntime | None) -> str:
         return "absent"
     value = getattr(runtime.state, "value", None)
     return value if isinstance(value, str) else "absent"
+
+
+def _describe_boot_failure(exc: BaseException) -> str:
+    """把引导失败压成 ``<类名>: <摘要>``，**总长 ≤** :data:`_BOOT_ERROR_LIMIT`。
+
+    这是**纵深防御**，不是在补一个现存泄漏：当前 ``_boot_steps`` 里会抛错的点很少
+    （``data_path()`` / ``cache_path()`` 只做路径拼接；``MaaRuntime(...)`` 与
+    ``CompanionService(...)`` 构造只存 ``Path``；``_read_config`` 吞掉所有异常），
+    没有哪条已知路径会抛出带绝对路径的异常。但引导里只要将来多一句 ``open()`` /
+    ``Path.mkdir()`` / ``subprocess``，``PermissionError`` / ``FileNotFoundError``
+    就会把 ``C:\\Users\\<名字>\\…`` 带进 ``arknights_status`` 的 ``data`` ——
+    而 ``data`` 是**模型读得到**的地方（A1898 ②）。所以这里按"它一定会带路径"来防。
+
+    但它**不能被砍成"只有类名"**：``boot_error`` 是 ``arknights_status`` 在
+    service 没起来时唯一能回答"为什么没起来"的通道，砍光了用户就被推回那句
+    "引擎还没准备好"。可诊断性要留，泄漏不能留 —— 所以下面分两条路：
+
+    * ``OSError`` 这一族**不读 ``str(exc)``**：它们的路径在结构上就在
+      ``exc.filename`` 里，靠 :func:`sanitize_maa_text` 的正则去折叠等于"赌白名单
+      长期正确"（那张表被后人误伤一次就是真泄漏）。改成只出 ``errno`` /
+      ``winerror`` 两个**纯数字**——排障真正要的就是 ``WinError 5/32/3`` 的区别，
+      唯一损失的是"人话"，不是可诊断性。
+    * 其余异常走 :func:`sanitize_maa_text`（字符白名单 + 路径折叠 + 截断），
+      并且**只要认出过路径就截尾**（``<路径>`` 之后一律砍掉，理由见下文）。
+      **顺序不可换**：必须先把完整原文喂进去、再截断 —— 反过来
+      ``sanitize(str(exc)[:160])`` 会先把长路径切成半截盘符，形态规则就匹配不到，
+      剩下的半截照样漏（正是 ``sanitize_maa_text`` docstring 里写死的口径）。
+
+    sanitize 后正文为空时要兜底成类名：它的白名单只放行 ASCII 可见字符 + CJK/假名/
+    谚文，俄语/泰语/希腊语的系统文案会被**整段**清空，退化成 ``"OSError: "``
+    这种读不出任何信息的半截尾巴。
+
+    **为什么截尾而不是继续精修正则**：``sanitize_maa_text`` 的路径折叠是"逐 token 顺延"
+    —— 一个 token 只有含 ``/`` 或反斜杠时才继续算"路径还在延续"，而**路径里可以有空格**
+    （``C:\\Users\\Zhang San`` 是合法的主目录名）。空格一断，后半段就变成普通 token
+    原样留下：实测 ``RuntimeError("failed: C:\\Users\\Zhang San")`` 折成
+    ``'failed: <路径> San'``，用户名尾段照漏。要把这条路修干净只能改那条正则的断句
+    规则，而它被 8 处复用（``why`` / ``detail`` / 连接配置 / 截图文件名 …），改它等于
+    改别人的断言。所以这里换一个**有界**的做法：只要 sanitize 认出过路径，就把
+    ``<路径>`` 之后的内容**整段砍掉**。代价可枚举（丢掉 "for reading" 这类尾注，
+    可诊断性略降），风险不可枚举（漏用户名）—— 这个交换划算。
+
+    本函数在 ``except`` 分支里被调用，**自己绝不能再抛**：一抛就会盖掉原始异常，
+    ``_boot`` 的 ``raise`` 换成另一个异常，排障线索整条丢失。
+    """
+    name = type(exc).__name__
+    detail = ""
+    try:
+        if isinstance(exc, OSError):
+            # 两个数字都可能有缺（裸 ``OSError()`` 既无 errno 也无 winerror），
+            # 缺了就少写一个，别留 ``errno=None`` 这种既不像机器码也不像人话的垃圾。
+            bits: list[str] = []
+            if exc.errno is not None:
+                bits.append(f"errno={exc.errno}")
+            winerror = getattr(exc, "winerror", None)
+            if winerror is not None:
+                bits.append(f"winerror={winerror}")
+            detail = " ".join(bits)
+        else:
+            detail = sanitize_maa_text(str(exc), limit=max(0, _BOOT_ERROR_LIMIT - len(name) - 2))
+            # 截尾（见 docstring「为什么截尾而不是继续精修正则」）：占位符之后的内容整段砍掉。
+            # 截尾只会让字符串更短，所以不会破坏上面"总长 ≤ _BOOT_ERROR_LIMIT"的预算。
+            cut = detail.find(_PATH_PLACEHOLDER)
+            if cut >= 0:
+                detail = detail[: cut + len(_PATH_PLACEHOLDER)]
+    except BaseException:  # noqa: BLE001 - 描述失败不许盖掉原始异常（见 docstring 末段）
+        return name
+    return f"{name}: {detail}" if detail else name
 
 
 def _inline_limit_bytes(config: Mapping[str, Any]) -> int:

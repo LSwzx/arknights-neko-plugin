@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -1036,6 +1037,22 @@ _IHDR_LENGTH: Final[int] = 13        # IHDR 的 data 段固定 13 字节
 _IHDR_OFFSET: Final[int] = 16        # 8 签名 + 4 长度 + 4 类型
 _MIN_PNG_BYTES: Final[int] = _IHDR_OFFSET + 8
 
+# --- 截图兜底落盘的保留策略 ---
+_CAPTURE_STEM_PREFIX: Final[str] = "capture"
+"""本插件自己写进缓存目录的文件名的**唯一前缀**（``capture-*`` / ``capture-badformat-*``）。
+
+清理只匹配 ``f"{_CAPTURE_STEM_PREFIX}-*.png"``：缓存目录是共享的（用户、别的工具都可能
+往里放东西），"按名字删文件"最危险的地方就是前缀写宽了 —— 前缀必须只覆盖自己写的文件。
+"""
+_CAPTURE_KEEP: Final[int] = 20
+"""``capture-*.png`` 的保留上限（超出按 mtime 删最旧）。
+
+为什么是 20：兜底落盘只在"图太大塞不进对话"或用户显式 ``save=True`` 时才发生，
+正常一轮只落一张。20 张足够用户"翻回去找刚才那张"（实际通常只看最近 1–3 张），
+又不至于让缓存目录无限长大（1080p 截图 ~1–2 MB/张，20 张 ≈ 20–40 MB 封顶）。
+调大没有收益（越旧的截图越不会被找），调小会让"连拍几张再挑一张"变得别扭。
+"""
+
 # --- 宿主消息平面的真实预算（A1865 ①，两侧都核到行） ---
 # ① `plugin/message_plane/ingest_server.py:245-256`：单条 v2 信封 **msgpack 编码后**
 #    不允许超过 512 KiB —— 量的是"整条"（含文字、键名、长度前缀），不是单张图；
@@ -1919,7 +1936,13 @@ class CompanionService:
         state = str(snapshot.get("state") or self._state_value())
         progress = snapshot.get("download_progress")
         progress_int = progress if isinstance(progress, int) and not isinstance(progress, bool) else None
-        text = self._state_line(state, progress_int)
+        # ``phase`` 的来源与 :meth:`handle_status` **逐字一致**（快照优先、runtime 兜底）：
+        # repair 刚返回时通常还是 ``downloading``，但"重下"往往是"校验不过 → 重装"，
+        # 快照里带着 ``verified``/``unpacking`` 的概率并不低。不传 phase 的话
+        # ``_state_line`` 只会退回 ``STATE_TEXT["verified"]``（"校验通过"），再拼上
+        # "已经 55%"就自相矛盾 —— 正是 status 那边已修掉的那句话，不能在 repair 再长一遍。
+        phase = snapshot.get("progress_phase") or self._progress_phase()
+        text = self._state_line(state, progress_int, phase)
         if purge_residue_count:
             # "没清干净"与"不影响重装"必须一起说：只说前半句，用户会以为这次点击白费了。
             text += (
@@ -1927,16 +1950,17 @@ class CompanionService:
                 "不影响重装）"
             )
         parts: list[MessagePart] = [_text(text)]
-        # 进度播报节流：同一状态+同一百分比不重复推。
+        # 推送去重键与 :meth:`handle_status` **同一套键**（``status`` 换成 ``repair`` 前缀）：
+        # 键里少了 phase 的话，"49% 下载"与"55% 校验"会撞成同一条，后一段的首报被吞掉。
         pushed, reason = await self._push(
             parts,
             source="arknights_engine_repair",
             visibility=("chat",),
             ai_behavior="read",
             priority=3,
-            dedupe_key=f"repair:{state}:{progress_int}",
+            dedupe_key=f"repair:{state}:{phase or '-'}:{progress_int}",
         )
-        diagnostics.update({"pushed": pushed, "reason": reason, "state": state})
+        diagnostics.update({"pushed": pushed, "reason": reason, "state": state, "phase": phase})
         return StatusOutcome(
             ok=True,
             snapshot=snapshot,
@@ -2325,12 +2349,28 @@ class CompanionService:
         ``progress is None`` 时**不许**渲染成 0%：None 的意思是"进度还没报上来"
         （`downloading` 开头的那个瞬间）或"确实没有进度可报"（非推进态），
         说成 0% 会让用户以为卡住了。
+
+        **``verified`` + 有百分比 + 无 phase 有独立兜底**（见下面的分支注释）：这条不靠
+        "调用方记得传 phase"。``handle_status`` 忘过一次、``handle_engine_repair`` 又忘过
+        一次 —— 兜底只要建立在纪律上，就一定会有第三次。
         """
         label = STATE_TEXT.get(state, f"未知阶段（{state}）")
         phase_label = _PROGRESS_PHASE_TEXT.get(phase or "")
         head = phase_label or label
 
         if progress is not None:
+            if not phase and state == "verified" and progress < 100:
+                # "校验通过"与"已经 NN%"同句自相矛盾：**进度还没走完时不许宣布通过**。
+                # ``STATE_TEXT["verified"]`` 是"引擎包下好了、校验通过"，而 55% 明摆着没走完；
+                # 两句拼在一起，用户会以为"通过了怎么还卡着 55%"，排障方向直接跑偏。
+                # 所以这里不走 ``head``，改用一句中性的"正在收尾"。
+                # ``progress < 100`` 是这条判据的一部分、不是额外收窄：真到 100% 时"校验通过"
+                # 就是实话，那时该照旧说通过（此时由下面的通用分支渲染）。
+                # 节流键与下面同源（``phase or state``），别让兜底分支成为唯一不节流的出口。
+                key = f"progress:{state}:{progress}"
+                if not self._claim_notice(key):
+                    return f"引擎包已就绪，正在收尾喵，还是 {progress}%。"
+                return f"引擎包已就绪，正在收尾喵，已经 {progress}% 了。"
             # 节流键带上 phase：同一个百分比在**不同阶段**是两件不同的事
             # （49% 下载 vs 55% 校验），只按数字去重会把后一段的首报吞掉。
             key = f"progress:{phase or state}:{progress}"
@@ -2479,15 +2519,50 @@ class CompanionService:
         return dict(part)  # type: ignore[return-value]
 
     def _save_bytes(self, data: bytes, stem: str) -> Path | None:
-        """原样落盘（**不重编码、不改格式**）。失败返回 ``None``，绝不抛。"""
+        """原样落盘（**不重编码、不改格式**）。失败返回 ``None``，绝不抛。
+
+        文件名带**毫秒 + 4 位随机后缀**（``capture-20260101-120000-123-a7f3.png``）：
+        旧写法只到秒，同一秒里连按两次截图（或"先存 badformat 再存正常图"）会**静默互相覆盖**
+        —— 后一张把前一张顶掉，而返回值仍说"存好了"，用户去找时只剩一张。
+        后缀用 ``random`` 而非 ``secrets`` 是取舍：这里只需要"别撞名"，不是安全边界
+        （文件名不进 URL、不参与校验），拿 CSPRNG 只会白付熵池开销。
+        """
         try:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
-            path = self._cache_dir / f"{stem}-{time.strftime('%Y%m%d-%H%M%S')}.png"
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            millis = time.time_ns() // 1_000_000 % 1000
+            suffix = random.getrandbits(16)          # 0..0xFFFF，四位十六进制
+            path = self._cache_dir / f"{stem}-{stamp}-{millis:03d}-{suffix:04x}.png"
             path.write_bytes(data)
+            self._prune_capture_files()
             return path
         except OSError:
             logger.warning("保存图片失败", exc_info=True)
             return None
+
+    def _prune_capture_files(self) -> None:
+        """只保留最近 :data:`_CAPTURE_KEEP` 个 ``capture-*.png``；**失败不影响截图主流程**。
+
+        为什么清理必须包 ``try``：这一步是"顺手做的家务"，而它跑在截图**成功之后** ——
+        这里冒出一个异常，会把一次已经拿到画面的截图变成失败（用户看到的不是"没清干净"，
+        而是"截图坏了"）。删单个文件失败（被看图软件占用 / 权限）也只跳过，下次再清。
+        """
+        try:
+            candidates = [p for p in self._cache_dir.glob(f"{_CAPTURE_STEM_PREFIX}-*.png") if p.is_file()]
+            if len(candidates) <= _CAPTURE_KEEP:
+                return
+            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            removed = 0
+            for stale in candidates[_CAPTURE_KEEP:]:
+                try:
+                    stale.unlink()
+                    removed += 1
+                except OSError:
+                    continue                     # 被占用/没权限：留着，下次再清
+            if removed:
+                logger.debug("pruned %d old capture file(s), keeping %d", removed, _CAPTURE_KEEP)
+        except OSError:
+            logger.debug("capture 缓存清理失败（不影响本次截图）", exc_info=True)
 
     # ------------------------------------------------------------------
     # 内部：杂项

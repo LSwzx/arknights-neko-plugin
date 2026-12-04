@@ -793,6 +793,12 @@ async def _l03_phase(plugin: Any, factory: _RuntimeFactory) -> dict[str, Any]:
         "runtime": runtime,
         "task": task,
         "task_loop_is_current": task is not None and task.get_loop() is loop,
+        # **结构判据**（A1920）：fetcher 卡在门控上，下载**不可能**结束；所以"钩子返回时
+        # 任务还没 done"是"钩子没有等下载"的直接证据 —— 与机器多快无关。
+        # 墙钟只是兜底（见断言处的说明）：0.5s 那种阈值在有人并行跑 suite 的机器上会假红
+        # （实测同一棵树 0.09~0.83s）。
+        "task_pending": task is not None and not task.done(),
+        "bootstrap_calls": len(factory.bootstrap_calls),
         "state": _state(runtime),
         "service": getattr(plugin, "_service", None),
         "instances": len(factory.instances),
@@ -814,8 +820,16 @@ def test_l03_hook_starts_bootstrap_on_resident_loop():
       ② `download_task` 非 None，且 `task.get_loop() is asyncio.get_running_loop()`
          —— **循环归属**才是这条用例的正题：任务属于别的循环 = 后面所有 await 都会
          `ValueError: The future belongs to a different loop`；
-      ③ 钩子墙钟 < 0.5s（它 await 期间宿主的上行还没就绪，耗时就是拖住宿主启动）；
-      ④ `_ensure_bootstrapped` 存在（入口兜底的名字，契约里写死了）。
+      ③ **结构判据（主）**：钩子返回时 `download_task` **还没 done**（fetcher 卡在门控上，
+         下载不可能结束）—— "钩子没有等下载"的直接证据，与机器快慢无关；
+         另一半是 `bootstrap()` 确实被调过（否则"没等"只是因为压根没引导）；
+      ④ `_ensure_bootstrapped` 存在（入口兜底的名字，契约里写死了）；
+      ⑤ **宽松墙钟兜底**：钩子墙钟 **< 2.0s**，只用来抓"真的阻塞了几秒"这种退化。
+
+    **为什么不再用 0.5s**（A1920 实测）：0.5s 是"钩子里没等下载"的**代理指标**，它测的
+    其实是"这台机器此刻有多闲"。云雨在同一棵树上连跑时撞到 `0.59s / 0.83s`（同机有人并行
+    跑 suite），随后 5 次全绿（`0.09 / 0.10 / 0.37 / 0.09 / 0.10`）—— 那是负载抖动，不是回归。
+    结构判据（③）才是意图，墙钟只做"数量级"兜底，不跟调度抖动抢毫秒。
     """
     with _tmpdir() as tmp:
         with _under_test(tmp, fetcher=_hanging_fetcher()) as (plugin, factory):
@@ -845,8 +859,20 @@ def test_l03_hook_starts_bootstrap_on_resident_loop():
             assert seen["state"] == "downloading", (
                 f"引导起来之后状态应是 'downloading'，实际 {seen['state']!r}"
             )
-            assert seen["cost"] < 0.5, (
-                f"钩子墙钟 {seen['cost']:.2f}s ≥ 0.5s：钩子里等下载了（它 await 期间宿主上行还没就绪）"
+            # ③ 主判据（结构）：钩子返回时下载**还没完** → 它没等下载
+            assert seen["task_pending"] is True, (
+                "钩子返回时 `download_task` 已经 done —— fetcher 卡在门控上，"
+                "任务本不可能结束，唯一解释是钩子 await 了它（或等它收尾）"
+            )
+            assert seen["bootstrap_calls"] >= 1, (
+                "`bootstrap()` 一次都没被调 —— 那「没等下载」只是因为压根没引导，"
+                "这条用例会变成空转"
+            )
+            # ⑤ 兜底（宽松墙钟）：只抓"真的阻塞了几秒"
+            assert seen["cost"] < 2.0, (
+                f"钩子墙钟 {seen['cost']:.2f}s ≥ 2.0s：钩子里真的阻塞了（它 await 期间"
+                "宿主上行还没就绪，整个插件上行被拖住）—— 松阈值只放过调度抖动，"
+                "放过不了「等下载」这种秒级退化"
             )
 
 
@@ -1918,12 +1944,12 @@ def test_l15_hook_never_awaits_bootstrap():
     这件事**（都在同一个循环里，await 只会让它变慢，不会炸）。
 
     断言：
-      ① 钩子墙钟 < 0.5s（fake bootstrap 要睡 2s；阈值取 0.5 是为了抓 2s 级回归，
-         不跟调度抖动抢毫秒）；
+      ① **结构判据（主）**：钩子返回时驱动协程**仍在跑**（`_spawned_tasks()` 非空）且
+         `bootstrap` 至少被调过一次 —— 这两条才是"没 await 它"的直接证据；
       ② 钩子返回时 `_runtime` 已构造（引导的对象出来了）；
-      ③ 钩子返回时驱动协程**仍在跑**（`_spawned_tasks()` 非空）—— 这一条才是"没 await 它"
-         的直接证据；
-      ④ `bootstrap` 至少被调了一次（否则"没被拖住"只是因为压根没引导）。
+      ③ **宽松墙钟兜底**：钩子墙钟 **< 1.5s**（fake bootstrap 睡 2s，所以 1.5s 仍是
+         "没等它"的判据，但不再跟调度抖动抢毫秒 —— 0.5s 那种阈值在有并行负载的机器上
+         会假红，实测同一棵树 0.09~0.83s，见 L03 的说明）。
     """
     with _tmpdir() as tmp:
         with _under_test(
@@ -1940,9 +1966,10 @@ def test_l15_hook_never_awaits_bootstrap():
             assert seen["runtime"] is not None, (
                 "钩子返回时 `_runtime` 仍是 None —— 引导的对象都没构造出来"
             )
-            assert seen["cost"] < 0.5, (
-                f"钩子墙钟 {seen['cost']:.2f}s ≥ 0.5s，而 fake bootstrap 要睡 2s："
+            assert seen["cost"] < 1.5, (
+                f"钩子墙钟 {seen['cost']:.2f}s ≥ 1.5s，而 fake bootstrap 要睡 2s："
                 "钩子在等引导/装载 —— 它 await 期间宿主的 downlink 还没就绪，整个插件上行被拖住"
+                "（阈值 1.5s 是宽松兜底：0.5s 那档在并行负载下会假红，结构判据见上面两条）"
             )
             assert seen["spawned"], (
                 "钩子返回时没有任何活任务：说明它 await 完了驱动协程（或压根没起任务）。"
@@ -3091,6 +3118,176 @@ def test_l21_upload_wire_calls_host_with_keyword_only_mime():
             part = seen["part"]
             assert isinstance(part, dict) and part.get("type") == "image", (
                 f"`_upload_image` 没把宿主返回的 part 原样交出去：{part!r}"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# L22 · `config_change`：`new_config` 是 Mapping、但白名单键**一个都不剩** → 不许覆盖
+#
+# 复审原文（A1920 N4 第二条）：「L18 没测 `new_config` 是 Mapping 但白名单键为空的守门
+# 分支（`__init__.py:252-260`）。」
+#
+# L18 的两段各自压了别的分支：① 正常热更新（载荷有键 → 覆盖 + 派生字段跟着变）；
+# ② `new_config=None`（**不是** Mapping → 走 `else` 的"没有可用载荷"）。而
+# `isinstance(new_config, Mapping)` 为真、`_config_from_dump()` 过滤后却是空表那条路
+# 一直没人走 —— 它恰恰是"别用空字典清空用户配置"的守门本体。
+# --------------------------------------------------------------------------- #
+_EMPTY_PAYLOADS: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("空 Mapping", {}),
+    ("业务段空表", {"arknights": {}}),
+    # 有内容、但没有一个键在白名单里：证明"非空"不等于"有可用值"
+    ("只有白名单外的键", {"arknights": {"unknown_key": 1}, "other": {"x": 1}}),
+    # 键在白名单里但值是 None：宿主用 None 表达"这项没配"，过滤器会把它丢掉
+    ("白名单键但值为 None", {"arknights": {"adb_address": None, "adb_path": None}}),
+)
+
+
+@case("L22", "lifecycle", "config", "gate")
+def test_l22_config_change_with_mapping_but_no_whitelisted_keys_keeps_current():
+    """L22 · 守 `__init__.py:250-264`：Mapping 载荷过滤后**一个白名单键都不剩** → 不覆盖。
+
+    为什么这条必须单独成一条：`_config_from_dump()` 的白名单过滤是**唯一**能把
+    "宿主递来的映射"变成空表的地方，而空表落到 `self._config = incoming` 上就是
+    "一次热更新把用户全部设置清空" —— `adb_address` 变空、`arknights_reconnect`
+    回"没告诉我地址"，而用户什么都没改。深合并语义下这不可能是"用户清空了所有项"
+    （那些键会带着旧值过来），所以只可能是载荷不全（老宿主/替身/序列化失败）。
+
+    三段：
+      ① 四种**都是 Mapping** 的空载荷（空表 / 业务段空表 / 只有白名单外的键 /
+         白名单键但值为 `None`）→ 每一个都必须：钩子回 `Ok`、`applied is False`、
+         `_config` 与更新前**逐键相等**、`_config_ready` 仍是 `True`（不倒退）、
+         `config.dump()` 次数不变（不"偷偷重读一次"把值补回来）；
+      ② 反向对照（守门不许过宽）：只给**一个**白名单键（非空）→ 必须真的应用
+         （`applied is True`、新地址落地）—— 否则守门就把"正常热更新"一起挡了；
+      ③ 边界（守门的条件本身）：`_config` 本来就是空表时，同一个空载荷**不必**被挡
+         （没有值可保护）—— 这里只断"没凭空造出配置"与"`_config_ready` 不倒退"，
+         **不锁** `applied` 的真假（空→空时它是语义判断，不产生用户可见差异）。
+
+    注：② 不锁"其它键消失"这件事。`self._config = incoming` 是**覆盖式**，只靠宿主的
+    "深合并后整份递进来"成立（L18 的 docstring 已记录这条宿主事实）；本用例只关心
+    "新值落地"与"空载荷不落地"两个方向。
+    """
+    # ① 四种空载荷：全部不许覆盖
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp, fetcher=_instant_fetcher(), config=_CFG_OLD, home="home-gate"
+        ) as (plugin, _factory):
+            seen: dict[str, Any] = {}
+
+            async def phase() -> None:
+                before = dict(plugin._config)
+                calls_before = plugin.ctx.config.calls
+                outcomes: list[tuple[str, Any, dict[str, Any], bool]] = []
+                for label, payload in _EMPTY_PAYLOADS:
+                    result = await plugin.on_config_change(
+                        old_config=before, new_config=payload, mode="temporary"
+                    )
+                    outcomes.append((label, result, dict(plugin._config), plugin._config_ready))
+                seen["before"] = before
+                seen["calls_before"] = calls_before
+                seen["outcomes"] = outcomes
+                seen["calls_after"] = plugin.ctx.config.calls
+
+            exc1 = _run_phase(lambda: asyncio.run(plugin.on_startup()))
+            assert exc1 is None, f"startup 抛异常：{_fail_text(exc1)}"
+            exc2 = _run_phase(lambda: asyncio.run(phase()))
+            assert exc2 is None, f"loop2 抛异常：{_fail_text(exc2)}"
+
+            assert seen["before"].get("adb_address") == "127.0.0.1:5555", (
+                f"前置不成立：更新前 `_config` 里没有地址：{seen['before']!r}"
+            )
+            for label, result, after, ready in seen["outcomes"]:
+                assert isinstance(result, S.Ok), (
+                    f"[{label}] 钩子没返回 Ok：{result!r} —— "
+                    "宿主把'非 Ok/抛错'当成 handler 失败并**回滚配置**"
+                )
+                payload = getattr(result, "value", None) or {}
+                assert payload.get("applied") is False, (
+                    f"[{label}] 空载荷被当成「已应用」（applied={payload.get('applied')!r}）—— "
+                    "这条守门的意义就是「这次更新不作数」"
+                )
+                assert after == seen["before"], (
+                    f"[{label}] 空载荷把 `_config` 改了：{seen['before']!r} → {after!r} —— "
+                    "`adb_address` 一没，重连就回「没告诉我地址」，而用户什么都没改；"
+                    "深合并语义下「用户清空所有项」不会表现为空表（那些键会带着旧值过来）"
+                )
+                assert after.get("adb_address") == "127.0.0.1:5555", (
+                    f"[{label}] 地址被清掉了：{after.get('adb_address')!r}（期望旧值）"
+                )
+                assert ready is True, (
+                    f"[{label}] `_config_ready` 倒退了 —— 下一个入口会再 dump() 一次，"
+                    "白吃一次 IPC（而这次更新的真实原因恰恰是「载荷不可用」）"
+                )
+            assert seen["calls_after"] == seen["calls_before"], (
+                f"`config.dump()` 被多调了 {seen['calls_after'] - seen['calls_before']} 次 —— "
+                "守门分支若写成「读不到就重读一次 IPC」，等于把一次抖动放大成一次阻塞读"
+            )
+
+    # ② 反向对照：只给一个白名单键（非空）→ 必须真的应用
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp, fetcher=_instant_fetcher(), config=_CFG_OLD, home="home-gate-apply"
+        ) as (plugin, _factory):
+            applied_seen: dict[str, Any] = {}
+
+            async def phase_apply() -> None:
+                applied_seen["result"] = await plugin.on_config_change(
+                    old_config=_CFG_OLD,
+                    new_config={"arknights": {"adb_address": "10.0.0.9:5556"}},
+                    mode="temporary",
+                )
+                applied_seen["config"] = dict(plugin._config)
+                applied_seen["ready"] = plugin._config_ready
+
+            exc1 = _run_phase(lambda: asyncio.run(plugin.on_startup()))
+            assert exc1 is None, f"startup 抛异常：{_fail_text(exc1)}"
+            exc2 = _run_phase(lambda: asyncio.run(phase_apply()))
+            assert exc2 is None, f"loop2 抛异常：{_fail_text(exc2)}"
+
+            result = applied_seen["result"]
+            assert isinstance(result, S.Ok), f"钩子没返回 Ok：{result!r}"
+            assert (getattr(result, "value", None) or {}).get("applied") is True, (
+                "只有一个白名单键（非空）的载荷被判成「没应用」："
+                f"{(getattr(result, 'value', None) or {})!r} —— "
+                "守门写成了「键不全就不覆盖」，正常热更新也会被一起挡掉"
+            )
+            assert applied_seen["config"].get("adb_address") == "10.0.0.9:5556", (
+                f"新地址没落地：{applied_seen['config'].get('adb_address')!r}"
+                "（期望 10.0.0.9:5556）—— 守门过宽时用户会看到「改了没用」"
+            )
+            assert applied_seen["ready"] is True, "应用之后 `_config_ready` 不该是 False"
+
+    # ③ 边界：本来就没有任何配置 → 空载荷不必被挡（没有值可保护）
+    with _tmpdir() as tmp:
+        with _under_test(
+            tmp, fetcher=_instant_fetcher(), config={}, home="home-gate-empty"
+        ) as (plugin, _factory):
+            empty_seen: dict[str, Any] = {}
+
+            async def phase_empty() -> None:
+                empty_seen["before"] = dict(plugin._config)
+                empty_seen["result"] = await plugin.on_config_change(
+                    old_config={}, new_config={}, mode="temporary"
+                )
+                empty_seen["after"] = dict(plugin._config)
+                empty_seen["ready"] = plugin._config_ready
+
+            exc1 = _run_phase(lambda: asyncio.run(plugin.on_startup()))
+            assert exc1 is None, f"startup 抛异常：{_fail_text(exc1)}"
+            exc2 = _run_phase(lambda: asyncio.run(phase_empty()))
+            assert exc2 is None, f"loop2 抛异常：{_fail_text(exc2)}"
+
+            assert empty_seen["before"] == {}, (
+                f"前置不成立：空配置用例的初始 `_config` 不是空表：{empty_seen['before']!r}"
+            )
+            assert isinstance(empty_seen["result"], S.Ok), (
+                f"空→空的热更新把钩子搞失败了：{empty_seen['result']!r}"
+            )
+            assert empty_seen["after"] == {}, (
+                f"空载荷凭空造出了配置：{empty_seen['after']!r}"
+            )
+            assert empty_seen["ready"] is True, (
+                "`_config_ready` 倒退了 —— 这次更新之后每个入口都会再 dump() 一次"
             )
 
 
