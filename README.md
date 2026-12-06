@@ -60,7 +60,7 @@
 ```
 neko-plugin/                                  # ← 仓库根 = 插件内容（默认目录名 ≠ plugin_id）
 ├── plugin.toml                               # 插件清单
-├── config.example.toml                       # 配置模板（[arknights] 七键，随插件一起分发）
+├── config.example.toml                       # 配置模板（[arknights] 八键，随插件一起分发）
 ├── __init__.py                               # 宿主接线层：7 个入口纯路由 + 3 个 lifecycle 钩子
 ├── maa/                                      # 引擎侧（纯标准库，可脱离宿主单测）
 │   ├── errors.py                             # 稳定错误码 + 异常族 + 脱敏渲染
@@ -212,7 +212,7 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 
 ## ADB 配置
 
-配置只有七个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
+配置只有八个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
 
 ```toml
 [arknights]
@@ -221,11 +221,12 @@ adb_path = ""                 # adb 可执行文件；留空用 MAA 内置的 ad
 adb_connect_config = "General"  # 连接配置名：General / MuMuEmulator12 / LDPlayer / …
 adb_connect_extras = ""       # 连接配置的额外参数，见下面 MuMu12 的例子
 verbose_diagnostics = false    # true 时 status 的 data 里多一组 instance_option_keys（只有选项名）
+debug_trace = false            # 全链路 DEBUG trace；默认关闭，设置页热更新立即生效
 use_env_proxy = true          # 是否沿用系统的 HTTP(S)_PROXY / ALL_PROXY（下载引擎用；ADB 不受影响）
 max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传、失败降级落盘
 ```
 
-四个必须知道的语义：
+五个必须知道的语义：
 
 - **`adb_address` 留空就是不连。** 不会回落到 `5555`——各家模拟器、同一家不同版本的端口
   都不一样，写死一个数字只会让用户"照抄了还是连不上"。此时会明确告诉你"还没告诉我地址，
@@ -256,6 +257,9 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
   （`data` 是模型读得到的地方，路径会带出用户名与目录结构）：插件启动时会把它记进日志
   （`arknights engine root: …`），而"包该放哪"这句话由引擎报错时的文案说出来
   （`engine.layout_invalid` / `engine.load_failed` 那两条会直接给出位置）。
+- **`debug_trace` 只用于排查。** 它通过独立 logger `arknights_neko_plugin.trace` 记录入口入参/返回、
+  图片路由（只记长度）、存储与推送结果，设置页热更新后立即生效；默认 `false` 时不产生这些 trace。
+  **隐私提醒：日志可能含对话与账号信息，默认关闭，排查完就关。** 图片字节永不写入日志，路径按既有口径脱敏。
 
 **资源加载范围：只支持国服官服。** MaaCore 没有任何 C API 能查询"当前连的是哪个客户端"
 （客户端类型是识别阶段模板匹配出来的内部状态），所以插件把范围写成**声明**：
@@ -267,7 +271,7 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 
 | 改法 | 生效时机 | 说明 |
 |---|---|---|
-| 插件设置页的配置项 | **立即**（无需重载） | 宿主发 `CONFIG_UPDATE` → 插件 `config_change` 钩子直接用宿主递进来的**深合并后配置**（不再自己去读一次，省一次 IPC，也避免"读失败就把配置清空"）；`adb_*` 与两个派生项（`verbose_diagnostics` / `max_inline_image_mb`）都是**现读**的，下一次入口调用就用新值 |
+| 插件设置页的配置项 | **立即**（无需重载） | 宿主发 `CONFIG_UPDATE` → 插件 `config_change` 钩子直接用宿主递进来的**深合并后配置**（不再自己去读一次，省一次 IPC，也避免"读失败就把配置清空"）；`adb_*` 与三个派生项（`verbose_diagnostics` / `debug_trace` / `max_inline_image_mb`）都是**现读**的，下一次入口调用就用新值 |
 | 直接编辑 `plugin.toml` | **需要重载插件**（重载会重启插件进程） | 手动改文件不会触发 `config_change`，`startup` 只在进程启动时读一次 |
 | **删掉**某个配置项 | **需要重载插件** | 热更新传过来的是"深合并"结果：被删的键仍带着上一份值，钩子看不到"它没了"。想让默认值回来，只能重载（或重载后在设置页显式填默认值） |
 
@@ -390,7 +394,7 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 3. **写插件自己的数据目录**：`data_path("maa")`（引擎本体、MAA 日志）与 `cache_path("maa")`
    （截图 / 校验归档）。这两处都在宿主的插件存储目录内，属免声明范围
    （`system.fs:write` 的语义是"写插件数据目录**以外**的文件"，本插件不写那里）。
-4. **读用户配置**：走宿主 `config.dump()` 读 `[arknights]` 段的 7 个白名单键（不整包透传），
+4. **读用户配置**：走宿主 `config.dump()` 读 `[arknights]` 段的 8 个白名单键（不整包透传），
    不是文件读，同样不需要 `system.fs:read`。
 
 清单里声明了三项（`system.network:connect`、`system.env:read`、

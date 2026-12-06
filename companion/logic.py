@@ -178,9 +178,11 @@ class CompanionLogic:
         if advice.concern_reply:
             tips.append(advice.concern_reply)
 
-        # 队伍：只做"报了没报"的区分，不评价强弱（那需要版本数据，本模块不持有）。
+        # 队伍：只做"报了没报"的区分，不评价强弱，也不默认传入的名字就是账号里真实拥有的干员。
         if ctx.roster:
-            tips.append(f"队伍里记下了 {len(ctx.roster)} 个干员喵。")
+            tips.append(
+                f"按你提供的 {len(ctx.roster)} 个名字作参考喵（尚未核实账号里的实际干员）。"
+            )
 
         stage = advice.stage
         if stage:

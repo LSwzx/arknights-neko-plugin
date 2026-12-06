@@ -36,6 +36,11 @@ adb_connect_extras = ""
 # （仍然不含绝对路径、不进聊天窗）。
 verbose_diagnostics = false
 
+# 全链路诊断日志：入口入参/返回、图片路由（只记字节数）、存储与推送结果。
+# 默认 false；设置页热更新立即生效。日志可能含对话与账号信息，只在排查期间打开，
+# 排查完成后请关闭。图片字节不会写入日志，路径按插件既有口径脱敏。
+debug_trace = false
+
 # 是否沿用系统的代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY）。默认 true。
 # 国内网络下没有代理基本拉不到 GitHub Release；关掉它只影响"下载引擎"这一条链路，
 # 不影响 ADB 连接。需要旧版 runtime 时这个键不生效（`__init__.py` 会做能力探测，不会报错）。

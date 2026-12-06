@@ -42,9 +42,11 @@ from plugin.sdk.plugin import (
 )
 
 from .companion import CompanionService
+from .companion.knowledge import KnowledgeBase, looks_like_stage_code
 from .companion.logic import CompanionLogic
 from .companion.service import (
     _PATH_PLACEHOLDER,
+    _trace_safe,
     normalize_operator_names,
     resolve_connect_params,
     sanitize_maa_text,
@@ -54,6 +56,15 @@ from .maa.provision import KNOWN_RELEASES, platform_key
 from .maa.runtime import MaaRuntime
 
 logger = logging.getLogger(__name__)
+trace_logger = logging.getLogger("arknights_neko_plugin.trace")
+# 宿主默认插件文件 handler 只收 INFO+；发 DEBUG 会让开关打开后仍看不到日志。
+trace_logger.setLevel(logging.INFO)
+_KNOWLEDGE: Final = KnowledgeBase.load_default()
+
+_MUST_CALL_FIRST: Final = (
+    "回答任何关于当前画面、账号状态或关卡进度的问题之前，必须先调用本工具并拿到返回，"
+    "不得凭记忆或游戏常识回答；工具返回“未接入”就如实说不知道。"
+)
 
 # --- store 键（缓存口径与旧版一致，便于老用户升级后仍有记忆） ---
 STORE_OPERATORS: Final = "operators_cache"
@@ -116,6 +127,7 @@ _CONFIG_KEYS: Final = (
     "adb_connect_config",
     "adb_connect_extras",
     "verbose_diagnostics",
+    "debug_trace",
     "max_inline_image_mb",
     "use_env_proxy",
 )
@@ -392,8 +404,9 @@ class ArknightsNekoCompanion(NekoPluginBase):
     )
     @llm_tool(
         name="arknights_capture",
-        description="截取明日方舟当前游戏画面看看。用户说「现在什么样 / 帮我看一眼 / 截个图」时使用。"
-        "这一步只读，不会替用户点任何按钮。",
+        description=_MUST_CALL_FIRST
+        + "截取明日方舟当前游戏画面看看。用户说「现在什么样 / 帮我看一眼 / 截个图」时使用。"
+        "这一步只读，不会替用户点任何按钮。画面数值必须逐位核对，看不清就明确询问用户。",
         timeout=TIMEOUT_CAPTURE,
         parameters={
             "type": "object",
@@ -406,10 +419,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
         },
     )
     async def arknights_capture(self, save: bool = False, **_: Any) -> Any:
+        args = {"save": bool(save)}
         service = await self._ready_service()
         if service is None:
-            return self._no_service()
-        return self._reply(await service.handle_capture(save=bool(save)))
+            return self._no_service(tool_name="arknights_capture", args=args)
+        outcome = await service.handle_capture(save=bool(save))
+        return self._trace_call("arknights_capture", args, outcome)
 
     # ------------------------------------------------------------------
     # 入口 2：引擎状态
@@ -421,9 +436,11 @@ class ArknightsNekoCompanion(NekoPluginBase):
     )
     @llm_tool(
         name="arknights_status",
-        description="查引擎现在走到哪一步（七态 / 下载进度 / 设备连接 / 最近一次故障码）。"
+        description=_MUST_CALL_FIRST
+        + "查引擎现在走到哪一步（七态 / 下载进度 / 设备连接 / 最近一次故障码）。"
         "用户问「下到哪了 / 好没好 / 为什么还用不了 / 卡在哪」时先调它。"
-        "只读：不会替你重连、不会重下引擎、不碰设备。",
+        "只读：不会替你重连、不会重下引擎、不碰设备。"
+        "本插件目前不提供干员列表与仓库数据，不得编造或推测。",
         timeout=TIMEOUT_CAPTURE,
         parameters={"type": "object", "properties": {}},
     )
@@ -441,12 +458,21 @@ class ArknightsNekoCompanion(NekoPluginBase):
         "截一张图然后失败"间接拿到进度。`reconnect` / `engine_repair` **故意不注册**：
         那两条会给模型"强制断链"和"重下 295 MB"的权限，与只读陪玩的边界冲突。
         """
+        args: dict[str, Any] = {}
         service = await self._ready_service()
         if service is not None:
-            return self._reply(await service.handle_status())
+            outcome = await service.handle_status()
+            return self._trace_call("arknights_status", args, outcome)
         data = dict(self._startup_data())
         data["service_ready"] = False
         data["boot_error"] = self._boot_error
+        data["source"] = "plugin_boot_snapshot"
+        data["data_freshness"] = "live_snapshot_at_call"
+        if self._trace_now():
+            trace_logger.info("entry=arknights_status args={} degraded=True")
+            trace_logger.info(
+                "A7 reply tool=arknights_status outcome.ok=True data=%s", _trace_safe(data)
+            )
         return Ok(data)
 
     # ------------------------------------------------------------------
@@ -461,8 +487,9 @@ class ArknightsNekoCompanion(NekoPluginBase):
     )
     @llm_tool(
         name="arknights_analyze_stage",
-        description="分析某一关怎么打、卡在哪。用户提到具体关卡（如 1-7）或说自己卡关时使用。"
-        "只读，不会代打，也不会截图。",
+        description=_MUST_CALL_FIRST
+        + "分析某一关怎么打、卡在哪。用户提到具体关卡（如 1-7）或说自己卡关时使用。"
+        "只读，不会代打，也不会截图；未接入的画面识别能力不得当成已完成。",
         timeout=TIMEOUT_RECOGNIZE,
         parameters={
             "type": "object",
@@ -476,10 +503,18 @@ class ArknightsNekoCompanion(NekoPluginBase):
         },
     )
     async def arknights_analyze_stage(self, stage: str = "", concern: str = "", **_: Any) -> Any:
+        stage_text = str(stage) if stage is not None else ""
+        concern_text = str(concern) if concern is not None else ""
+        args = {
+            "stage_len": len(stage_text),
+            "stage_shaped": looks_like_stage_code(stage_text),
+            "concern_present": bool(concern_text.strip()),
+        }
         service = await self._ready_service()
         if service is None:
-            return self._no_service()
-        return self._reply(await service.handle_analyze_stage(stage=stage, concern=concern))
+            return self._no_service(tool_name="arknights_analyze_stage", args=args)
+        outcome = await service.handle_analyze_stage(stage=stage, concern=concern)
+        return self._trace_call("arknights_analyze_stage", args, outcome)
 
     # ------------------------------------------------------------------
     # 入口 4：肉鸽建议
@@ -492,15 +527,20 @@ class ArknightsNekoCompanion(NekoPluginBase):
     )
     @llm_tool(
         name="arknights_roguelike_advice",
-        description="给集成战略/肉鸽局的构筑建议。用户说「肉鸽怎么走 / 这个主题选谁」时使用。"
-        "只给思路，不碰设备。",
+        description=_MUST_CALL_FIRST
+        + "给集成战略/肉鸽局的构筑建议。用户说「肉鸽怎么走 / 这个主题选谁」时使用。"
+        "只给思路，不碰设备。current_operators 只能填用户亲口说过的干员名，"
+        "不得根据常识、记忆或猜测自行补全；未核实的名字不得当成真实干员。",
         timeout=TIMEOUT_CAPTURE,
         parameters={
             "type": "object",
             "properties": {
                 "theme": {"type": "string", "description": "主题名，不确定就留空。"},
-                "current_operators": {"type": "array", "items": {"type": "string"},
-                                      "description": "当前手上的干员（名字）。"},
+                "current_operators": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "仅填用户亲口说过的当前干员名；不得自行补全，未知就留空。",
+                },
                 "hope": {"type": "integer", "description": "当前希望值；不知道就别填。"},
                 "layer": {"type": "integer", "description": "当前层数；不知道就别填。"},
             },
@@ -514,19 +554,32 @@ class ArknightsNekoCompanion(NekoPluginBase):
         layer: int | None = None,
         **_: Any,
     ) -> Any:
+        normalized_operators = normalize_operator_names(current_operators)
+        known_operators = tuple(
+            op for op in normalized_operators if _KNOWLEDGE.operator(op) is not None
+        )
+        args = {
+            "theme_present": bool(str(theme or "").strip()),
+            "operators_count": len(normalized_operators),
+            "known_operators": known_operators,
+            "unknown_count": len(normalized_operators) - len(known_operators),
+            "hope": hope,
+            "layer": layer,
+        }
         service = await self._ready_service()
         if service is None:
-            return self._no_service()
-        return self._reply(await service.handle_roguelike_advice(
+            return self._no_service(tool_name="arknights_roguelike_advice", args=args)
+        outcome = await service.handle_roguelike_advice(
             theme=theme,
             # 入参整形必须在**进 service 之前**（A1865 ⑬-1）：schema 声明的是 array，但模型
             # 经常给一个逗号串，而 ``tuple("银灰,能天使")`` 会把 2 个干员拆成 6 个"干员"。
             # 切分实现只有一份（`normalize_operator_names`），入口与 service 共用 ——
             # 两份规则迟早分叉，那会让"串写法"和"list 写法"给出不同的建议。
-            current_operators=normalize_operator_names(current_operators),
+            current_operators=normalized_operators,
             hope=hope,
             layer=layer,
-        ))
+        )
+        return self._trace_call("arknights_roguelike_advice", args, outcome)
 
     # ------------------------------------------------------------------
     # 入口 5：陪玩记忆
@@ -535,13 +588,16 @@ class ArknightsNekoCompanion(NekoPluginBase):
         id="arknights_memory",
         name="陪玩记忆",
         description="汇总陪玩记忆：**最近分析过的关卡**（干员 / 仓库识别本轮未接，那两个字段恒为 null）。"
+        "本插件目前不提供干员列表与仓库数据，不要列举或推测用户拥有的干员/材料。"
         "读失败一律回落 null，不报错。",
     )
     async def arknights_memory(self, **_: Any) -> Any:
+        args: dict[str, Any] = {}
         service = await self._ready_service()
         if service is None:
-            return self._no_service()
-        return self._reply(await service.handle_memory())
+            return self._no_service(tool_name="arknights_memory", args=args)
+        outcome = await service.handle_memory()
+        return self._trace_call("arknights_memory", args, outcome)
 
     # ------------------------------------------------------------------
     # 入口 6：重连
@@ -553,10 +609,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
         description="按配置里的 adb_address 重连设备。地址为空会明确说「没去连」，绝不回落 5555。",
     )
     async def arknights_reconnect(self, **_: Any) -> Any:
+        args: dict[str, Any] = {}
         service = await self._ready_service()
         if service is None:
-            return self._no_service()
-        return self._reply(await service.handle_reconnect())
+            return self._no_service(tool_name="arknights_reconnect", args=args)
+        outcome = await service.handle_reconnect()
+        return self._trace_call("arknights_reconnect", args, outcome)
 
     # ------------------------------------------------------------------
     # 入口 7：引擎修复
@@ -569,28 +627,60 @@ class ArknightsNekoCompanion(NekoPluginBase):
         "只 kick 一次并回报快照，进度由后台任务上报。",
     )
     async def arknights_engine_repair(self, clean: bool = False, **_: Any) -> Any:
+        args = {"clean": bool(clean)}
         service = await self._ready_service()
         if service is None:
-            return self._no_service()
-        return self._reply(await service.handle_engine_repair(clean=bool(clean)))
+            return self._no_service(tool_name="arknights_engine_repair", args=args)
+        outcome = await service.handle_engine_repair(clean=bool(clean))
+        return self._trace_call("arknights_engine_repair", args, outcome)
 
     # ------------------------------------------------------------------
     # 接线辅助（**不含业务判断**：只做 Ok/Err 映射与兜底）
     # ------------------------------------------------------------------
-    def _reply(self, outcome: Any) -> Any:
+    def _trace_now(self) -> bool:
+        """``debug_trace`` 现读，热更新立即生效；只有显式 true 才打开。"""
+        return self._config.get("debug_trace") is True
+
+    def _trace_call(self, tool_name: str, args: Mapping[str, Any], outcome: Any) -> Any:
+        """七个入口共用的入参/出口打点；关闭时不做任何脱敏或字符串拼接。"""
+        if self._trace_now():
+            trace_logger.info(
+                "entry=%s args=%s", tool_name, _trace_safe(args)
+            )
+        return self._reply(outcome, tool_name=tool_name)
+
+    def _reply(self, outcome: Any, *, tool_name: str = "unknown") -> Any:
         """``Outcome → Ok/Err`` 的**唯一**映射点。
 
         ``ok`` 为假时把 service 已经生成好的 ``user_text``（已脱敏、已是猫娘语气）
         直接交给 ``SdkError``；本文件**不加工**这段文字。
         """
         if outcome.ok:
-            return Ok(outcome.to_entry_dict())
+            data = outcome.to_entry_dict()
+            if self._trace_now():
+                trace_logger.info(
+                    "A7 reply tool=%s outcome.ok=True data=%s", tool_name, _trace_safe(data)
+                )
+            return Ok(data)
         text = getattr(outcome, "user_text", "") or "这一步没成喵，再试一次看看。"
+        if self._trace_now():
+            trace_logger.info(
+                "A7 reply tool=%s outcome.ok=False error=%s", tool_name, _trace_safe(text)
+            )
         return Err(SdkError(text))
 
-    def _no_service(self) -> Any:
+    def _no_service(
+        self, *, tool_name: str = "unknown", args: Mapping[str, Any] | None = None
+    ) -> Any:
         """服务层没起来的兜底（引导极早期失败时）。**只有这一句文案**。"""
-        return Err(SdkError("引擎还没准备好喵，先调一次 arknights_status（或点「引擎状态」）看看卡在哪。"))
+        text = "引擎还没准备好喵，先调一次 arknights_status（或点「引擎状态」）看看卡在哪。"
+        if self._trace_now():
+            trace_logger.info("A8 service unavailable after fallback; returning no-service")
+            trace_logger.info("entry=%s args=%s", tool_name, _trace_safe(args or {}))
+            trace_logger.info(
+                "A7 reply tool=%s outcome.ok=False error=%s", tool_name, _trace_safe(text)
+            )
+        return Err(SdkError(text))
 
     async def _ready_service(self) -> CompanionService | None:
         """取 service；还没有就先兜底引导一次。
@@ -601,6 +691,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         （``_boot`` 只构造对象 + ``create_task``，不等下载）。
         """
         if self._service is None:
+            if self._trace_now():
+                trace_logger.info("A8 service not started; using lazy bootstrap fallback")
             await self._ensure_bootstrapped()
         return self._service
 
@@ -688,6 +780,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
             extra_runtime_kwargs["use_env_proxy"] = _as_bool(
                 self._config.get("use_env_proxy"), True   # 读不到/非法 → 默认尊重代理
             )
+        if _accepts_kwarg(MaaRuntime, "trace_enabled"):
+            extra_runtime_kwargs["trace_enabled"] = self._trace_now
 
         runtime = MaaRuntime(
             engine_root=engine_root,

@@ -31,6 +31,7 @@ import shutil
 import struct
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -75,6 +76,25 @@ from .wrapper import (
 )
 
 logger = logging.getLogger(__name__)
+trace_logger = logging.getLogger("arknights_neko_plugin.trace")
+
+
+def _png_dimensions(data: bytes) -> tuple[int | None, int | None]:
+    """只读 PNG 固定头中的 IHDR 宽高；任何格式缺口都降级为 ``unknown``。"""
+    try:
+        if (
+            len(data) < 24
+            or not data.startswith(b"\x89PNG\r\n\x1a\n")
+            or data[8:16] != b"\x00\x00\x00\rIHDR"
+        ):
+            return None, None
+        width, height = struct.unpack(">II", data[16:24])
+        if width == 0 or height == 0:
+            return None, None
+        return width, height
+    except (struct.error, TypeError, ValueError):
+        return None, None
+
 
 __all__ = [
     "EngineState",
@@ -410,6 +430,7 @@ class MaaRuntime:
         cancel_grace: float = 5.0,
         use_env_proxy: bool = True,
         instance_options: Mapping[str, str] | None = None,
+        trace_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self._engine_root = Path(engine_root)
         self._user_dir = Path(user_dir)
@@ -417,6 +438,8 @@ class MaaRuntime:
         self._cache_dir = Path(cache_dir)
         self._release = release
         self._progress_sink = progress_sink
+        # 配置现读回调由宿主注入；None / 回调故障均关闭诊断，绝不在 maa/ 读配置。
+        self._trace_enabled = trace_enabled
         self._ports = provision_ports or ProvisionPorts()
         self._wrapper_factory = wrapper_factory or MaaCoreWrapper
 
@@ -1056,13 +1079,64 @@ class MaaRuntime:
             progress=self.download_progress,
         )
 
+    def _trace_is_enabled(self) -> bool:
+        """安全读取宿主注入的现值；缺省与判定故障都视为关闭。"""
+        callback = self._trace_enabled
+        if callback is None:
+            return False
+        try:
+            return bool(callback())
+        except Exception:  # noqa: BLE001 - 观测开关不得影响截图主路径
+            return False
+
     async def capture(self) -> bytes:
         """薄编排：``ensure_ready()`` → ``adapter.capture()``。不吞 ``EngineError``。"""
-        await self.ensure_ready()
-        adapter = self._adapter
-        if adapter is None:
-            raise EngineNotReady(state=self._state.value, required=("adapter",))
-        return await adapter.capture()
+        started = time.perf_counter()
+        stage = "ensure_ready"
+        try:
+            await self.ensure_ready()
+            stage = "adapter"
+            adapter = self._adapter
+            if adapter is None:
+                raise EngineNotReady(state=self._state.value, required=("adapter",))
+            stage = "device/screencap"
+            data = await adapter.capture()
+        except asyncio.CancelledError:
+            if self._trace_is_enabled():
+                trace_logger.info(
+                    "capture failed stage=%s error_code=cancelled error_type=CancelledError "
+                    "elapsed_ms=%.1f",
+                    stage,
+                    (time.perf_counter() - started) * 1000,
+                )
+            raise
+        except Exception as exc:
+            if self._trace_is_enabled():
+                error_code = getattr(exc, "code", None)
+                trace_logger.info(
+                    "capture failed stage=%s error_code=%s error_type=%s elapsed_ms=%.1f",
+                    stage,
+                    getattr(error_code, "value", error_code) or "unknown",
+                    type(exc).__name__,
+                    (time.perf_counter() - started) * 1000,
+                )
+            raise
+
+        if self._trace_is_enabled():
+            try:
+                width, height = _png_dimensions(data)
+            except Exception:  # noqa: BLE001 - 尺寸诊断的任何异常都不得让截图失败
+                width, height = None, None
+            trace_logger.info(
+                "capture succeeded source=device/screencap png_bytes=%d width=%s height=%s "
+                "elapsed_ms=%.1f",
+                len(data),
+                width if width is not None else "unknown",
+                height if height is not None else "unknown",
+                (time.perf_counter() - started) * 1000,
+            )
+        # 本层原样透传 MAA PNG（不缩放/裁剪/重编码）；二次压缩只可能在宿主 images.upload。
+        return data
 
     # ------------------------------------------------------------------
     # 后台任务本体

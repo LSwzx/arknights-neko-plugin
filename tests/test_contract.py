@@ -4809,6 +4809,103 @@ async def test_r18_capture_fails_fast_while_downloading():
 
 
 # --------------------------------------------------------------------------- #
+# C1 · 截图 trace 只增强可观测性，不改变截图成败
+# --------------------------------------------------------------------------- #
+@case("C1", "runtime", "capture", "trace")
+async def test_c1_capture_trace_has_dimensions_and_parse_failure_is_nonfatal():
+    """C1 · 成功 trace 含字节数/宽高/耗时；PNG 头诊断失败不得拖垮截图。
+
+    全部走真 runtime、真 adapter 与 FakeMaaCore。除开启时的 INFO 字段外，还让
+    `_png_dimensions` 抛 `RuntimeError`，并分别覆盖 trace_enabled 缺省 None、显式 False、
+    回调自身抛错三种零日志路径，证明诊断附加步骤没有扩大主路径异常面。
+    """
+    with _tmpdir() as tmp:
+        rt, fake = await _fresh_loaded(tmp, trace_enabled=lambda: True)
+        try:
+            await _rt_connect(rt, fake)
+
+            async def capture_once(runtime: Any, fake_lib: Any) -> bytes:
+                task = asyncio.ensure_future(runtime.capture())
+                await _rt_pending(runtime, 1, what="capture 的 Screencap 调用已注册")
+                _rt_event(runtime, {
+                    "what": "AsyncCallInfo",
+                    "async_call_id": fake_lib.screencap_returns,
+                    "details": {"ret": True, "cost": 5},
+                })
+                return await asyncio.wait_for(task, 5.0)
+
+            with _grab_logs("arknights_neko_plugin.trace") as records:
+                captured = await capture_once(rt, fake)
+
+            assert captured == fake.payload, "capture 没有原样返回 FakeMaaCore 的 PNG"
+            success = [
+                record
+                for record in records
+                if "capture" in record.getMessage().lower()
+                and "succeed" in record.getMessage().lower()
+            ]
+            assert success, f"截图成功但 trace 没有成功记录：{[r.getMessage() for r in records]!r}"
+            assert all(record.levelno == logging.INFO for record in success), (
+                f"runtime trace 必须发 INFO，DEBUG 不会进普通宿主 handler：{success!r}"
+            )
+            text = "\n".join(record.getMessage() for record in success)
+            assert re.search(rf"\b(?:png_)?bytes={len(captured)}\b", text), (
+                f"成功 trace 没带真实 PNG 字节数 {len(captured)}：{text!r}"
+            )
+            assert re.search(r"\bwidth=8\b", text) and re.search(r"\bheight=6\b", text), (
+                f"成功 trace 没带 FakeMaaCore 默认图片的 8×6 宽高：{text!r}"
+            )
+            assert re.search(r"\belapsed_ms=\d+(?:\.\d+)?", text), (
+                f"成功 trace 没带可比较的耗时字段 elapsed_ms：{text!r}"
+            )
+
+            runtime_mod = _runtime_mod()
+            original_parser = runtime_mod._png_dimensions
+
+            def _broken_parser(_data: bytes):
+                raise RuntimeError("测试注入：PNG 头解析器自身故障")
+
+            runtime_mod._png_dimensions = _broken_parser
+            try:
+                with _grab_logs("arknights_neko_plugin.trace") as degraded_records:
+                    degraded = await capture_once(rt, fake)
+            finally:
+                runtime_mod._png_dimensions = original_parser
+
+            assert degraded == fake.payload, (
+                "PNG 头诊断解析异常改变了 capture 的结果；trace 是可观测性增强，不是新业务闸门"
+            )
+            assert any(
+                "capture" in record.getMessage().lower()
+                for record in degraded_records
+            ), "解析降级后连 capture trace 也消失了，故障现场仍不可观测"
+        finally:
+            await rt.destroy()
+
+        async def assert_quiet_gate(label: str, **gate: Any) -> None:
+            with _tmpdir() as quiet_tmp:
+                quiet_rt, quiet_fake = await _fresh_loaded(quiet_tmp, **gate)
+                try:
+                    await _rt_connect(quiet_rt, quiet_fake)
+                    with _grab_logs("arknights_neko_plugin.trace") as quiet_records:
+                        quiet_data = await capture_once(quiet_rt, quiet_fake)
+                finally:
+                    await quiet_rt.destroy()
+            assert quiet_data == quiet_fake.payload, f"[{label}] 闸门改变了截图字节"
+            assert quiet_records == [], (
+                f"[{label}] 应零日志，实际 {[r.getMessage() for r in quiet_records]!r}"
+            )
+
+        await assert_quiet_gate("构造缺省 None")                 # 不注入 = 默认关闭
+        await assert_quiet_gate("显式 False", trace_enabled=lambda: False)
+
+        def _broken_gate() -> bool:
+            raise RuntimeError("测试注入：trace 开关回调自身故障")
+
+        await assert_quiet_gate("闸门回调异常", trace_enabled=_broken_gate)
+
+
+# --------------------------------------------------------------------------- #
 # B 组：销毁 / UAF（R20–R23）
 # --------------------------------------------------------------------------- #
 @contextlib.contextmanager
@@ -7224,6 +7321,344 @@ def test_s23_entry_data_has_no_engine_root_and_carries_progress_phase():
                         "（`C:\\Users\\Zhang San` → `<路径> San`），而 `San` 既不含 `Users` 也"
                         "不含 `:\\`，所以只断前两条会放过它；把 `<路径>` 之后整段砍掉才是真修好"
                     )
+
+
+# --------------------------------------------------------------------------- #
+# S28 · 数据不可得时必须把「不知道」写成机器可读事实
+# --------------------------------------------------------------------------- #
+class _MemoryRuntime:
+    """memory/status 共用的最小只读 runtime；不触网、不建引擎。"""
+
+    state = types.SimpleNamespace(value="ready")
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return {"state": "ready", "download_progress": None}
+
+
+@case("S28", "infra", "service", "hallucination-guard")
+def test_s28_unavailable_data_and_tool_descriptions_forbid_guessing():
+    """S28 · 无账号数据不得列干员/仓库；四个工具必须先查再答。
+
+    只断稳定语义：availability 必须为确定的 False，note 要同时说「未接入」与「不要列举/
+    推测」；description 要有「回答前先调用」及「不得凭记忆」。具体措辞允许继续润色。
+    """
+    plugin_module = _plugin_module()
+    cls = plugin_module.ArknightsNekoCompanion
+    service_mod = importlib.import_module(f"{_PLUGIN_PKG}.companion.service")
+    logic_mod = importlib.import_module(f"{_PLUGIN_PKG}.companion.logic")
+
+    async def stale_store_get(key: str, default: Any = None) -> Any:
+        # 故意给旧缓存塞值：即使历史数据仍在，也不能宣称账号识别能力已经接入。
+        return {"operators_cache": ["旧缓存干员"], "depot_cache": {"旧材料": 1}}.get(key, default)
+
+    with _tmpdir() as tmp:
+        service = service_mod.CompanionService(
+            runtime=_MemoryRuntime(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **_: {"submitted": True},
+            cache_dir=tmp / "cache",
+            data_dir=tmp / "data",
+            store_get=stale_store_get,
+        )
+        memory = asyncio.run(service.handle_memory()).to_entry_dict()
+        assert memory.get("operators_available") is False, (
+            f"operators_available 缺失或不是确定的 False：{memory!r}"
+        )
+        assert memory.get("depot_available") is False, (
+            f"depot_available 缺失或不是确定的 False：{memory!r}"
+        )
+        memory_note = memory.get("note")
+        assert isinstance(memory_note, str) and "未接入" in memory_note, (
+            f"memory note 没说干员/仓库尚未接入：{memory_note!r}"
+        )
+        assert "不要列举" in memory_note and "推测" in memory_note, (
+            f"memory note 没禁止列举/推测：{memory_note!r}"
+        )
+
+        advice = service_mod.AdviceOutcome(
+            ok=True,
+            theme="",
+            advice=(),
+            parts=(),
+            user_text="",
+            diagnostics={},
+        ).to_entry_dict()
+        advice_note = advice.get("note")
+        assert isinstance(advice_note, str) and "未知" in advice_note, (
+            f"肉鸽 data 没把『未知就是未知』交给模型：{advice!r}"
+        )
+        assert any(token in advice_note for token in ("不得", "不要", "不能")), (
+            f"肉鸽 note 只有提示、没有禁止补全未知名字的约束：{advice_note!r}"
+        )
+
+        # `arknights_status` 的正常服务路径必须声明来源与本次读取的新鲜度。
+        plugin = cls(None)
+        plugin._service = service
+        status = asyncio.run(plugin.arknights_status())
+        assert isinstance(status, SDK.Ok), f"status 正常路径没返回 Ok：{status!r}"
+        assert isinstance(status.value.get("source"), str) and status.value["source"].strip(), (
+            f"arknights_status 缺少非空 source：{status.value!r}"
+        )
+        freshness = status.value.get("data_freshness")
+        assert isinstance(freshness, str) and freshness.strip(), (
+            f"arknights_status 缺少非空 data_freshness：{status.value!r}"
+        )
+
+    for method, _entry_id, _timeout, must_be_tool in _ENTRY_TABLE:
+        if not must_be_tool:
+            continue
+        tool = _marks(getattr(cls, method)).get("llm_tool") or {}
+        description = str(tool.get("description") or "")
+        assert "回答" in description and "先" in description and "调" in description, (
+            f"{method} 的 description 没明确要求回答前先调用工具：{description!r}"
+        )
+        assert "不得凭记忆" in description or "不能凭记忆" in description, (
+            f"{method} 的 description 没禁止凭记忆回答：{description!r}"
+        )
+        if method == "arknights_roguelike_advice":
+            assert "current_operators" in description, (
+                f"肉鸽工具主 description 没点名 current_operators：{description!r}"
+            )
+            assert "用户" in description and "亲口" in description, (
+                f"current_operators 的来源没限定为用户亲口说过：{description!r}"
+            )
+            assert "只能" in description or "仅" in description, (
+                f"current_operators 的描述缺少排他性来源约束：{description!r}"
+            )
+
+
+class _TraceOutcome:
+    """入口 trace 用的最小 Outcome；数据由每个用例显式提供。"""
+
+    def __init__(self, data: dict[str, Any] | None = None, *, ok: bool = True) -> None:
+        self.ok = ok
+        self.user_text = "trace test"
+        self._data = dict(data or {})
+
+    def to_entry_dict(self) -> dict[str, Any]:
+        return dict(self._data)
+
+
+class _TraceService:
+    """七个入口的共享 service 替身；只挡引导，不替代被测的接线与 trace 代码。"""
+
+    def _outcome(self, source: str) -> _TraceOutcome:
+        return _TraceOutcome({"source": source, "data_freshness": "test"})
+
+    async def handle_capture(self, **_: Any) -> _TraceOutcome:
+        return self._outcome("capture")
+
+    async def handle_status(self) -> _TraceOutcome:
+        return self._outcome("status")
+
+    async def handle_analyze_stage(self, **_: Any) -> _TraceOutcome:
+        return self._outcome("analyze")
+
+    async def handle_roguelike_advice(self, **_: Any) -> _TraceOutcome:
+        return self._outcome("roguelike")
+
+    async def handle_memory(self) -> _TraceOutcome:
+        return self._outcome("memory")
+
+    async def handle_reconnect(self) -> _TraceOutcome:
+        return self._outcome("reconnect")
+
+    async def handle_engine_repair(self, **_: Any) -> _TraceOutcome:
+        return self._outcome("repair")
+
+
+def _call_entry_without_args(plugin: Any, method: str) -> Any:
+    """七个入口的 kwargs 都有默认值；逐个真调用，而不是只检查函数存在。"""
+    result = asyncio.run(getattr(plugin, method)())
+    assert isinstance(result, SDK.Ok), f"{method} 没返回 Ok：{result!r}"
+    return result
+
+
+@case("S30", "infra", "trace", "hot-update")
+def test_s30_debug_trace_defaults_off_and_hot_updates_all_entries():
+    """S30 · 默认零 trace；热打开后七入口与 `_reply` 都可观测，热关闭立即恢复安静。"""
+    import tomllib
+
+    manifest = tomllib.loads(
+        (_bootstrap.PLUGIN_ROOT / "plugin.toml").read_text(encoding="utf-8")
+    )
+    assert manifest.get("arknights", {}).get("debug_trace") is False, (
+        "plugin.toml 的 [arknights].debug_trace 缺省值必须是布尔 false"
+    )
+
+    cls = _plugin_class()
+    plugin = cls(None)
+    plugin._service = _TraceService()
+    methods = [row[0] for row in _ENTRY_TABLE]
+
+    with _grab_logs("arknights_neko_plugin.trace") as records:
+        for method in methods:
+            _call_entry_without_args(plugin, method)
+        assert records == [], (
+            f"debug_trace 缺省应为 false，但七个入口产生了 trace："
+            f"{[record.getMessage() for record in records]!r}"
+        )
+
+        enabled = asyncio.run(plugin.on_config_change(
+            old_config={},
+            new_config={"arknights": {"debug_trace": True}},
+            mode="temporary",
+        ))
+        assert isinstance(enabled, SDK.Ok), f"热打开 debug_trace 的钩子失败：{enabled!r}"
+        assert plugin._config.get("debug_trace") is True, "new_config 的 debug_trace=True 没落地"
+
+        for method in methods:
+            before = len(records)
+            _call_entry_without_args(plugin, method)
+            fresh = records[before:]
+            assert fresh, f"debug_trace=True 后 {method} 仍一条 trace 都没有"
+            assert all(record.levelno == logging.INFO for record in fresh), (
+                f"{method} 的 trace 必须发 INFO（普通宿主 handler 不收 DEBUG）："
+                f"{[(record.levelname, record.getMessage()) for record in fresh]!r}"
+            )
+            messages = [record.getMessage() for record in fresh]
+            assert any(
+                method in text
+                and any(marker in text.lower().replace(" ", "") for marker in ("ok=true", "outcome_ok=true"))
+                for text in messages
+            ), (
+                f"{method} 的 _reply/A7 exit trace 没同时带工具名与 outcome.ok=True：{messages!r}"
+            )
+
+        disabled = asyncio.run(plugin.on_config_change(
+            old_config={"arknights": {"debug_trace": True}},
+            new_config={"arknights": {"debug_trace": False}},
+            mode="temporary",
+        ))
+        assert isinstance(disabled, SDK.Ok), f"热关闭 debug_trace 的钩子失败：{disabled!r}"
+        before = len(records)
+        _call_entry_without_args(plugin, "arknights_status")
+        assert len(records) == before, (
+            "debug_trace 热关闭后仍有新增记录；说明开关被构造期固化或只在启动时读取"
+        )
+
+
+class _ExplodingText:
+    """若关闭 trace 仍拼大字符串，`str()` / `repr()` 会立刻让测试变红。"""
+
+    def __str__(self) -> str:
+        raise AssertionError("debug_trace=false 时不许格式化入参/outcome")
+
+    def __repr__(self) -> str:
+        raise AssertionError("debug_trace=false 时不许 repr 入参/outcome")
+
+
+@case("S31", "infra", "trace", "privacy")
+def test_s31_trace_never_logs_images_paths_or_raw_boot_error():
+    """S31 · trace 红线：图片只记长度、路径与原始 `_boot_error` 不得外泄。
+
+    关闭段把一个 `__str__`/`__repr__` 均抛异常的对象放进 `_reply` 的真实载荷；
+    打开段塞入图片、路径、boot error、异常、stage/concern、表外干员与三类 parts，
+    同时检查 INFO 级别、无 exc_info、隐私白名单字段和 parts 的数量/type 汇总。
+    """
+    cls = _plugin_class()
+    plugin = cls(None)
+
+    # 默认关闭：即使载荷不可字符串化，正常 Ok 映射也不能被调试功能影响。
+    quiet = plugin._reply(_TraceOutcome({"payload": _ExplodingText()}))
+    assert isinstance(quiet, SDK.Ok), f"debug_trace=false 时 _reply 被格式化副作用打坏：{quiet!r}"
+
+    plugin._config = {"debug_trace": True}
+    image = b"NEKO_IMAGE_SECRET_" + bytes(range(32))
+    leaked_path = r"C:\Users\zhangsan\private\capture.png"
+    raw_boot_error = f"RuntimeError: NEKO_BOOT_SECRET {leaked_path}"
+    plugin._boot_error = raw_boot_error
+    plugin._runtime = _MemoryRuntime()
+    plugin._service = None
+    plugin._booted = True                 # 挡住懒引导，走真实 status 降级出口
+
+    stage_secret = "NEKO_STAGE_SECRET_1-7"
+    concern_secret = "NEKO_CONCERN_SECRET"
+    unknown_operator = "NEKO_UNKNOWN_OPERATOR"
+    text_secret = "NEKO_PART_TEXT_SECRET"
+    url_secret = "https://example.invalid/NEKO_URL_SECRET?sig=NEKO_SIG_SECRET"
+
+    with _grab_logs("arknights_neko_plugin.trace") as records:
+        replied = plugin._reply(_TraceOutcome({
+            "image": image,
+            "path": leaked_path,
+            "boot_error": raw_boot_error,
+            "error": RuntimeError(f"NEKO_EXC_SECRET {leaked_path}"),
+        }))
+        assert isinstance(replied, SDK.Ok), f"trace=True 改变了 _reply 的结果：{replied!r}"
+        status = asyncio.run(plugin.arknights_status())
+        assert isinstance(status, SDK.Ok), f"trace=True 改变了 status 降级结果：{status!r}"
+
+        # 真入口入参：stage/concern 原文与表外干员名不得落日志。
+        plugin._service = _TraceService()
+        analyzed = asyncio.run(plugin.arknights_analyze_stage(
+            stage=stage_secret, concern=concern_secret,
+        ))
+        advised = asyncio.run(plugin.arknights_roguelike_advice(
+            current_operators=["银灰", unknown_operator],
+        ))
+        assert isinstance(analyzed, SDK.Ok) and isinstance(advised, SDK.Ok)
+
+        # 真 service push 打点：parts 只能汇总数量/type，不能记 text/data/url。
+        service_mod = importlib.import_module(f"{_PLUGIN_PKG}.companion.service")
+        logic_mod = importlib.import_module(f"{_PLUGIN_PKG}.companion.logic")
+        with _tmpdir() as tmp:
+            service = service_mod.CompanionService(
+                runtime=_MemoryRuntime(),
+                logic=logic_mod.CompanionLogic(),
+                push=lambda **_: {"submitted": True},
+                cache_dir=tmp / "cache",
+                data_dir=tmp / "data",
+                config_get=lambda: {"debug_trace": True},
+            )
+            parts = [
+                {"type": "text", "text": text_secret},
+                {"type": "image", "data": image, "mime": "image/png"},
+                {"type": "image", "url": url_secret, "mime": "image/jpeg"},
+            ]
+            push_start = len(records)
+            pushed, reason = asyncio.run(service._push(
+                parts,
+                source="arknights_capture",
+                visibility=("chat",),
+                ai_behavior="read",
+            ))
+            push_records = records[push_start:]
+        assert pushed is True and reason is None, "trace 检查改变了 push 结果"
+
+    blob = "\n".join(record.getMessage() for record in records)
+    push_blob = "\n".join(record.getMessage() for record in push_records)
+    assert blob and push_blob, "debug_trace=True 但没有记录，隐私红线不能空转"
+    assert all(record.levelno == logging.INFO for record in records), (
+        f"trace 必须走 INFO，实际：{[(r.levelname, r.getMessage()) for r in records]!r}"
+    )
+    assert all(not record.exc_info for record in records), "trace 携带了 exc_info/traceback"
+    assert "Traceback (most recent call last)" not in blob, f"trace 输出了 traceback：{blob!r}"
+    assert "NEKO_EXC_SECRET" not in blob, f"异常原文进入 trace：{blob!r}"
+
+    assert "NEKO_IMAGE_SECRET_" not in blob and image.hex() not in blob, (
+        f"trace 泄漏了图片字节或其 hex：{blob!r}"
+    )
+    assert str(len(image)) in blob and "byte" in blob.lower(), (
+        f"trace 没有把图片折叠成字节长度，无法证明『只记长度』：{blob!r}"
+    )
+    assert re.search(r"[A-Za-z]:[\\/]", blob) is None, f"trace 出现 Windows 绝对路径：{blob!r}"
+    assert "zhangsan" not in blob.lower(), f"trace 残留了路径用户名：{blob!r}"
+    assert raw_boot_error not in blob, f"trace 输出了未脱敏的 _boot_error 原文：{blob!r}"
+
+    for secret in (stage_secret, concern_secret, unknown_operator, text_secret, url_secret, "NEKO_SIG_SECRET"):
+        assert secret not in blob, f"外部输入原文 {secret!r} 进入 trace：{blob!r}"
+    for allowed in ("stage_len", "stage_shaped", "concern_present", "unknown_count"):
+        assert allowed in blob, f"缺少安全替代字段 {allowed}：{blob!r}"
+    assert re.search(r"\b(?:part_count|parts_count|parts)=3\b", push_blob), (
+        f"parts trace 缺数量：{push_blob!r}"
+    )
+    assert "part_types" in push_blob and "text" in push_blob and "image" in push_blob, (
+        f"parts trace 缺 type 列表：{push_blob!r}"
+    )
+    assert "text_lengths" not in push_blob, (
+        f"parts 只许数量与 type，text_lengths 也属于额外正文侧写：{push_blob!r}"
+    )
 
 
 @case("X01", "infra")

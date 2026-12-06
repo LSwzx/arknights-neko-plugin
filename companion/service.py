@@ -73,6 +73,9 @@ from .knowledge import looks_like_stage_code
 from .logic import AdviceBundle, CompanionLogic, PlayerContext
 
 logger = logging.getLogger(__name__)
+trace_logger = logging.getLogger("arknights_neko_plugin.trace")
+# 宿主默认插件文件 handler 只收 INFO+；发 DEBUG 会让开关打开后仍看不到日志。
+trace_logger.setLevel(logging.INFO)
 
 __all__ = [
     "TextPart",
@@ -1144,6 +1147,12 @@ class CaptureOutcome:
             "height": self.height,
             "format": self.image_format,
             "pushed": self.pushed,
+            # 宿主 upload 会转 JPEG 并把长边压到 ≤2048，资源栏小字容易把 8/2 看混。
+            # 本轮只给模型明确的核对约束，不接 OCR、不做图像裁剪。
+            "note": (
+                "画面里的数值（龙门币/理智/材料数量）请逐位核对；看不清就如实说看不清"
+                "并询问用户，不要猜测或补全。"
+            ),
         }
         if self.saved_path is not None:
             if self.path_visible:
@@ -1180,6 +1189,8 @@ class StatusOutcome:
         if self.steps:
             data["steps"] = list(self.steps)
         data["pushed"] = bool(self.parts)
+        data["source"] = "maa_runtime.status_snapshot"
+        data["data_freshness"] = "live_snapshot_at_call"
         return data
 
 
@@ -1220,7 +1231,15 @@ class AdviceOutcome:
     diagnostics: dict[str, Any]
 
     def to_entry_dict(self) -> dict[str, Any]:
-        return {"theme": self.theme, "advice": list(self.advice)}
+        return {
+            "theme": self.theme,
+            "advice": list(self.advice),
+            "operator_names_verified": False,
+            "note": (
+                "current_operators 只能来自用户亲口说过的名字，且尚未经账号数据核实；"
+                "未被静态库识别的名字就是未知，不得当成真实干员，也不要自行补全。"
+            ),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1239,6 +1258,12 @@ class MemoryOutcome:
             "depot_cache": self.depot_cache,
             "last_stage": self.last_stage,
             "state": self.state,
+            "operators_available": False,
+            "depot_available": False,
+            "note": (
+                "干员与仓库数据未接入，不要列举或推测用户拥有的干员/材料；"
+                "用户问起时如实说没有这份数据。"
+            ),
         }
 
 
@@ -1377,6 +1402,72 @@ def normalize_operator_names(raw: Sequence[str] | str | None) -> tuple[str, ...]
     return tuple(str(name).strip() for name in items if str(name).strip())
 
 
+def _trace_value_meta(value: Any) -> tuple[bool, str, int | None]:
+    """缓存 trace 的唯一形状：命中、类型、长度；绝不返回值本身。"""
+    length = (
+        len(value)
+        if isinstance(value, (str, bytes, bytearray, memoryview, list, tuple, dict, set, frozenset))
+        else None
+    )
+    return value is not None, type(value).__name__, length
+
+
+_TRACE_REDACTED_KEYS: Final[frozenset[str]] = frozenset({
+    "boot_error",
+    "path",
+    "saved_path",
+    "engine_root",
+    "url",
+})
+
+
+def _trace_safe(value: Any, *, _depth: int = 0) -> Any:
+    """把任意 trace 字段折叠成安全摘要：图片只记长度、路径脱敏、异常只留类名。"""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<{len(value)} bytes>"
+    if isinstance(value, BaseException):
+        return f"<{type(value).__name__}>"
+    if isinstance(value, Path):
+        return _PATH_PLACEHOLDER
+    if isinstance(value, str):
+        return sanitize_maa_text(value, limit=160)
+    if isinstance(value, Mapping):
+        if _depth >= 4:
+            return f"<dict len={len(value)}>"
+        out: dict[str, Any] = {}
+        for idx, (key, item) in enumerate(value.items()):
+            if idx >= 32:
+                out["..."] = f"+{len(value) - idx} keys"
+                break
+            safe_key = sanitize_maa_text(str(key), limit=64)
+            lowered = safe_key.lower()
+            if isinstance(item, (bytes, bytearray, memoryview)):
+                out[safe_key] = f"<{len(item)} bytes>"
+            elif lowered in _TRACE_REDACTED_KEYS:
+                if item is None:
+                    out[safe_key] = None
+                elif lowered in ("path", "saved_path", "engine_root"):
+                    out[safe_key] = _PATH_PLACEHOLDER
+                elif lowered == "url":
+                    out[safe_key] = "<url>"
+                else:
+                    out[safe_key] = f"<redacted len={len(str(item))}>"
+            else:
+                out[safe_key] = _trace_safe(item, _depth=_depth + 1)
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        if _depth >= 4:
+            return f"<{type(value).__name__} len={len(value)}>"
+        items = list(value)
+        clipped = [_trace_safe(item, _depth=_depth + 1) for item in items[:20]]
+        if len(items) > 20:
+            clipped.append(f"...(+{len(items) - 20})")
+        return clipped
+    return f"<{type(value).__name__}>"
+
+
 class CompanionService:
     """业务层：**唯一**把 EngineError 变成人话、**唯一**组织 push_message 的地方。"""
 
@@ -1500,13 +1591,15 @@ class CompanionService:
         #   ① 用户偏好 ``max_inline_image_mb``（现读；``_inline_limit_bytes`` 已夹到 320 KiB）；
         #   ② 宿主能力：整条信封 ≤ 512 KiB、SDK 再扣 227 B、inline 按 base64 膨胀 ——
         #      所以再按"**编码后**多长"复核一次（防的是将来有人把常量调大）。
+        inline_limit = self._inline_limit_bytes()
         too_large = (
-            len(data) > self._inline_limit_bytes()
+            len(data) > inline_limit
             or _inline_wire_size(len(data)) > _HOST_PAYLOAD_BUDGET
         )
         saved: Path | None = None
         image_parts: list[MessagePart] = []
         upload_failed = False
+        delivery_route = "inline"
 
         if too_large:
             # 超阈值**一律走 upload**，不再试内联：383.8 KiB ~ 2 MiB 那段窗口里内联必然被
@@ -1514,14 +1607,21 @@ class CompanionService:
             uploaded = await self._try_upload(data)
             if uploaded is not None:
                 image_parts.append(uploaded)
+                delivery_route = "upload"
             else:
                 upload_failed = True
                 saved = self._save_bytes(data, "capture")
+                delivery_route = "disk" if saved is not None else "unavailable"
         else:
             image_parts.append({"type": "image", "data": data, "mime": "image/png"})
 
         if save:
             saved = saved or self._save_bytes(data, "capture")
+        if self._trace_now():
+            trace_logger.info(
+                "B1 handle_capture bytes=%d too_large=%s inline_limit=%d route=%s saved=%s",
+                len(data), too_large, inline_limit, delivery_route, saved is not None,
+            )
 
         delivered = bool(image_parts)
         # ``base_head`` 只陈述**已经成立的事实**（尺寸）。"让宿主压一下再发"这类**承诺**
@@ -1550,7 +1650,7 @@ class CompanionService:
                 [_text(text)],
                 source="arknights_capture",
                 visibility=("chat",),
-                ai_behavior="respond",
+                ai_behavior="read",
                 priority=4,
             )
             diagnostics.update(
@@ -1586,7 +1686,7 @@ class CompanionService:
             parts,
             source="arknights_capture",
             visibility=("chat",),
-            ai_behavior="respond",
+            ai_behavior="read",
             priority=4,
         )
 
@@ -1737,8 +1837,16 @@ class CompanionService:
         # 时也是非空的（如 ``H7-4``），把它写进记忆等于让"我分析过的关卡"这个字段
         # 记住一堆我根本没有资料的东西 —— 下次读记忆的人会以为我分析过它。
         # 干员/仓库识别本轮没接，那两格缓存就一直是 null —— 不伪造。
-        if resolved_stage and self._logic.knowledge.stage(resolved_stage) is not None:
+        write_last_stage = bool(
+            resolved_stage and self._logic.knowledge.stage(resolved_stage) is not None
+        )
+        if write_last_stage:
             await self._set_store("last_stage", resolved_stage)
+        if self._trace_now():
+            trace_logger.info(
+                "B3 handle_analyze_stage stage_text=%s resolved_stage=%s write_last_stage=%s",
+                _trace_safe(stage_text), _trace_safe(resolved_stage), write_last_stage,
+            )
 
         lines = [advice.summary, *advice.tips]
         parts = [_text("\n".join(line for line in lines if line))]
@@ -1746,7 +1854,7 @@ class CompanionService:
             parts,
             source="arknights_analyze_stage",
             visibility=("chat",),
-            ai_behavior="respond",
+            ai_behavior="read",
             priority=3,
         )
         diagnostics.update({"pushed": pushed, "reason": reason, "ocr_ok": ocr_ok})
@@ -1984,12 +2092,25 @@ class CompanionService:
         只会在聊天窗里制造噪声（与"状态播报"不同，后者有时效性）。
         """
         roster = normalize_operator_names(current_operators)
+        normalized_hope = hope if isinstance(hope, int) and not isinstance(hope, bool) else None
+        normalized_layer = layer if isinstance(layer, int) and not isinstance(layer, bool) else None
         advice = self._logic.knowledge.roguelike_advice(
             theme=theme or "",
             roster=roster,
-            hope=hope if isinstance(hope, int) and not isinstance(hope, bool) else None,
-            layer=layer if isinstance(layer, int) and not isinstance(layer, bool) else None,
+            hope=normalized_hope,
+            layer=normalized_layer,
         )
+        if self._trace_now():
+            known_count = sum(
+                1 for name in roster if self._logic.knowledge.operator(name) is not None
+            )
+            unknown_count = len(roster) - known_count
+            trace_logger.info(
+                "B4 handle_roguelike_advice roster_count=%d known_count=%d unknown_count=%d "
+                "hope=%r layer=%r advice_count=%d",
+                len(roster), known_count, unknown_count,
+                normalized_hope, normalized_layer, len(advice),
+            )
         return AdviceOutcome(
             ok=True,
             theme=(theme or "").strip(),
@@ -2009,6 +2130,18 @@ class CompanionService:
         operators = await self._store_value("operators_cache")
         depot = await self._store_value("depot_cache")
         last_stage = await self._store_value("last_stage")
+        if self._trace_now():
+            op_hit, op_type, op_len = _trace_value_meta(operators)
+            dep_hit, dep_type, dep_len = _trace_value_meta(depot)
+            st_hit, st_type, st_len = _trace_value_meta(last_stage)
+            trace_logger.info(
+                "B5 handle_memory operators_hit=%s operators_type=%s operators_len=%s "
+                "depot_hit=%s depot_type=%s depot_len=%s "
+                "last_stage_hit=%s last_stage_type=%s last_stage_len=%s",
+                op_hit, op_type, op_len,
+                dep_hit, dep_type, dep_len,
+                st_hit, st_type, st_len,
+            )
         return MemoryOutcome(
             ok=True,
             operators_cache=operators,
@@ -2032,6 +2165,28 @@ class CompanionService:
             logger.exception("render_error failed for code=%s", getattr(exc, "code", None))
             return [_text("引擎那边出了点状况喵，我先记下来了；再试一次看看。")]
 
+    def _trace_push(
+        self,
+        parts: Sequence[MessagePart],
+        *,
+        source: str,
+        ai_behavior: str,
+        priority: int,
+        dedupe_key: str | None,
+        submitted: bool,
+        reason: str | None,
+    ) -> None:
+        """B7 的统一出口；开关关闭时不遍历 parts、不拼任何摘要。"""
+        if not self._trace_now():
+            return
+        part_types = [_trace_safe(part.get("type") or type(part).__name__) for part in parts]
+        trace_logger.info(
+            "B7 push source=%s ai_behavior=%s priority=%d dedupe_key=%s "
+            "part_count=%d part_types=%s submitted=%s reason=%s",
+            source, ai_behavior, int(priority), _trace_safe(dedupe_key),
+            len(parts), part_types, submitted, reason,
+        )
+
     async def _push(
         self,
         parts: Sequence[MessagePart],
@@ -2050,8 +2205,16 @@ class CompanionService:
         * ``dedupe_key`` 相同则直接跳过（进度播报/重复状态靠它节流）。
         """
         if not parts:
+            self._trace_push(
+                parts, source=source, ai_behavior=ai_behavior, priority=priority,
+                dedupe_key=dedupe_key, submitted=False, reason="empty",
+            )
             return (False, "empty")
         if dedupe_key is not None and dedupe_key == self._last_push_key:
+            self._trace_push(
+                parts, source=source, ai_behavior=ai_behavior, priority=priority,
+                dedupe_key=dedupe_key, submitted=False, reason="deduped",
+            )
             return (False, "deduped")
 
         kwargs: dict[str, Any] = {
@@ -2065,9 +2228,19 @@ class CompanionService:
             result = self._push_fn(**kwargs)      # 同步：绝不 await
         except Exception:  # noqa: BLE001
             logger.warning("push_message raised; treating as transport_error", exc_info=True)
+            self._trace_push(
+                parts, source=source, ai_behavior=ai_behavior, priority=priority,
+                dedupe_key=dedupe_key, submitted=False, reason="transport_error",
+            )
             return (False, "transport_error")
 
-        submitted, reason = self._interpret_push_result(result)
+        submitted, reason = self._interpret_push_result(
+            result, trace_enabled=self._trace_now()
+        )
+        self._trace_push(
+            parts, source=source, ai_behavior=ai_behavior, priority=priority,
+            dedupe_key=dedupe_key, submitted=submitted, reason=reason,
+        )
         if submitted:
             self._last_push_key = dedupe_key
             return (True, None)
@@ -2078,7 +2251,9 @@ class CompanionService:
         return (False, reason)
 
     @staticmethod
-    def _interpret_push_result(result: Any) -> tuple[bool, str | None]:
+    def _interpret_push_result(
+        result: Any, *, trace_enabled: bool = False
+    ) -> tuple[bool, str | None]:
         """读 push 的返回值。判据是 ``submitted``；``ok`` 只是旧兼容。
 
         ``reason`` **必须归一**（S06）：宿主只保证 ``backpressure`` /
@@ -2086,6 +2261,14 @@ class CompanionService:
         白名单外的字符串一律回落 ``transport_error`` —— 否则下游会看到
         第四个"稳定码"，而它其实是自由文本。
         """
+        if trace_enabled:
+            keys = (
+                [sanitize_maa_text(str(key), limit=64) for key in result.keys()]
+                if isinstance(result, Mapping) else None
+            )
+            trace_logger.info(
+                "B8 push_result type=%s keys=%s", type(result).__name__, keys
+            )
         if isinstance(result, Mapping):
             if "submitted" in result:
                 submitted = bool(result.get("submitted"))
@@ -2177,8 +2360,16 @@ class CompanionService:
         一次失败若也写入 key，会把后续同类消息**永久**节流掉（用户再也收不到）。
         """
         if not parts:
+            self._trace_push(
+                parts, source=source, ai_behavior=ai_behavior, priority=priority,
+                dedupe_key=dedupe_key, submitted=False, reason="empty",
+            )
             return (False, "empty")
         if dedupe_key is not None and dedupe_key == self._last_push_key:
+            self._trace_push(
+                parts, source=source, ai_behavior=ai_behavior, priority=priority,
+                dedupe_key=dedupe_key, submitted=False, reason="deduped",
+            )
             return (False, "deduped")
         try:
             result = self._push_fn(
@@ -2190,8 +2381,18 @@ class CompanionService:
             )
         except Exception:  # noqa: BLE001
             logger.warning("push_message raised; treating as transport_error", exc_info=True)
+            self._trace_push(
+                parts, source=source, ai_behavior=ai_behavior, priority=priority,
+                dedupe_key=dedupe_key, submitted=False, reason="transport_error",
+            )
             return (False, "transport_error")
-        submitted, reason = self._interpret_push_result(result)
+        submitted, reason = self._interpret_push_result(
+            result, trace_enabled=self._trace_now()
+        )
+        self._trace_push(
+            parts, source=source, ai_behavior=ai_behavior, priority=priority,
+            dedupe_key=dedupe_key, submitted=submitted, reason=reason,
+        )
         if submitted:
             # 与 :meth:`_push` 逐条一致：**成功就写回** ``dedupe_key``（可能是 None，
             # 那等于"重置节流"—— 故障恢复后再出错应当重新告知用户，不该被旧 key 吞掉）。
@@ -2435,6 +2636,11 @@ class CompanionService:
         raw = self._config().get("verbose_diagnostics")
         return raw if isinstance(raw, bool) else self._verbose
 
+    def _trace_now(self) -> bool:
+        """``debug_trace`` 现读：热更新立即生效；缺省/非法值始终关闭。"""
+        raw = self._config().get("debug_trace")
+        return raw if isinstance(raw, bool) else False
+
     def _inline_limit_bytes(self) -> int:
         """内联预算（字节）= ``min(用户配置, 宿主能力上限)``。配置**现读**，构造值兜底。
 
@@ -2498,8 +2704,13 @@ class CompanionService:
         返回**宿主给的 part 原样**：自己拼 ``{"type":"image","data":...}`` 会把
         同一份字节又塞回消息包预算，等于没上传。
         """
+        trace_enabled = self._trace_now()
+        if trace_enabled:
+            trace_logger.info("B2 upload before bytes=%d", len(png))
         upload = self._upload_image
         if upload is None:
+            if trace_enabled:
+                trace_logger.info("B2 upload after bytes=%d ok=False reason=unavailable", len(png))
             return None
         try:
             # `mime` 是**关键字**参数：真宿主签名是
@@ -2507,15 +2718,45 @@ class CompanionService:
             # 位置传参会 TypeError，而它会被下面的 `except Exception` 吞成"上传失败"——
             # 表现是"宿主明明能上传，插件却总走落盘降级"。值也会被宿主忽略（它自己编 JPEG）。
             part = await upload(png, mime="image/png")
-        except Exception:  # noqa: BLE001 - 上传失败不是业务失败
+        except Exception as exc:  # noqa: BLE001 - 上传失败不是业务失败
             logger.warning("images.upload failed; falling back to disk", exc_info=True)
+            if trace_enabled:
+                trace_logger.info(
+                    "B2 upload before_bytes=%d after_bytes=None ok=False error=%s",
+                    len(png), type(exc).__name__,
+                )
             return None
         if not isinstance(part, Mapping):
             logger.warning("images.upload returned non-mapping: %s", type(part).__name__)
+            if trace_enabled:
+                trace_logger.info(
+                    "B2 upload before_bytes=%d after_bytes=None ok=False returned_type=%s",
+                    len(png), type(part).__name__,
+                )
             return None
         if part.get("type") != "image":
             logger.warning("images.upload returned unexpected part type: %r", part.get("type"))
+            if trace_enabled:
+                trace_logger.info(
+                    "B2 upload before_bytes=%d after_bytes=None ok=False part_type=%s",
+                    len(png), _trace_safe(part.get("type")),
+                )
             return None
+        if trace_enabled:
+            raw_data = part.get("data")
+            raw_size = part.get("size")
+            after_bytes = (
+                len(raw_data) if isinstance(raw_data, (bytes, bytearray, memoryview))
+                else raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool)
+                else None
+            )
+            trace_logger.info(
+                "B2 upload before_bytes=%d after_bytes=%s ok=True part_type=%s mime=%s "
+                "has_dimensions=%s",
+                len(png), after_bytes, _trace_safe(part.get("type")),
+                _trace_safe(part.get("mime")),
+                "width" in part and "height" in part,
+            )
         return dict(part)  # type: ignore[return-value]
 
     def _save_bytes(self, data: bytes, stem: str) -> Path | None:
@@ -2579,14 +2820,28 @@ class CompanionService:
         return "\n".join(chunks)
 
     async def _store_value(self, key: str) -> Any:
+        trace_enabled = self._trace_now()
         getter = self._store_get
         if getter is None:
+            if trace_enabled:
+                trace_logger.info("B6 store_get key=%s ok=False reason=unavailable", key)
             return None
         try:
-            return await getter(key)
-        except Exception:  # noqa: BLE001 - 缓存读失败回落 None
+            value = await getter(key)
+        except Exception as exc:  # noqa: BLE001 - 缓存读失败回落 None
             logger.warning("store_get(%s) failed", key, exc_info=True)
+            if trace_enabled:
+                trace_logger.info(
+                    "B6 store_get key=%s ok=False error=%s", key, type(exc).__name__
+                )
             return None
+        if trace_enabled:
+            hit, value_type, length = _trace_value_meta(value)
+            trace_logger.info(
+                "B6 store_get key=%s hit=%s value_type=%s value_len=%s ok=True",
+                key, hit, value_type, length,
+            )
+        return value
 
     async def _set_store(self, key: str, value: Any) -> None:
         """写一格缓存。**写失败只是"记不住"，绝不让入口失败**（与 :meth:`_store_value` 对称）。
@@ -2594,13 +2849,32 @@ class CompanionService:
         只有 ``last_stage`` 走这条路径；``operators_cache`` / ``depot_cache`` 需要 MAA 的
         识别结果回收，本轮没接 —— 所以那两个键永远是 null，这是事实而不是故障。
         """
+        trace_enabled = self._trace_now()
         setter = self._store_set
         if setter is None:
+            if trace_enabled:
+                trace_logger.info(
+                    "B6 store_set key=%s value_type=%s ok=False reason=unavailable",
+                    key, type(value).__name__,
+                )
             return
         try:
             await setter(key, value)
-        except Exception:  # noqa: BLE001 - 记忆写失败不该连坐这次的关卡分析
+        except Exception as exc:  # noqa: BLE001 - 记忆写失败不该连坐这次的关卡分析
             logger.warning("store_set(%s) failed", key, exc_info=True)
+            if trace_enabled:
+                hit, value_type, length = _trace_value_meta(value)
+                trace_logger.info(
+                    "B6 store_set key=%s hit=%s value_type=%s value_len=%s ok=False error=%s",
+                    key, hit, value_type, length, type(exc).__name__,
+                )
+            return
+        if trace_enabled:
+            hit, value_type, length = _trace_value_meta(value)
+            trace_logger.info(
+                "B6 store_set key=%s hit=%s value_type=%s value_len=%s ok=True",
+                key, hit, value_type, length,
+            )
 
 
 _SAFE_CONTEXT_KEYS: Final[frozenset[str]] = frozenset({

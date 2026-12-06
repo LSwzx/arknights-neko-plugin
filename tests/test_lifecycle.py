@@ -1674,8 +1674,9 @@ def test_l12_config_shapes_still_read():
     （`deep_merge` 之后 `[arknights]` 是种子的段名、用户可能把它摊平），所以两种形态
     必须都认；而白名单是安全边界（配置是外部输入，不整包透传），未知键必须被丢掉。
 
-    断言：两种形态都读到 `adb_address` / `max_inline_image_mb`；`resource_dir` /
-    `engine_url` 这类未知键**不出现**；返回键集合 ⊆ `_CONFIG_KEYS`。
+    断言：两种形态都读到 `adb_address` / `max_inline_image_mb`，并分别保留
+    `debug_trace=True/False`（A2360 新键）；`resource_dir` / `engine_url` 这类未知键
+    **不出现**；返回键集合 ⊆ `_CONFIG_KEYS`。
     """
     shapes = [
         (
@@ -1684,11 +1685,12 @@ def test_l12_config_shapes_still_read():
                 "arknights": {
                     "adb_address": "127.0.0.1:5555",
                     "max_inline_image_mb": 3,
+                    "debug_trace": True,
                     "resource_dir": "D:/should-be-dropped",
                     "engine_url": "http://should-be-dropped/",
                 }
             },
-            {"adb_address": "127.0.0.1:5555", "max_inline_image_mb": 3},
+            {"adb_address": "127.0.0.1:5555", "max_inline_image_mb": 3, "debug_trace": True},
         ),
         (
             "平铺",
@@ -1696,9 +1698,15 @@ def test_l12_config_shapes_still_read():
                 "adb_address": "10.0.0.2:5555",
                 "adb_path": "adb.exe",
                 "max_inline_image_mb": 5,
+                "debug_trace": False,
                 "resource_dir": "D:/should-be-dropped",
             },
-            {"adb_address": "10.0.0.2:5555", "adb_path": "adb.exe", "max_inline_image_mb": 5},
+            {
+                "adb_address": "10.0.0.2:5555",
+                "adb_path": "adb.exe",
+                "max_inline_image_mb": 5,
+                "debug_trace": False,
+            },
         ),
     ]
     whitelist = set(_P()._CONFIG_KEYS)

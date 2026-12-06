@@ -68,8 +68,8 @@ startup_failure = "warn"
 
 # ---------------------------------------------------------------------------
 # 业务配置段（自定义顶层段，官方 SDK 支持）。
-# 只读白名单键（7 个）：adb_address / adb_path / adb_connect_config / adb_connect_extras
-#              / verbose_diagnostics / use_env_proxy / max_inline_image_mb。
+# 只读白名单键（8 个）：adb_address / adb_path / adb_connect_config / adb_connect_extras
+#              / verbose_diagnostics / debug_trace / use_env_proxy / max_inline_image_mb。
 # 白名单是唯一入口：`__init__.py::_config_from_dump` 逐键挑选，配置不整包透传。
 # **热更新**（插件设置页）走宿主递进来的深合并配置；**删掉某个键**仍需要重载插件
 # （深合并结果里旧值还在，钩子看不到"它没了"）。
@@ -95,6 +95,10 @@ adb_connect_extras = ""
 # （**只有选项名**，requested / applied / rejected 三组；没有值，也就没有绝对路径），
 # 用于排查"我配的实例选项到底生效了没"。仍然不进聊天窗。
 verbose_diagnostics = false
+# 全链路诊断日志（独立 logger：arknights_neko_plugin.trace，DEBUG 级）。
+# 默认 false：关闭时入口、图片、存储与推送 trace 都不输出；设置页热更新立即生效。
+# 日志可能含对话与账号信息，只在排查期间打开，完成后关闭。图片字节永不写入，只记长度。
+debug_trace = false
 # 是否沿用系统的代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY）。
 # 默认 true：国内网络下几乎所有用户都要经过代理才能拿到 GitHub Release，默认关掉等于
 # "默认装不上"。它只影响**下载引擎**这一条链路（`urllib` 的 opener），不影响 ADB 连接。
