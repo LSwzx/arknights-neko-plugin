@@ -54,23 +54,78 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal, Protocol, TypedDict
+from typing import Any, Final, Literal, Protocol
 
 from ..maa.errors import (
-    RESOURCE_CODES,
     CaptureFormatUnexpected,
-    DownloadFailure,
     EngineError,
-    EngineLayoutInvalid,
-    EngineLoadFailed,
     EngineNotReady,
-    ErrorCode,
-    UnpackFailure,
+)
+from .copy import (
+    _COPY as _COPY,
+)
+from .copy import (
+    _PROGRESS_PHASE_TEXT as _PROGRESS_PHASE_TEXT,
+)
+from .copy import (
+    PROGRESS_PHASES as PROGRESS_PHASES,
+)
+from .copy import (
+    STATE_LABEL as STATE_LABEL,
+)
+from .copy import (
+    STATE_TEXT as STATE_TEXT,
+)
+from .copy import (
+    ErrorCopy as ErrorCopy,
+)
+from .copy import (
+    ImagePart as ImagePart,
+)
+from .copy import (
+    MessagePart as MessagePart,
+)
+from .copy import (
+    TextPart as TextPart,
+)
+from .copy import (
+    _copy_for as _copy_for,
+)
+from .copy import (
+    _text as _text,
+)
+from .copy import (
+    _validate_kind_domains as _validate_kind_domains,
+)
+from .copy import (
+    push_meta as push_meta,
+)
+from .copy import (
+    render_error as render_error,
 )
 from .knowledge import looks_like_stage_code
 from .logic import AdviceBundle, CompanionLogic, PlayerContext
+from .sanitize import (
+    PATH_PLACEHOLDER as PATH_PLACEHOLDER,
+)
+from .sanitize import (
+    _fold_paths as _fold_paths,
+)
+from .sanitize import (
+    sanitize_maa_text as sanitize_maa_text,
+)
+from .sanitize import (
+    trace_safe as trace_safe,
+)
+from .sanitize import (
+    trace_value_meta as trace_value_meta,
+)
+
+_PATH_PLACEHOLDER = PATH_PLACEHOLDER
+_trace_safe = trace_safe
+_trace_value_meta = trace_value_meta
 
 logger = logging.getLogger(__name__)
 trace_logger = logging.getLogger("arknights_neko_plugin.trace")
@@ -103,25 +158,6 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # 消息片段 / 端口类型
 # ---------------------------------------------------------------------------
-class TextPart(TypedDict):
-    type: str        # "text"
-    text: str
-
-
-class ImagePart(TypedDict, total=False):
-    type: str        # "image"
-    data: bytes
-    mime: str
-
-
-MessagePart = TextPart | ImagePart
-"""``[FACT]`` part 的判别字段是 **``type``**（不是 ``kind``），取值 ``"text"`` / ``"image"``。
-
-小图内联：``{"type": "image", "data": <bytes>, "mime": "image/png"}``；
-大图：先 ``part = await ctx.images.upload(data, mime="image/png")`` 再把**返回的 part
-原样**放进 ``parts``（不要自己拼 ``data``，否则字节又进了消息包预算）。
-"""
-
 PushFn = Callable[..., Mapping[str, Any]]
 """``self.push_message`` 的类型化别名。**同步调用，不 await。**"""
 
@@ -303,733 +339,6 @@ class RuntimePort(Protocol):
     async def destroy(self) -> None: ...
 
     async def purge(self) -> None: ...
-
-
-# ---------------------------------------------------------------------------
-# 文案表：模块级常量，键是 ErrorCode 本身（**不另建第二个枚举**）
-# ---------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
-class ErrorCopy:
-    """一条文案模板。``variants`` 用于同一码按 ``kind`` 分档（下载/解压需要）。"""
-
-    text: str
-    hint: str = ""
-    visibility: tuple[str, ...] = ("chat",)
-    ai_behavior: str = "read"
-    priority: int = 3
-    variants: Mapping[str, "ErrorCopy"] = field(default_factory=dict)
-
-
-def _variant(text: str, hint: str, *, priority: int = 3, ai: str = "read") -> ErrorCopy:
-    """变体条目：不重复声明 visibility（恒 ``("chat",)``，变体只改语气/优先级/动作提示）。"""
-    return ErrorCopy(text=text, hint=hint, ai_behavior=ai, priority=priority)
-
-
-_COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
-    # --- 引擎获取 ---
-    ErrorCode.ENGINE_DOWNLOAD_FAILED: ErrorCopy(
-        text="下载引擎包失败了喵…（这个包约 295 MB，断在中途就会重来）",
-        hint="先看看网络或代理，再点一次 arknights_engine_repair 重试。",
-        variants={
-            DownloadFailure.NETWORK.value: _variant(
-                "下载引擎包失败了喵…（这个包约 295 MB，断在中途就会重来）",
-                "先看看网络或代理，再点一次 arknights_engine_repair 重试。",
-            ),
-            DownloadFailure.THROTTLED.value: _variant(
-                "下载源把我们限速了喵",
-                "等几分钟再试，我不会自己狂重试（越试越容易被限）。",
-            ),
-            DownloadFailure.ASSET_GONE.value: _variant(
-                "官方那个版本的文件已经找不到了喵",
-                # priority 走主条的 3（§3.5.1：download 八档只有 cancelled=2，其余七档统一 3）。
-                # "官方没这个文件了"确实没救，但**不是紧急**：用户此刻没有可执行动作，
-                # 抬到 4/5 只会把它顶到用户正在说的话前面（S04）。
-                "这条只能靠升级插件解决：我不接受任意下载地址，换源必须改常量表并发版。",
-            ),
-            DownloadFailure.SIZE_MISMATCH.value: _variant(
-                "下下来的大小和清单对不上喵",
-                "重试一次；还不行换个网络环境再试。",
-            ),
-            DownloadFailure.NO_SPACE.value: _variant(
-                "磁盘放不下喵（要差不多 1.5 GB）",
-                # 同上：priority 3。"清空间"是用户**稍后**做的动作，不是当场打断的理由。
-                "清一点空间，再点 arknights_engine_repair。",
-            ),
-            DownloadFailure.REJECTED_SCHEME.value: _variant(
-                "下载地址不是 https 或不在白名单里喵，我没敢下",
-                # 同上：priority 3。安全边界拦下来了，是**已经安全**的状态，不必抢注意力。
-                "这是安全边界，改不了；如果一直这样请把这条报告给维护者。",
-            ),
-            # ↓ 实测存在"并发锁/权限"导致的写盘失败：它**不是网络问题**。
-            DownloadFailure.WRITE_ERROR.value: _variant(
-                "本地写入失败喵（文件被占用或没有权限），稍后重试",
-                "关掉可能占用那个引擎文件的程序，或者换个时间再点一次。",
-            ),
-            # ↓ 取消**不是失败**：不标红、不写"故障"、优先级降到 2。
-            DownloadFailure.CANCELLED.value: _variant(
-                "已暂停喵，随时可以接着下",
-                "想继续就点 arknights_engine_repair，我接着下。",
-                priority=2,
-            ),
-        },
-    ),
-    ErrorCode.ENGINE_HASH_MISMATCH: ErrorCopy(
-        text="下载下来的包不对劲（校验值对不上），我已经扔了喵",
-        # 镜像/换源这条动作**不存在**（provision 只认官方 Release + https 白名单，没有第二
-        # 个源可选），旧文案让用户去"换一个镜像源"等于给了一个做不到的动作（A1865 ⑬-2）。
-        hint="我只能从官方 Release 重下喵——换镜像源这个功能我这边没有；还不行就是包被改过，报给维护者。",
-        priority=4,
-    ),
-    ErrorCode.ENGINE_UNPACK_FAILED: ErrorCopy(
-        text="包装不上喵（里面有东西被我拦下了）",
-        hint="换官方 Release 包重新下一次。",
-        variants={
-            UnpackFailure.BAD_ARCHIVE.value: _variant(
-                "包装不上喵（这个 zip 本身是坏的）",
-                "换官方 Release 包重新下一次。",
-            ),
-            UnpackFailure.UNSAFE_MEMBER.value: _variant(
-                "包装不上喵（里面有东西被我拦下了）",
-                "这是安全事件：包里有越界路径/链接/加密条目，别用它。",
-                priority=5,
-            ),
-            UnpackFailure.LIMIT_EXCEEDED.value: _variant(
-                "包装不上喵（超出我允许的体积或条目上限）",
-                "这个包不正常，换官方 Release 包重下。",
-                priority=5,
-            ),
-            UnpackFailure.SIZE_DRIFT.value: _variant(
-                "解开的大小和声明对不上喵",
-                "换官方 Release 包重下。",
-                priority=5,
-            ),
-            UnpackFailure.NO_SPACE.value: _variant(
-                "磁盘空间不够喵",
-                # 这一档**一个字都不提"重下"**：包是好的，让用户重下等于把磁盘问题伪装成网络问题。
-                "清一点空间，再点一次 arknights_engine_repair 就行；目标位置是 {engine_root}。",
-            ),
-            UnpackFailure.WRITE_ERROR.value: _variant(
-                "写不进去喵（目录可能没有写权限）",
-                "看看 {engine_root} 的权限，或者换一个可写的位置。",
-            ),
-        },
-    ),
-    ErrorCode.ENGINE_LAYOUT_INVALID: ErrorCopy(
-        text="解开了，但里面结构不对喵",
-        hint="换官方 Release 包重下。",
-        priority=4,
-    ),
-    # --- 引擎装载 ---
-    ErrorCode.PLATFORM_UNSUPPORTED: ErrorCopy(
-        text="自动安装这个引擎，目前只有 Windows x64 能一条龙搞定喵",
-        hint="把 MAA Release 解压后整个放进 {engine_root}，再点 arknights_engine_repair。",
-        priority=5,
-    ),
-    ErrorCode.ENGINE_LOAD_FAILED: ErrorCopy(
-        text="引擎加载不起来，多半是缺了同目录的依赖库喵",
-        hint="把 MAA Release 整包（含依赖）一起放进 {engine_root}，再重启宿主。",
-        priority=5,
-    ),
-    # --- 资源 / 实例：统一走"重新下一次引擎"，细节各自补 ---
-    ErrorCode.RESOURCE_MISSING: ErrorCopy(
-        text="引擎资源不对喵，我建议重新下一次引擎",
-        hint="点 arknights_engine_repair（会强制重下引擎）。东西该放在：{engine_root}",
-        priority=4,
-    ),
-    ErrorCode.RESOURCE_LOAD_REJECTED: ErrorCopy(
-        text="引擎资源不对喵，我建议重新下一次引擎",
-        hint="点 arknights_engine_repair（会强制重下引擎）；资源与引擎必须同版本。",
-        priority=4,
-    ),
-    ErrorCode.INSTANCE_CREATE_FAILED: ErrorCopy(
-        text="引擎资源不对喵，我建议重新下一次引擎",
-        hint="点 arknights_engine_repair（会强制重下引擎）；还不行就重启宿主再试。",
-        priority=4,
-    ),
-    # --- 设备连接 ---
-    ErrorCode.ADB_ADDRESS_MISSING: ErrorCopy(
-        text="还没告诉我模拟器地址喵，所以我根本没去连",
-        hint="在模拟器的 ADB/连接设置里找到 host:port 那一行，原样填进 adb_address。",
-        ai_behavior="respond",
-    ),
-    ErrorCode.ADB_CONNECT_TIMEOUT: ErrorCopy(
-        text="连了 {timeout_s} 秒没反应喵",
-        hint="先自己跑一次 adb connect {address}，看看通不通。",
-        ai_behavior="respond",
-        priority=4,
-    ),
-    ErrorCode.ADB_DISCONNECTED: ErrorCopy(
-        text="ADB 掉线了喵（{address}）",
-        hint="确认模拟器还开着、端口没变，再点 arknights_reconnect。",
-        visibility=("chat", "hud"),
-        ai_behavior="respond",
-        priority=5,
-    ),
-    # --- 画面捕获 ---
-    ErrorCode.CAPTURE_TIMEOUT: ErrorCopy(
-        text="截图卡住了喵，这次没拿到画面",
-        # status 的 data 里只有 state / error，**没有 stage**（旧文案是条死引用，A1865 ②）。
-        hint="先重连一次；还不行把 arknights_status 的 state 发我。",
-        priority=4,
-    ),
-    ErrorCode.CAPTURE_FAILED: ErrorCopy(
-        text="这次没截到喵，可以再试一次",
-        hint="直接重试就行，不用去查模拟器（链路是通的）。",
-    ),
-    ErrorCode.CAPTURE_EMPTY: ErrorCopy(
-        text="这次没拿到画面喵（引擎说手里是空的）",
-        hint="先重连；还不行把 arknights_status 的 state 发我。",
-        priority=4,
-    ),
-    ErrorCode.CAPTURE_FORMAT_UNEXPECTED: ErrorCopy(
-        text="拿到的图不是正常 PNG，可能是引擎版本不对喵",
-        hint="原始字节我存好了：{saved_path}；把这个路径发给开发者。",
-        priority=5,
-    ),
-    # --- 门禁（安全边界，不是故障） ---
-    ErrorCode.TASK_NOT_ALLOWED: ErrorCopy(
-        text="这个我不能做喵（只帮看，不代打）",
-        hint="",
-        ai_behavior="respond",
-        priority=6,
-    ),
-    ErrorCode.ENGINE_NOT_READY: ErrorCopy(
-        text="引擎现在是「{state}」阶段，这一步做不了喵",
-        hint="等它自己走完；或者点 arknights_engine_repair 推它一把。",
-    ),
-}
-
-STATE_TEXT: Final[Mapping[str, str]] = {
-    "absent": "本地还没有可用引擎",
-    "downloading": "正在搬引擎",
-    "verified": "引擎包下好了、校验通过",
-    # 不再写"还没装进内存"：`unpacked` 既可能是"等着装"，也可能是"装到一半（flight 还在飞）"，
-    # 后者是正常的中间态而不是故障（A1865 ⑩ M3），文案要能容纳这两种。
-    "unpacked": "引擎解开了、正在装载（或等着装载）",
-    "loaded": "引擎装好了、还没连上设备",
-    "ready": "一切就绪",
-    "failed": "引擎卡在故障态",
-}
-"""``EngineState`` 七态 → 一句人话。**键是 ``.value`` 字符串**（不 import 那个枚举）。
-
-七态必须逐个有文案：漏一档的表现是用户看到原始英文枚举名，
-而那种"看起来像给开发者看的"文案会被当成 bug 报上来。
-"""
-
-STATE_LABEL: Final[Mapping[str, str]] = {
-    "absent": "没有引擎",
-    "downloading": "正在下载",
-    "verified": "已校验、待解包",
-    "unpacked": "已解包、正在装载",
-    "loaded": "已装载、待连接",
-    "ready": "就绪",
-    "failed": "故障",
-}
-"""七态的**短名**，专供嵌入句子（``引擎现在是「{state}」阶段``）。
-
-为什么不复用 ``STATE_TEXT``：那是整句，嵌进句子会变成
-"引擎还在 正在搬引擎 阶段"这种病句。两张表各司其职，改一张不会污染另一张。
-"""
-
-PROGRESS_PHASES: Final[frozenset[str]] = frozenset(
-    {"download", "verify", "unpack", "commit", "finalize"}
-)
-"""``progress_phase`` 的**封闭词表**（与 ``maa/runtime.py::_PROGRESS_PHASE_TEXT`` 同源）。
-
-在这里再挡一次的理由：runtime 给的阶段键会进 ``data`` 与用户文案，而它是 runtime 的
-自由字段 —— 万一将来上游加了一个"带路径/带自由文本"的阶段值，白名单外的值一律丢弃，
-比"信任上游永远只给这五个"安全（与 ``_snapshot`` 的逐键白名单同一套纪律）。
-"""
-
-_PROGRESS_PHASE_TEXT: Final[Mapping[str, str]] = {
-    "download": "正在下载引擎",
-    "verify": "引擎包下好了，正在校验",
-    "unpack": "正在解压引擎",
-    "commit": "正在落定引擎文件",
-    "finalize": "引擎包就绪，正在装载",
-}
-"""阶段键 → **用户可见**的半句（``_state_line`` 用）。
-
-为什么不直接复用 runtime 的 ``_PROGRESS_PHASE_TEXT``（那边是"下载引擎中…"这类
-**进度回调**文案）：它带省略号、面向宿主进度条/日志，嵌进 `"…喵，已经 55% 了。"`
-会变成 `"下载引擎中…喵，已经 55% 了。"` —— 标点与语气都不对。用户文案归本层
-（ADR-003），sink 文案归 runtime，两边各留一份**词**（不是各留一份逻辑）。
-"""
-
-_KIND_DOMAINS: Final[Mapping[ErrorCode, Any]] = {
-    ErrorCode.ENGINE_DOWNLOAD_FAILED: DownloadFailure,
-    ErrorCode.ENGINE_UNPACK_FAILED: UnpackFailure,
-}
-
-_CLIENT_SCOPE_NOTE: Final[str] = (
-    "顺便说清楚喵：我只支持国服官服（鹰角官方客户端、中国大陆区服），"
-    "外服和渠道服的客户端资源跟官服不是同一套 —— 资源这一关过不去，换成官服客户端就行。"
-)
-"""资源家族失败的固定补充句：「本插件只支持国服官服」。
-
-**为什么必须有这一句**：MaaCore 没有任何 C API 能查询"当前连的是哪个客户端"（客户端
-类型是识别阶段模板匹配出来的内部状态），所以"声明范围"是唯一诚实的表达；而声明如果不
-出现在**用户第一次失败**的那条消息里，就等于不存在 —— 外服用户会去反复重启、重下引擎、
-换端口，全都无效。
-
-**为什么是文案常量而不是读 ``SUPPORTED_CLIENT_SCOPE``**：那个声明住在 ``maa.runtime``，
-而本模块 import 它违反 X03（业务层不许拖入 ctypes/网络栈）。所以这里放的是**人话**，
-机器值随 ``status_snapshot()['client_scope']`` 走 ``data``（见 :meth:`CompanionService._snapshot`）。
-两处措辞若改动需要一起改 —— 一句在聊天窗，一个在诊断字段，语义必须指向同一个范围。
-"""
-
-
-def _validate_kind_domains(
-    table: Mapping[ErrorCode, ErrorCopy],
-    domains: Mapping[ErrorCode, Any] = _KIND_DOMAINS,
-) -> None:
-    """校验"带 kind 的码必须覆盖该 kind 枚举的全部取值"。
-
-    单列成函数（而不是模块级 for 循环）的唯一理由是**可测**：用例要能拿一份
-    "故意删掉一个 variant"的表来调它、并断到 ``AssertionError``。
-    """
-    for code, kind_enum in domains.items():
-        variants = table[code].variants
-        expected = {member.value for member in kind_enum}
-        assert set(variants) == expected, (
-            f"{code} 的 variants 必须覆盖 {kind_enum.__name__} 全部取值，"
-            f"缺 {sorted(expected - set(variants))}，多 {sorted(set(variants) - expected)}"
-        )
-
-
-# 覆盖全集的不变量放在**生产代码**里，而不是只靠测试：导入期就炸更可靠。
-assert set(_COPY) == set(ErrorCode), (
-    f"文案表缺 {sorted(code.value for code in set(ErrorCode) - set(_COPY))}；"
-    f"多出 {sorted(code.value for code in set(_COPY) - set(ErrorCode))}"
-)
-_validate_kind_domains(_COPY)
-
-
-# ---------------------------------------------------------------------------
-# 消毒：上游/玩家可控文本进模型前必须过这里（K8）
-# ---------------------------------------------------------------------------
-_SANITIZE_KEEP_PUNCT: Final[frozenset[str]] = frozenset(
-    "，。、；：！？（）【】「」『』《》〈〉…—～·￥％＋－×÷＝"
-)
-
-
-def _is_kept_char(char: str) -> bool:
-    """字符白名单。**白名单进、其余全出**——黑名单永远漏（Unicode 太大）。"""
-    code = ord(char)
-    if char in "\n\r\t":
-        return False                      # 换行是新指令块的起点，必须折叠
-    if code < 0x20 or code == 0x7F:
-        return False                      # 控制字符 / DEL
-    if 0x20 <= code <= 0x7E:
-        return True                       # ASCII 可见
-    if char in _SANITIZE_KEEP_PUNCT:
-        return True
-    if 0x4E00 <= code <= 0x9FFF:
-        return True                       # CJK 统一表意
-    if 0x3040 <= code <= 0x30FF:
-        return True                       # 日文假名
-    if 0xAC00 <= code <= 0xD7AF:
-        return True                       # 韩文音节
-    return False
-
-
-_PATH_PLACEHOLDER: Final[str] = "<路径>"
-"""路径折叠后的占位符。与 ``maa/errors.py::_display_scalar`` 的 ``<path>`` 同口径
-（同一个意思：这里曾经是一个路径；**字面用中文**是因为它会被用户读到）。
-
-``<`` ``>`` 都在 ASCII 可见区（``0x20–0x7E``），所以占位符本身不会被打回空白 ——
-但更关键的是：**折叠发生在字符白名单之后**，占位符是后插进去的，压根不经过白名单。
-"""
-
-_ZERO_WIDTH_DROP: Final[Mapping[int, None]] = dict.fromkeys(
-    (
-        0x200B, 0x200C, 0x200D, 0x2060,          # 零宽空格 / 非连接 / 连接 / 词连接
-        0xFEFF,                                   # BOM / 零宽不换行空格
-        *range(0x202A, 0x202F),                   # bidi 嵌入 / 覆盖 / 隔离 202A–202E
-        *range(0x2066, 0x206A),                   # bidi 隔离 2066–2069
-    )
-)
-"""**删除**（不是替换成空格）的不可见字符表。
-
-为什么是删除而不是打空格：白名单把零宽字符打成空格，会把一个 token **劈成两半** ——
-``C:\\adb\\adb.exe`` 里塞一个零宽字符就变成 ``C: <路径>``，残留裸盘符；
-而且"用零宽字符把敏感词拆开"本身是一种注入花招。先删掉，token 才保持完整，
-折叠规则也才看得见整条路径。
-"""
-
-_PATH_HINT_RE: Final[re.Pattern[str]] = re.compile(
-    r"""
-      (?<![A-Za-z0-9_])[A-Za-z]:[\\/]      # C:\dir  /  D:/dir（左边界防 localhost:5555）
-    | (?<![A-Za-z0-9_])[A-Za-z]:[^\\/\s]   # C:foo（盘符相对，冒号后不是分隔符）
-    | \\\\                                 # \\host\share  /  \\?\C:\  /  \\.\Device
-    | \\                                   # 任何残留反斜杠（Windows 路径片段，如 a\b.exe）
-    | ~[\\/]                               # ~/...  ~\...（家目录）
-    | [A-Za-z][A-Za-z0-9+.\-]*://          # file://...  https://...（scheme URI）
-    | (?i:(?:\$home|\$\{home\}|%userprofile%|%appdata%)[\\/])   # $HOME 与 %APPDATA%
-    | (?i:(?<![A-Za-z0-9_])(?:sig|sv|se|sp|token|key|signature)=)  # 凭据参数（SAS）
-    | (?:^|[=:(\["'`,（\[\uFF08])/         # 任意 POSIX 绝对路径（允许 `path=` `(` "--x=" 壳）
-    """,
-    re.VERBOSE,
-)
-"""token 里**出现就算路径**的形态表。
-
-为什么要"出现就算"而不是"整 token 相等"：上游文本里的路径常常带壳
-（``(C:\adb\adb.exe)``、``path=C:\adb\adb.exe,``、``--arg=/sdcard/a.png``）。
-按 token 全等匹配会整片漏掉。代价是 ``a\b`` 这种也会被折 —— 在 MAA 的报错文本里
-这仍然比泄漏路径好。
-
-三个刻意的细节（都是实测踩出来的，见 ``02-test-plan.md`` §4.3）：
-
-* **盘符相对要有左边界**（``(?<![A-Za-z0-9_])``）：没有它，``localhost:5555`` 里的
-  ``t:5``、``timeout:30`` 里的 ``t:3`` 都会被当成 ``C:foo`` 折掉 —— 折完只剩
-  ``<路径> refused``，既没地址也没超时值，比泄漏更难排查，而且 ``timeout`` 会被
-  "救命稻草"逻辑搬到占位符后面、``30`` 直接消失。左边界必须赏在 ``:`` 之前那个字符上；
-* **POSIX 必须允许"壳前缀"**（``path=`` / ``(`` / ``"`` / ``--arg=``）：上游文本里的
-  POSIX 路径几乎总带壳。只写 ``^/`` 时，``/sdcard/a.png`` 能折、``path=/sdcard/a.png``
-  原样泄漏 —— 那是**样本形态造成的假绿**，不是规则真的生效；
-* **凭据参数不看有没有 ``?``/``&``**：``urllib`` 的异常文本常常是不带 scheme 的裸查询串
-  （``token=SECRET`` / ``?sv=…&sig=…``），只有这一条能救它；``[?&]`` 前缀会让
-  ``token=…`` 这种**行首**样本永远漏过（实测踩过）。
-
-两类"不是路径、但同样不能出模型"的形态也放在这张表里：
-
-* ``$HOME/`` / ``%APPDATA%\\``：环境变量壳的家目录，展开后就是用户名；
-* ``sig=`` / ``sv=`` / ``token=`` 这类**凭据参数**：SAS / 预签名 URL 里的 token，
-  泄漏要**轮换凭据**，比泄漏路径高一档。
-
-明显**不做**的两类（加规则只会误伤正常文本）：百分号编码的路径（``C%3A%5C…``，
-MAA 不产出）、纯相对路径（``./adb.exe``，不含用户信息）。
-
-**写这张表的一条纪律**：``re.VERBOSE`` 下注释到行尾结束，但**注释末尾的反斜杠仍然会
-续行**，把下一行整条规则吞成注释 —— 规则编译得进去、却永远匹配不到（"写了规则但它是
-死的"，§4.3 第 5 类假绿）。注释不许以反斜杠结尾。
-"""
-
-_DIAG_KEYWORD_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![A-Za-z0-9_.])"
-    r"(?:timed out|timeout|refused|denied|not found|failed|missing"
-    r"|error|symbol|unable|invalid)"
-    r"(?![A-Za-z0-9_.])",
-    re.IGNORECASE,
-)
-"""诊断关键词：**折叠之后必须还在**。
-
-为什么需要它：路径常常和原因贴在一个 token 里（``C:\\adb\\adb.exe:refused``、
-``path=C:\\x.exe,failed``）。整 token 替换会把原因一起吃掉，用户看到
-「引擎原话：``<路径>``」等于没有线索 —— 而这段引用存在的唯一意义就是把原因带给他。
-
-那两个 ``(?<![A-Za-z0-9_.])`` / ``(?![A-Za-z0-9_.])`` 边界是**故意收紧**的：
-``error.log`` 里的 ``error`` 属于文件名，不是诊断词，不该被捞出来当原因。
-"""
-
-
-def _diag_keywords(token: str) -> tuple[str, ...]:
-    """token 里的诊断关键词，按出现顺序去重（大小写不同算同一个）。"""
-    seen: list[str] = []
-    lowered: set[str] = set()
-    for match in _DIAG_KEYWORD_RE.findall(token):
-        key = match.lower()
-        if key not in lowered:
-            lowered.add(key)
-            seen.append(match)
-    return tuple(seen)
-
-
-def _fold_paths(text: str) -> str:
-    """把每个空白分隔的 token 里的路径**整段**换成 :data:`_PATH_PLACEHOLDER`。
-
-    四个刻意的取舍：
-
-    * **只在 token 边界上折**：路径里的空格会把一个路径拆成两个 token
-      （``C:\\Program Files\\x.exe``）。第二个 token 含反斜杠，同样命中
-      :data:`_PATH_HINT_RE`，所以两段都被折掉 —— 不需要写一个"猜路径到哪结束"的正则；
-    * **续段靠上下文，不靠"含分隔符就算"**（``C:/Program Files/My Company/secret.dll``）：
-      第一段折掉之后，**紧跟着的、含 ``/`` 或 ``\\`` 的 token 继续折，遇到纯词 token 停**。
-      为什么不用 ``\\S*[\\\\/]\\S*``：那条会把 ``6/22``、``and/or``、``10061`` 全折掉 ——
-      MAA 的报错文本里"错误码 10061 / 日期 6/22"比路径还常见。上下文规则能同时满足：
-      ``C:/Program Files/My Company/secret.dll`` → ``<路径>``，而
-      ``MAA 6/22 refused`` / ``this and/or that`` 原样；
-    * **同 token 里的诊断关键词要捞回来**：``C:\\adb\\adb.exe:refused`` →
-      ``<路径> refused``。这是"折掉了路径、但留下了原因"；和"什么都不折"是两个极端，
-      中间这条才是用户要的；
-    * **连续占位符合并成一个**：``C:\\a C:\\b`` 折成 ``<路径> <路径>`` 是噪音，
-      用户只需要知道"这里原来是路径"。
-
-    幂等：``<路径>`` 本身不命中任何形态（``<`` ``>`` 不在任何形态里），二次消毒原样返回。
-    """
-    if not text:
-        return ""
-    out: list[str] = []
-    in_path_run = False               # 上一个 token 是不是刚被折过（续段判据）
-    for token in text.split(" "):
-        if not token:
-            continue
-        continued = in_path_run and ("/" in token or "\\" in token)
-        if continued or _PATH_HINT_RE.search(token):
-            keywords = _diag_keywords(token)
-            piece = _PATH_PLACEHOLDER + (" " + " ".join(keywords) if keywords else "")
-            in_path_run = True
-        else:
-            piece = token
-            in_path_run = False
-        if piece == _PATH_PLACEHOLDER and out and out[-1] == _PATH_PLACEHOLDER:
-            continue
-        out.append(piece)
-    return " ".join(out)
-
-
-def sanitize_maa_text(text: str, *, limit: int = 120) -> str:
-    """把 MAA / adb 的原文洗成"可以给人看、也可以进模型"的一段短文本。
-
-    规则（顺序不可换）：
-
-      0. **删不可见字符**：零宽空格/连接符、bidi 嵌入覆盖符先 ``translate`` **删掉**
-         （不是打空格——打空格会把一个 token 劈成两半，残留裸盘符 ``C:``）；
-      1. **字符白名单**：保留中日韩/拉丁/数字/常用标点，其余替换为空格
-         （控制字符、换行都在"其余"里）；
-      2. **空白折叠**：连续空白压成一个空格并 strip（换行折叠是重点：
-         多行文本会被模型读成新的指令块）；
-      3. **路径折叠**（S08 / K8）：盘符、UNC、``file://``、``$HOME/``、凭据参数、
-         POSIX 绝对路径整段换成 ``<路径>``，**同 token 里的诊断关键词（``refused`` /
-         ``denied`` / ``timeout`` …）捞回占位符后面**。
-         **必须在截断之前**做 —— 否则长路径先被截成半截盘符，形态规则就匹配不到了，
-         剩下的半截照样是泄漏；
-      4. **截断**：超过 ``limit`` 字就截到 ``limit-1`` 再补 ``…``，
-         且**以占位符为原子**（切点落在 ``<路径>`` 中间就退到它的起点）。
-
-    路径折叠这一步不是"锦上添花"：``why`` 这类上游文本里最常见的机器值就是
-    路径（``C:\\adb\\adb.exe refused``），它比任何文件内容都更容易暴露用户名与目录结构。
-
-    ``AdbDisconnected.why`` / MAA 回调里的 ``detail`` 这类文本**给用户或模型之前
-    必须过它**，且只能作为**引用数据**单独成一段 —— 不拼进猫娘主句，
-    也不拼进系统提示词。
-    """
-    if not text:
-        return ""
-    raw = text if isinstance(text, str) else str(text)
-    if limit <= 0:
-        return ""
-    raw = raw.translate(_ZERO_WIDTH_DROP)     # 先删不可见字符，再进白名单（否则 token 会被劈开）
-    kept = []
-    for char in raw:
-        kept.append(char if _is_kept_char(char) else " ")
-    collapsed = " ".join("".join(kept).split())
-    folded = _fold_paths(collapsed)
-    return _truncate(folded, limit)
-
-
-def _truncate(text: str, limit: int) -> str:
-    """按 ``limit`` 截断，**不切开占位符**。
-
-    为什么单独成函数：``<路径>`` 被切成 ``<路径…`` 之后，那半个 ``<`` 既不是标签也不是
-    文本，模型读到的是"格式坏掉的串"—— 而且它会**原样进模型**。占位符是原子，
-    切点落在它中间就退到它的起点（宁可少一段信息，也不留破损标记）。
-
-    退化情形：退到起点后为空（文本全是一个长占位符）→ 返回 ``…``，仍满足
-    ``len(out) <= limit``。
-    """
-    if len(text) <= limit:
-        return text
-    if limit == 1:
-        return "…"
-    cut = text[: limit - 1]
-    start = 0
-    while True:
-        start = text.find(_PATH_PLACEHOLDER, start)
-        if start < 0:
-            break
-        end = start + len(_PATH_PLACEHOLDER)
-        if start < len(cut) < end:            # 切点落在占位符内部
-            cut = text[:start]
-            break
-        start = end
-    cut = cut.rstrip()
-    return (cut + "…") if cut else "…"
-
-
-# ---------------------------------------------------------------------------
-# 渲染：异常 → parts（纯函数）
-# ---------------------------------------------------------------------------
-class _SafeDict(dict):
-    """``str.format_map`` 的兜底：字段缺了就写 ``…``，绝不 KeyError。
-
-    用 ``format_map`` + 兜底而不是 f-string 的唯一理由：文案是**数据**（表里一行一条），
-    拼字符串的函数一多，"文案在哪"就又变成一个要 grep 的问题。
-    """
-
-    def __missing__(self, key: str) -> str:  # noqa: D105
-        return "…"
-
-
-def _copy_for(exc: EngineError) -> ErrorCopy:
-    """按 ``code``（+ ``kind``）取文案。缺档时静默回落主条——不抛错。"""
-    base = _COPY.get(exc.code) if exc.code is not None else None
-    if base is None:                       # code 为 None 的裸 EngineError
-        return ErrorCopy(
-            text="引擎那边出了点状况喵，我先记下来了",
-            hint="再试一次；还不行把 arknights_status 的 state 发我。",
-        )
-    kind = getattr(exc, "kind", None)      # 只有下载/解压带 kind
-    key = getattr(kind, "value", None)
-    if isinstance(key, str) and key in base.variants:
-        return base.variants[key]
-    return base
-
-
-def push_meta(exc: EngineError) -> tuple[tuple[str, ...], str, int]:
-    """``(visibility, ai_behavior, priority)`` —— 与 :func:`render_error` 同源，不分叉。
-
-    分两个函数是因为返回值形状不同（parts vs 三个标量），但**取值只有一个来源**：
-    同一份 :class:`ErrorCopy`。这样"文案改了、优先级没改"这种漂移不会发生。
-    """
-    copy = _copy_for(exc)
-    return copy.visibility, copy.ai_behavior, int(copy.priority)
-
-
-def render_error(
-    exc: EngineError,
-    *,
-    engine_root: str = "",
-    saved_path: str = "",
-) -> list[MessagePart]:
-    """把异常渲染成 ``parts``。**纯函数**：同样入参永远同样出参，无 I/O、无 push。
-
-    绝不抛错：``_render_error`` 会被定时/后台路径调用，那里抛错就是"没人接的异常"。
-
-    三条特殊分档（都要能断言出"不同 kind 的 parts 互不相等"）：
-
-      * ``EngineLayoutInvalid.shape``：``missing``（缺件→换包重下）与
-        ``ambiguous``（命中多份库→清掉多余那份）**两套文案、两套自救动作**；
-      * ``EngineLoadFailed``：``symbol`` 非空 = 版本老；否则 = 缺依赖库；
-      * ``RESOURCE_CODES``：统一"重新下一次引擎"，细节（searched / load_ok …）另起一段。
-
-    上游可控文本（``why`` / ``detail``）**只做引用数据单独成段**，不拼进主句。
-    """
-    if not isinstance(exc, EngineError):
-        logger.warning("render_error got non-EngineError: %s", type(exc).__name__)
-        return [_text("引擎那边出了点状况喵，我先记下来了；再试一次看看。")]
-
-    fields = _SafeDict(
-        engine_root=engine_root or "（插件数据目录下的 maa 目录）",
-        saved_path=saved_path or "（保存失败，拿不到路径）",
-        address=str(getattr(exc, "address", "") or "（未配置）"),
-        timeout_s=str(getattr(exc, "timeout_s", "") or "…"),
-        state=STATE_LABEL.get(str(getattr(exc, "state", "") or ""), "未知"),
-    )
-
-    parts: list[MessagePart] = []
-
-    # --- 特例 1：布局两种形态，文案与自救动作都不同 ---
-    if isinstance(exc, EngineLayoutInvalid):
-        if exc.shape == "ambiguous":
-            parts.append(_text(
-                "解开了，但里面有好几份同名的引擎库喵（我不知道该信哪一份，所以一份都没用）。"
-            ))
-            parts.append(_text(
-                "把 {root_hint} 里多余的那一份删掉，只留一份，再点 arknights_engine_repair。"
-                .format(root_hint=fields["engine_root"])
-            ))
-        else:
-            # ``missing`` 是**主句里的数据**，是全模块唯一一条"拼进主句"的异常字段，
-            # 所以它必须逐项过折叠：现在 provision 只塞 ``resource/`` 这类相对件名，
-            # 但没有任何东西阻止将来有人塞 ``str(destp / "resource")`` 进来。
-            # 相对件名不含任何路径形态，折叠对它是恒等变换（不会把件名改成 <路径>）。
-            missing = ", ".join(
-                _fold_paths(str(item)) or str(item) for item in getattr(exc, "missing", ())
-            ) or "关键文件"
-            parts.append(_text(f"解开了，但里面缺东西喵（缺：{missing}）。"))
-            parts.append(_text(
-                "换官方 Release 包重新下一次；要放的位置是 {root_hint}。".format(
-                    root_hint=fields["engine_root"]
-                )
-            ))
-        return parts
-
-    # --- 特例 2：装载三档（还在装 / symbol 老版本 / 缺依赖） ---
-    if isinstance(exc, EngineLoadFailed):
-        # 第三档（A1865 ⑩ M3）：超时**不等于**失败。flight 还在飞时 `state` 停在 `unpacked`，
-        # 这里只表示"60s 没等完"。把它说成"装不起来、要人介入"会让用户去做无用的重下。
-        if "still running" in str(getattr(exc, "reason", "") or ""):
-            parts.append(_text("引擎还在装喵（60 秒没装完，杀软首扫或慢盘上很常见）。"))
-            parts.append(_text("再等一会儿；等不下去就点 arknights_engine_repair 推它一把。"))
-            return parts
-        if getattr(exc, "symbol", None):
-            parts.append(_text("引擎版本太老了喵，接口对不上。"))
-            parts.append(_text(
-                "换成受支持的 MaaCore 版本，然后**重启宿主**（同进程里已加载的库不会重新映射）。"
-            ))
-        else:
-            parts.append(_text("引擎加载不起来喵，多半是缺了同目录的依赖库。"))
-            parts.append(_text(
-                "把 MAA Release 整包（连依赖一起）放进 {root_hint}，再重启宿主。".format(
-                    root_hint=fields["engine_root"]
-                )
-            ))
-        return parts
-
-    copy = _copy_for(exc)
-    main = copy.text.format_map(fields)
-
-    # EngineNotReady 且仍在下载：把进度带上（None **不是** 0%，不许渲染成 0%）
-    if exc.code is ErrorCode.ENGINE_NOT_READY:
-        progress = getattr(exc, "progress", None)
-        if isinstance(progress, int) and not isinstance(progress, bool):
-            main = f"{main}（引擎搬了 {progress}%）"
-        elif str(getattr(exc, "state", "") or "") == "downloading":
-            main = f"{main}（进度还没报上来喵，先别急着以为卡住了）"
-
-    parts.append(_text(main))
-    if copy.hint:
-        parts.append(_text(copy.hint.format_map(fields)))
-
-    # --- 资源家族：统一的"重下一次"之外，把结构化细节单独给一段 ---
-    if exc.code in RESOURCE_CODES:
-        detail = _resource_detail(exc)
-        if detail:
-            parts.append(_text(detail))
-        # 资源三兄弟（missing / load_rejected / instance.create_failed）是**同一个根因族**：
-        # 资源树跟引擎对不上。外服客户端在这里必然失败，所以这句话三家都带上 ——
-        # 只给"路径不存在"那一档加，会让"资源加载被拒"的外服用户继续去重下引擎。
-        parts.append(_text(_CLIENT_SCOPE_NOTE))
-
-    # --- 上游可控文本：消毒后**单独成段**，作为引用数据（K8） ---
-    upstream = str(getattr(exc, "why", "") or "")
-    if upstream:
-        quoted = sanitize_maa_text(upstream)
-        if quoted:
-            parts.append(_text(f"「引擎原话（已消毒，仅作参考）」{quoted}"))
-
-    return parts
-
-
-def _resource_detail(exc: EngineError) -> str:
-    """资源家族的补充细节。**只用结构化字段**，不拼自由文本。
-
-    ``RESOURCE_MISSING`` 会**真的列出找过的位置**（§3.5.1 那一行的要求）：
-    手动放置引擎时用户需要知道"我到底该往哪儿放"，而 ``searched`` 是唯一诚实的答案。
-    这不违反 K9 —— K9 禁的是把 ``exc.message``（含用户目录的实现细节）搬进聊天，
-    而 ``searched`` 是**我们自己的搜索范围**，本来就是给用户看的。列表最多列 3 条。
-    """
-    code = exc.code
-    if code is ErrorCode.RESOURCE_MISSING:
-        searched = tuple(getattr(exc, "searched", ()) or ())
-        if not searched:
-            return "资源目录不存在（那条路径不是目录）。"
-        shown = "、".join(str(path) for path in searched[:3])
-        more = f"，等 {len(searched)} 处" if len(searched) > 3 else ""
-        return f"我找过这些位置：{shown}{more}。"
-    if code is ErrorCode.RESOURCE_LOAD_REJECTED:
-        load_ok = getattr(exc, "load_ok", None)
-        user_dir_ok = getattr(exc, "user_dir_ok", None)
-        return f"引擎读资源时返回 load_ok={load_ok} / user_dir_ok={user_dir_ok}。"
-    if code is ErrorCode.INSTANCE_CREATE_FAILED:
-        loaded = getattr(exc, "resource_loaded", None)
-        return f"建实例时引擎说资源已加载={loaded}。"
-    return ""
-
-
-def _text(value: str) -> TextPart:
-    return {"type": "text", "text": value}
 
 
 # ---------------------------------------------------------------------------
@@ -1216,6 +525,8 @@ class StageOutcome:
         }
         if self.ocr_error_code:
             data["ocr_error_code"] = self.ocr_error_code
+        if self.parts:
+            data["note"] = "分析正文已推到聊天窗，简短回应即可，不要逐条复述 tips。"
         return data
 
 
@@ -1400,72 +711,6 @@ def normalize_operator_names(raw: Sequence[str] | str | None) -> tuple[str, ...]
     else:
         items = raw
     return tuple(str(name).strip() for name in items if str(name).strip())
-
-
-def _trace_value_meta(value: Any) -> tuple[bool, str, int | None]:
-    """缓存 trace 的唯一形状：命中、类型、长度；绝不返回值本身。"""
-    length = (
-        len(value)
-        if isinstance(value, (str, bytes, bytearray, memoryview, list, tuple, dict, set, frozenset))
-        else None
-    )
-    return value is not None, type(value).__name__, length
-
-
-_TRACE_REDACTED_KEYS: Final[frozenset[str]] = frozenset({
-    "boot_error",
-    "path",
-    "saved_path",
-    "engine_root",
-    "url",
-})
-
-
-def _trace_safe(value: Any, *, _depth: int = 0) -> Any:
-    """把任意 trace 字段折叠成安全摘要：图片只记长度、路径脱敏、异常只留类名。"""
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return f"<{len(value)} bytes>"
-    if isinstance(value, BaseException):
-        return f"<{type(value).__name__}>"
-    if isinstance(value, Path):
-        return _PATH_PLACEHOLDER
-    if isinstance(value, str):
-        return sanitize_maa_text(value, limit=160)
-    if isinstance(value, Mapping):
-        if _depth >= 4:
-            return f"<dict len={len(value)}>"
-        out: dict[str, Any] = {}
-        for idx, (key, item) in enumerate(value.items()):
-            if idx >= 32:
-                out["..."] = f"+{len(value) - idx} keys"
-                break
-            safe_key = sanitize_maa_text(str(key), limit=64)
-            lowered = safe_key.lower()
-            if isinstance(item, (bytes, bytearray, memoryview)):
-                out[safe_key] = f"<{len(item)} bytes>"
-            elif lowered in _TRACE_REDACTED_KEYS:
-                if item is None:
-                    out[safe_key] = None
-                elif lowered in ("path", "saved_path", "engine_root"):
-                    out[safe_key] = _PATH_PLACEHOLDER
-                elif lowered == "url":
-                    out[safe_key] = "<url>"
-                else:
-                    out[safe_key] = f"<redacted len={len(str(item))}>"
-            else:
-                out[safe_key] = _trace_safe(item, _depth=_depth + 1)
-        return out
-    if isinstance(value, (list, tuple, set, frozenset)):
-        if _depth >= 4:
-            return f"<{type(value).__name__} len={len(value)}>"
-        items = list(value)
-        clipped = [_trace_safe(item, _depth=_depth + 1) for item in items[:20]]
-        if len(items) > 20:
-            clipped.append(f"...(+{len(items) - 20})")
-        return clipped
-    return f"<{type(value).__name__}>"
 
 
 class CompanionService:
@@ -1854,7 +1099,7 @@ class CompanionService:
             parts,
             source="arknights_analyze_stage",
             visibility=("chat",),
-            ai_behavior="read",
+            ai_behavior="blind",
             priority=3,
         )
         diagnostics.update({"pushed": pushed, "reason": reason, "ocr_ok": ocr_ok})

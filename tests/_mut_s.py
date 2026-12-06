@@ -23,7 +23,7 @@ variant = sys.argv[1]
 if variant == "M-S1":
     # 渲染退化成 str(exc)：路径/栈/机器值全进文案
     patch(
-        "companion/service.py",
+        "companion/copy.py",
         '    if not isinstance(exc, EngineError):\n'
         '        logger.warning("render_error got non-EngineError: %s", type(exc).__name__)\n'
         '        return [_text("引擎那边出了点状况喵，我先记下来了；再试一次看看。")]',
@@ -47,7 +47,7 @@ elif variant == "M-S3":
 elif variant == "M-S4":
     # 三个 unpack kind 指向同一份文案：分档失效
     patch(
-        "companion/service.py",
+        "companion/copy.py",
         '            UnpackFailure.BAD_ARCHIVE.value: _variant(\n'
         '                "包装不上喵（这个 zip 本身是坏的）",\n'
         '                "换官方 Release 包重新下一次。",\n'
@@ -71,7 +71,7 @@ elif variant == "M-S5":
 elif variant == "M-S6":
     # BAD_ARCHIVE 整条指向 UNSAFE_MEMBER（文案+hint+优先级全同）：分档真的失效了
     patch(
-        "companion/service.py",
+        "companion/copy.py",
         '            UnpackFailure.BAD_ARCHIVE.value: _variant(\n'
         '                "包装不上喵（这个 zip 本身是坏的）",\n'
         '                "换官方 Release 包重新下一次。",\n'
@@ -86,21 +86,21 @@ elif variant == "M-S7":
     # 恒等基线：折叠还在、但不折任何东西（云安要求的"机制"变异——
     # 任何正向样本都必须因此变红；它同时防"实现退化成什么都不折"）
     patch(
-        "companion/service.py",
+        "companion/sanitize.py",
         "    folded = _fold_paths(collapsed)\n",
         "    folded = collapsed\n",
     )
 elif variant == "M-S8b":
     # 折叠改成"整段丢弃"：泄漏没了，但诊断词也没了（把失明当安全）
     patch(
-        "companion/service.py",
+        "companion/sanitize.py",
         '    if not text:\n        return ""\n    out: list[str] = []\n    in_path_run = False',
         '    if not text:\n        return ""\n    return ""\n    out: list[str] = []\n    in_path_run = False',
     )
 elif variant == "M-S8c":
     # 删掉凭据参数规则：只有裸查询串（token=… / ?sig=…）会因此转红
     patch(
-        "companion/service.py",
+        "companion/sanitize.py",
         "    | (?i:(?<![A-Za-z0-9_])(?:sig|sv|se|sp|token|key|signature)=)  # 凭据参数（SAS）\n",
         "    | (?i:(?:NEVER_MATCHES_THIS)=)  # 凭据参数（SAS）\n",
     )

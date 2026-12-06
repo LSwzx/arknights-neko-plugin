@@ -2073,7 +2073,8 @@ def test_s17_chapter_prefixed_stage_resolves_to_known_code():
         f"库外代号被硬塞进了知识表：{unknown.stage!r}"
     )
 
-    # A2360 双通道回归：分析经 Ok(tool) 回模型后，push 不能再 respond 触发第二轮 AI；
+    # A2360 / 全量审双通道回归：分析经 Ok(tool) 回模型后，push 必须走 blind + chat
+    #（用户看到聊天卡片，模型只读 tool 返回且不重复读同一份正文，避免再复述一遍）；
     # 正常与非法输入都要保留 chat，否则「修重复」会变成「用户看不到分析」。
     for label, kwargs in (
         ("正常分析", {"stage": "1-7", "concern": "漏怪"}),
@@ -2083,14 +2084,16 @@ def test_s17_chapter_prefixed_stage_resolves_to_known_code():
             outcome = asyncio.run(env.service.handle_analyze_stage(**kwargs))
             assert outcome.ok is True, f"[{label}] 分析入口失败：{outcome!r}"
             assert env.push.count == 1, f"[{label}] push 调用次数异常：{env.push.count}"
-            assert env.push.last.get("ai_behavior") == "read", (
+            assert env.push.last.get("ai_behavior") == "blind", (
                 f"[{label}] ai_behavior={env.push.last.get('ai_behavior')!r}；"
-                "Ok 已回模型，respond 会重复触发 AI"
+                "Ok 已把 tips 回给模型，push 必须 blind 避免模型再读一遍或复述刷屏"
             )
             assert "chat" in (env.push.last.get("visibility") or ()), (
                 f"[{label}] visibility={env.push.last.get('visibility')!r}；"
-                "read 与用户可见性正交，chat 必须保留"
+                "blind 与用户可见性正交，chat 必须保留"
             )
+            note = outcome.to_entry_dict().get("note") or ""
+            assert "复述" in note, f"[{label}] to_entry_dict 缺防复述提示：{outcome.to_entry_dict()!r}"
 
 
 # ---------------------------------------------------------------------------

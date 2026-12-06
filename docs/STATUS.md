@@ -1,48 +1,42 @@
-# 进度快照 · 2026-11-28 12:40
+# 进度快照 · 2026-12-06
 
-> 状态：**第二轮收尾完成 —— 三套测试全绿（143 条）、CI 的 ruff 告警清零（38→0）、已推送远程。**
-> 仓库：`D:\Copilot_work\neko-plugin`，分支 `main`，远程 `LSwzx/arknights-neko-plugin`。
+> 状态：**A2418 修复与架构整理完成 —— 三套测试全绿（184 条）、CI 同参 ruff（0.12.4，双 cwd）清零。**
+> 仓库：`D:\Copilot_work\arknights_neko_plugin`，分支 `main`，远程 `LSwzx/arknights-neko-plugin`。
 
 ## 一、当前基线（实测，不是估计）
 
 ```
 cd <仓库根>
 
-python tests/test_contract.py   →  通过 111 / 111，失败 0，未实现 0，阻塞 0   exit 0
-python tests/test_service.py    →  通过 16 / 16，失败 0，未实现 0，阻塞 0   exit 0
-python tests/test_lifecycle.py  →  通过 16 / 16，失败 0，未实现 0，阻塞 0   exit 0
-python tests/test_smoke.py      →  smoke ok（plugin.toml 的 id/entry 自洽）       exit 0
+python tests/test_contract.py   →  通过 135 / 135，失败 0，未实现 0，阻塞 0   exit 0
+python tests/test_service.py    →  通过 27 / 27，失败 0，未实现 0，阻塞 0     exit 0
+python tests/test_lifecycle.py  →  通过 22 / 22，失败 0，未实现 0，阻塞 0     exit 0
+python tests/test_smoke.py      →  smoke ok（plugin.toml 的 id/entry 自洽）   exit 0
                                 ────────────────────────────────────────
-                                     契约 + 业务 + 生命周期合计 143 条
+                                     契约 + 业务 + 生命周期合计 184 条
 ```
-
-**供应链模块已冻结**（改动前请先看这条）：
-`maa/provision.py` = **1569 行** / 172 条离线断言全绿 / `sha256 b478fac21bb8e3b4…`（前 16 位）。
 
 ## 二、文件清单
 
 | 文件 | 行数 | 状态 |
 |---|---|---|
-| `plugin.toml` | 69 | ✅ `entry = plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion`，`[plugin.store]` 已开；`[plugin.database]` 置 **false**（本轮不用 `self.db`） |
-| `__init__.py` | 431 | ✅ 7 个 entry 纯路由 + 2 个 lifecycle + 3 个 `@llm_tool` 双注册（stub-SDK 沙箱 **20/20**） |
+| `plugin.toml` | 110 | ✅ `entry = plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion`，8 项白名单配置（含 `debug_trace`），`[plugin.store]` 开、`[plugin.database]` 关 |
+| `config.example.toml` | 62 | ✅ 只放 `[arknights]` 业务段，**绝不写 `[plugin]` / `[plugin_runtime]`** |
+| `LICENSE` | 21 | ✅ MIT 许可证 |
+| `__init__.py` | 1167 | ✅ 7 个 entry 纯路由 + 3 个 lifecycle + 4 个 `@llm_tool`（带 `_MUST_CALL_FIRST`）；仅导入公开符号 |
 | `maa/errors.py` | 737 | ✅ 18 码 + 异常族 + `RESOURCE_CODES`；`__str__` 白名单渲染（K9） |
-| `maa/wrapper.py` | 744 | ✅ 纯 ctypes，三条硬契约（父目录 / 原样 PNG / Connected 后不提前 return） |
-| `maa/adapter.py` | 813 | ✅ `Queue`/`Future` 桥接、只读白名单 4 项（`Recruit` 排除）、`Resolution` 三态 |
-| `maa/provision.py` | 1569 | ✅ `ReleaseSpec` + `KNOWN_RELEASES`(仅 windows-x64) + 原子下载/安全解压 + 返回路径统一 resolve |
-| `maa/runtime.py` | 1856 | ✅ 七态状态机、`bootstrap()` 起后台任务立即返回、连接幂等/强制重连、销毁走 daemon 线程（Stop→Destroy→Detach） |
-| `companion/service.py` | 2196 | ✅ 文案表 / `sanitize_maa_text`（路径折叠已补齐）/ `submitted` 判据 / image part 直推 / 连接配置与 extras 透传 |
-| `companion/logic.py` | 253 | ✅ `AutomationRequest` + `execute_automation()` 占位（**只读三类，绝不执行写任务**） |
-| `companion/knowledge.py` | 446 | ✅ 静态知识，零 I/O，数值一律留空（`# TODO_VERIFY`） |
-| `tests/test_contract.py` | 6585 | ✅ 111 条全绿（W26 / W28–W36 / A15–A18 / R19–R25 / P29 / X4） |
-| `tests/test_service.py` | 1947 | ✅ 16 条全绿（S01–S16） |
-| `tests/_bootstrap.py` | 52 | ✅ `sys.path` 引导收进 import 期副作用（CI 的 `E402` 无法用 noqa 抑制，见 §七） |
-| `tests/_mut_{a,r,p}.py` | — | ✅ 9/9、4/4、4/4 |
-| `tests/_mut_matrix.py` | — | ✅ 26 条 / 杀 22（4 条等价变异，已配对双拆证明） |
-| `tests/_mut_s.py` | — | ✅ 9 条 / 杀 8（M-S4 等价变异） |
-| `docs/01-architecture.md` | 2422 | ✅ 设计定版（K1–K10、裁决表 D1–D7/C1–C10） |
-| `docs/02-test-plan.md` | 1237 | ✅ 用例计划 + §4.1 验牙实况 / §4.2 假绿 / **§4.3 死代码假绿** |
-| `docs/03-engine-provisioning.md` | 1380 | ✅ 供应链安全方案（威胁模型 + 附录 C） |
-| `config.example.toml` | 34 | ✅ 只放 `[arknights]` 业务段，**绝不写 `[plugin]` / `[plugin_runtime]`** |
+| `maa/wrapper.py` | 883 | ✅ 纯 ctypes，三条硬契约（父目录 / 原样 PNG / Connected 后不提前 return） |
+| `maa/adapter.py` | 968 | ✅ `Queue`/`Future` 桥接、只读白名单 4 项（`Recruit` 排除）、`Resolution` 三态 |
+| `maa/provision.py` | 2084 | ✅ `ReleaseSpec` + `KNOWN_RELEASES`(仅 windows-x64) + 断点续传/原子下载/安全解压 |
+| `maa/runtime.py` | 2955 | ✅ 七态状态机、`bootstrap()` 后台引导、连接幂等/强制重连、C1 截图 trace |
+| `companion/service.py` | 2244 | ✅ 业务编排与推送出口；`handle_analyze_stage` 改为 `ai_behavior="blind"` 防复述刷屏 |
+| `companion/copy.py` | 434 | ✅ 从 `service.py` 拆出：错误文案表、状态词表与纯函数异常渲染 |
+| `companion/sanitize.py` | 214 | ✅ 从 `service.py` 拆出：文本消毒、路径折叠与 `trace_safe` / `trace_value_meta` |
+| `companion/logic.py` | 255 | ✅ `AutomationRequest` + `execute_automation()` 占位；roster 回显不再默认名字为真 |
+| `companion/knowledge.py` | 558 | ✅ 静态知识，零 I/O，数值留空（`# TODO_VERIFY`） |
+| `tests/test_contract.py` | 9809 | ✅ 135 条全绿（含 C1 / S28 / S30 / S31） |
+| `tests/test_service.py` | 3154 | ✅ 27 条全绿（含 S05 / S17 / S29 双通道回归） |
+| `tests/test_lifecycle.py` | 3306 | ✅ 22 条全绿（L01–L22） |
 
 ## 三、本轮闭合的四条缺陷（都有实测证据）
 
@@ -67,7 +61,7 @@ python tests/test_smoke.py      →  smoke ok（plugin.toml 的 id/entry 自洽�
 1. **U1：`MaaCore.dll` 精确相对路径** —— 仍 `TODO_VERIFY`，代码用"三候选 + 命中多处即判歧义失败"兜底；
    `ReleaseSpec.library_relpath` 故意留空串（空串 = 未核验，**不是**"在根目录"）。
 2. **真实引擎烟测** —— 从未在真实设备 + 真实 MAA 包上跑过（本机拉不动 295 MB）。
-3. **`ruff` 未执行** —— 本机 `python -m ruff` → `No module named ruff`，`ruff.toml` 只是配置先落盘。
+3. **`ruff` 已通过 CI 同参验证** —— 通过 `uvx --from ruff==0.12.4 ruff check ...` 在仓库根与父目录双 cwd 均输出 `All checks passed!`。
 4. **进程内入口接线** 只做了 stub-SDK 沙箱（20/20），**真实 host 一次都没跑过**。
 5. **S07 的已知盲点**：单槽 `_last_push_key` 只看"上一次"，`A-B-A` 这种交替序列不会去重（文档已登记，不修）。
 
@@ -87,14 +81,14 @@ python tests/test_smoke.py      →  smoke ok（plugin.toml 的 id/entry 自洽�
 
 ```
 cd <仓库根>
-python tests/test_contract.py            # 111/111
-python tests/test_service.py             # 16/16
-python tests/test_lifecycle.py           # L 组生命周期用例（退出码语义同 tests/_runner.py）
+python tests/test_contract.py            # 135/135
+python tests/test_service.py             # 27/27
+python tests/test_lifecycle.py           # 22/22（L 组生命周期用例，退出码语义同 tests/_runner.py）
 python tests/_mut_s.py M-S7 /tmp/mutS/plg   # 验牙：副本树上跑，M-S7 必须杀 S08
 ```
 
-设计口径以 `docs/01-architecture.md` 为权威；用例编号/总数以 `tests/test_contract.py --list` 为准（当前 **111**）。
-**总数口径 = 111 + 16 + 16 = 143**（文档里若出现 104/105/106/127 是历史中间值，已改）。
+设计口径以 `docs/01-architecture.md` 为权威；用例编号/总数以 `tests/test_contract.py --list` 为准（当前 **135**）。
+**总数口径 = 135 + 27 + 22 = 184**。
 
 ## 七、CI 同参复验（ruff）
 

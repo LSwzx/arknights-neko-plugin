@@ -44,13 +44,8 @@ from plugin.sdk.plugin import (
 from .companion import CompanionService
 from .companion.knowledge import KnowledgeBase, looks_like_stage_code
 from .companion.logic import CompanionLogic
-from .companion.service import (
-    _PATH_PLACEHOLDER,
-    _trace_safe,
-    normalize_operator_names,
-    resolve_connect_params,
-    sanitize_maa_text,
-)
+from .companion.sanitize import PATH_PLACEHOLDER, sanitize_maa_text, trace_safe
+from .companion.service import normalize_operator_names, resolve_connect_params
 from .maa.errors import EngineError
 from .maa.provision import KNOWN_RELEASES, platform_key
 from .maa.runtime import MaaRuntime
@@ -471,7 +466,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         if self._trace_now():
             trace_logger.info("entry=arknights_status args={} degraded=True")
             trace_logger.info(
-                "A7 reply tool=arknights_status outcome.ok=True data=%s", _trace_safe(data)
+                "A7 reply tool=arknights_status outcome.ok=True data=%s", trace_safe(data)
             )
         return Ok(data)
 
@@ -645,7 +640,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         """七个入口共用的入参/出口打点；关闭时不做任何脱敏或字符串拼接。"""
         if self._trace_now():
             trace_logger.info(
-                "entry=%s args=%s", tool_name, _trace_safe(args)
+                "entry=%s args=%s", tool_name, trace_safe(args)
             )
         return self._reply(outcome, tool_name=tool_name)
 
@@ -659,13 +654,13 @@ class ArknightsNekoCompanion(NekoPluginBase):
             data = outcome.to_entry_dict()
             if self._trace_now():
                 trace_logger.info(
-                    "A7 reply tool=%s outcome.ok=True data=%s", tool_name, _trace_safe(data)
+                    "A7 reply tool=%s outcome.ok=True data=%s", tool_name, trace_safe(data)
                 )
             return Ok(data)
         text = getattr(outcome, "user_text", "") or "这一步没成喵，再试一次看看。"
         if self._trace_now():
             trace_logger.info(
-                "A7 reply tool=%s outcome.ok=False error=%s", tool_name, _trace_safe(text)
+                "A7 reply tool=%s outcome.ok=False error=%s", tool_name, trace_safe(text)
             )
         return Err(SdkError(text))
 
@@ -676,9 +671,9 @@ class ArknightsNekoCompanion(NekoPluginBase):
         text = "引擎还没准备好喵，先调一次 arknights_status（或点「引擎状态」）看看卡在哪。"
         if self._trace_now():
             trace_logger.info("A8 service unavailable after fallback; returning no-service")
-            trace_logger.info("entry=%s args=%s", tool_name, _trace_safe(args or {}))
+            trace_logger.info("entry=%s args=%s", tool_name, trace_safe(args or {}))
             trace_logger.info(
-                "A7 reply tool=%s outcome.ok=False error=%s", tool_name, _trace_safe(text)
+                "A7 reply tool=%s outcome.ok=False error=%s", tool_name, trace_safe(text)
             )
         return Err(SdkError(text))
 
@@ -1149,9 +1144,9 @@ def _describe_boot_failure(exc: BaseException) -> str:
             detail = sanitize_maa_text(str(exc), limit=max(0, _BOOT_ERROR_LIMIT - len(name) - 2))
             # 截尾（见 docstring「为什么截尾而不是继续精修正则」）：占位符之后的内容整段砍掉。
             # 截尾只会让字符串更短，所以不会破坏上面"总长 ≤ _BOOT_ERROR_LIMIT"的预算。
-            cut = detail.find(_PATH_PLACEHOLDER)
+            cut = detail.find(PATH_PLACEHOLDER)
             if cut >= 0:
-                detail = detail[: cut + len(_PATH_PLACEHOLDER)]
+                detail = detail[: cut + len(PATH_PLACEHOLDER)]
     except BaseException:  # noqa: BLE001 - 描述失败不许盖掉原始异常（见 docstring 末段）
         return name
     return f"{name}: {detail}" if detail else name
