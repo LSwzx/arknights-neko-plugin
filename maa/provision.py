@@ -162,7 +162,7 @@ PROVISION_PEAK_BYTES: Final = 1536 * 1024 * 1024
 所以它**大于**"本次还要写多少字节"。``NO_SPACE`` 的 ``detail`` 报这个数，是因为
 用户清盘的目标是峰值，不是剩余字节；它有 ``≈`` 前缀，明确是**预算**不是测量值。
 """
-USER_AGENT: Final = "arknights-neko-plugin/1.0 (+https://github.com/MaaAssistantArknights)"
+USER_AGENT: Final = "arknights-plugin/1.0 (+https://github.com/MaaAssistantArknights)"
 
 ALLOWED_HOSTS: Final[frozenset[str]] = frozenset({
     "github.com",

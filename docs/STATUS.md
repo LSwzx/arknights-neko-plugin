@@ -1,7 +1,7 @@
 # 进度快照 · 2026-12-06
 
 > 状态：**A2418 修复与架构整理完成 —— 三套测试全绿（184 条）、CI 同参 ruff（0.12.4，双 cwd）清零。**
-> 仓库：`D:\Copilot_work\arknights_neko_plugin`，分支 `main`，远程 `LSwzx/arknights-neko-plugin`。
+> 仓库：`D:\Copilot_work\n.e.k.o_plugin_arknights_plugin`（源码目录加载时需命名为 `arknights_plugin`），分支 `main`，远程 `LSwzx/n.e.k.o_plugin_arknights_plugin`。
 
 ## 一、当前基线（实测，不是估计）
 
@@ -20,7 +20,7 @@ python tests/test_smoke.py      →  smoke ok（plugin.toml 的 id/entry 自洽�
 
 | 文件 | 行数 | 状态 |
 |---|---|---|
-| `plugin.toml` | 110 | ✅ `entry = plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion`，8 项白名单配置（含 `debug_trace`），`[plugin.store]` 开、`[plugin.database]` 关 |
+| `plugin.toml` | 110 | ✅ `entry = plugin.plugins.arknights_plugin:ArknightsNekoCompanion`，8 项白名单配置（含 `debug_trace`），`[plugin.store]` 开、`[plugin.database]` 关 |
 | `config.example.toml` | 62 | ✅ 只放 `[arknights]` 业务段，**绝不写 `[plugin]` / `[plugin_runtime]`** |
 | `LICENSE` | 21 | ✅ MIT 许可证 |
 | `__init__.py` | 1167 | ✅ 7 个 entry 纯路由 + 3 个 lifecycle + 4 个 `@llm_tool`（带 `_MUST_CALL_FIRST`）；仅导入公开符号 |

@@ -14,8 +14,8 @@
             )
 
 本机宿主没有把 "-" 归一化成 "_" 的兼容逻辑，所以仓库目录叫 neko-plugin
-或 arknights-neko-plugin 都会被拒，报：
-    Project directory must be named after its plugin ID 'arknights_neko_plugin'
+或 n.e.k.o_plugin_arknights_plugin 都会被拒，报：
+    Project directory must be named after its plugin ID 'arknights_plugin'
 
 【为什么默认只做预检】
 
@@ -32,10 +32,10 @@ Windows 上 Path.resolve() 会穿透 junction。本机实测（宿主 venv + Pyt
 
     inspect_source_directory(<junction>)            -> REJECT … not 'neko-junction-test'
     inspect_source_directory(<junction>.resolve())  -> REJECT … not 'neko-plugin'
-    inspect_source_directory(<真实同名目录>)         -> OK   arknights_neko_plugin
+    inspect_source_directory(<真实同名目录>)         -> OK   arknights_plugin
 
 即 junction 无论是否被解析都过不了名字检查 —— 本机唯一可行解是
-**让仓库目录本身叫 arknights_neko_plugin**。所以本脚本默认只报告 + 给命令，
+**让仓库目录本身叫 arknights_plugin**。所以本脚本默认只报告 + 给命令，
 不替用户移动目录。
 
 【三种用法】
@@ -79,7 +79,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$DefaultPluginId = 'arknights_neko_plugin'
+$DefaultPluginId = 'arknights_plugin'
 
 # ---- 定位仓库根（不写死任何绝对路径） --------------------------------------
 $RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))

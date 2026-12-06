@@ -2,13 +2,13 @@
 # 参考：https://project-neko.online/zh-CN/plugins/plugin-toml
 #
 # 三个"必须一致"的身份串（宿主按它们校验，任一处不一致就拒载或 404）：
-#   目录名   = arknights_neko_plugin
-#   [plugin].id = arknights_neko_plugin
-#   [plugin].entry 的包路径 = plugin.plugins.arknights_neko_plugin:<类名>
+#   目录名   = arknights_plugin
+#   [plugin].id = arknights_plugin
+#   [plugin].entry 的包路径 = plugin.plugins.arknights_plugin:<类名>
 # 类名必须与 __init__.py 里 @neko_plugin 标注的类同名。
 
 [plugin]
-id = "arknights_neko_plugin"
+id = "arknights_plugin"
 name = "明日方舟陪玩插件"
 version = "0.2.0"
 type = "plugin"
@@ -17,7 +17,7 @@ short_description = "内置 MAA 引擎的明日方舟陪玩插件（只读、不
 keywords = ["明日方舟", "Arknights", "MAA", "陪玩", "截图", "肉鸽", "roguelike", "关卡", "干员"]
 # 宿主加载入口：`模块路径:类名`。模块路径必须是 `plugin.plugins.<插件目录名>`，
 # 宿主会归一化成 `plugins.<插件目录名>` 并在子进程内按目录加载。
-entry = "plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion"
+entry = "plugin.plugins.arknights_plugin:ArknightsNekoCompanion"
 
 [plugin.author]
 name = "N.E.K.O 猫娘计划"
@@ -95,7 +95,7 @@ adb_connect_extras = ""
 # （**只有选项名**，requested / applied / rejected 三组；没有值，也就没有绝对路径），
 # 用于排查"我配的实例选项到底生效了没"。仍然不进聊天窗。
 verbose_diagnostics = false
-# 全链路诊断日志（独立 logger：arknights_neko_plugin.trace，DEBUG 级）。
+# 全链路诊断日志（独立 logger：arknights_plugin.trace，DEBUG 级）。
 # 默认 false：关闭时入口、图片、存储与推送 trace 都不输出；设置页热更新立即生效。
 # 日志可能含对话与账号信息，只在排查期间打开，完成后关闭。图片字节永不写入，只记长度。
 debug_trace = false

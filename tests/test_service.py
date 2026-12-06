@@ -12,11 +12,11 @@
 为什么需要"占位包"（**边界写在这里，越界即错**）
 ------------------------------------------------------------------
 插件根 ``__init__.py`` 是宿主接线层，第一行 ``from plugin.sdk.plugin import ...`` 就要求
-宿主 SDK —— 本机没有那个包，所以任何 ``import arknights_neko_plugin`` 都会
+宿主 SDK —— 本机没有那个包，所以任何 ``import arknights_plugin`` 都会
 ``ModuleNotFoundError: No module named 'plugin.sdk'``。
 
 本文件因此只做一件事：**给插件根造一个只有 ``__path__`` 的占位包**，让
-``arknights_neko_plugin.companion`` / ``arknights_neko_plugin.maa`` 这两个
+``arknights_plugin.companion`` / ``arknights_plugin.maa`` 这两个
 **磁盘上的真子包**能被正常 import，从而执行真正的相对 import（``from ..maa.errors import``）。
 
 三条硬边界（主理人明令）：
@@ -77,12 +77,12 @@ def _install_stub_package() -> None:
     刻意不执行任何代码：宿主接线层（``@neko_plugin`` / ``plugin.sdk``）一律不参与，
     S 组要压的是 ``companion/*`` 与 ``maa/errors``。
     """
-    if "arknights_neko_plugin" in sys.modules:
+    if "arknights_plugin" in sys.modules:
         return
-    stub = types.ModuleType("arknights_neko_plugin")
+    stub = types.ModuleType("arknights_plugin")
     stub.__path__ = [str(PLUGIN_ROOT)]      # 让真子包可被查找
-    stub.__package__ = "arknights_neko_plugin"
-    sys.modules["arknights_neko_plugin"] = stub
+    stub.__package__ = "arknights_plugin"
+    sys.modules["arknights_plugin"] = stub
 
 
 def _load_dependencies() -> tuple[Any, Any, Any]:
@@ -94,9 +94,9 @@ def _load_dependencies() -> tuple[Any, Any, Any]:
         raise R.Blocked(_LOAD_ERROR)
     try:
         _install_stub_package()
-        service = importlib.import_module("arknights_neko_plugin.companion.service")
-        errors = importlib.import_module("arknights_neko_plugin.maa.errors")
-        logic = importlib.import_module("arknights_neko_plugin.companion.logic")
+        service = importlib.import_module("arknights_plugin.companion.service")
+        errors = importlib.import_module("arknights_plugin.maa.errors")
+        logic = importlib.import_module("arknights_plugin.companion.logic")
         # 报告里只要"红/绿"：被测模块自己的 logger.exception/warning 别把 traceback
         # 灌进 CI 输出（S12 要读日志时会临时把级别调回来，自己再还原）。
         logging.getLogger(service.__name__).setLevel(logging.CRITICAL)
@@ -1814,7 +1814,7 @@ def _wrapper_mod() -> Any:
     """
     _install_stub_package()
     try:
-        return importlib.import_module("arknights_neko_plugin.maa.wrapper")
+        return importlib.import_module("arknights_plugin.maa.wrapper")
     except Exception as exc:                      # noqa: BLE001 - 依赖没落盘时如实报阻塞
         raise R.Blocked(
             f"无法加载 maa/wrapper.py（{type(exc).__name__}: {exc}）"
@@ -3063,11 +3063,11 @@ def test_s27_plugin_toml_permissions_are_exactly_the_three_needed():
     import tomllib
 
     # 先走一次 `_svc_mod()`：它的 import 期副作用里装着**占位包**
-    # （`arknights_neko_plugin`）。少了这一步，`--id S27` 单独跑时下面那行
-    # `import arknights_neko_plugin.maa.provision` 会 ModuleNotFoundError ——
+    # （`arknights_plugin`）。少了这一步，`--id S27` 单独跑时下面那行
+    # `import arknights_plugin.maa.provision` 会 ModuleNotFoundError ——
     # 而"单条能跑"是用例的基本要求（runner 支持 --id）。
     _svc_mod()
-    provision = importlib.import_module("arknights_neko_plugin.maa.provision")
+    provision = importlib.import_module("arknights_plugin.maa.provision")
     manifest_path = PLUGIN_ROOT / "plugin.toml"
     assert manifest_path.is_file(), f"找不到插件清单：{manifest_path}"
     manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))

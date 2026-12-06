@@ -76,7 +76,7 @@ from .wrapper import (
 )
 
 logger = logging.getLogger(__name__)
-trace_logger = logging.getLogger("arknights_neko_plugin.trace")
+trace_logger = logging.getLogger("arknights_plugin.trace")
 
 
 def _png_dimensions(data: bytes) -> tuple[int | None, int | None]:

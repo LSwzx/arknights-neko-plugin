@@ -4,7 +4,7 @@
 # 做 deep_merge（manifest 为底、本文件为覆盖），写在这里会覆盖用户在插件中心
 # 保存的启停/超时偏好。业务默认值请写在 plugin.toml 的自定义段里。
 #
-# 存放位置：<用户数据根目录>/plugins/arknights_neko_plugin/config/plugin.toml
+# 存放位置：<用户数据根目录>/plugins/arknights_plugin/config/plugin.toml
 
 [arknights]
 # 模拟器 / 设备的 ADB 地址，形如 "127.0.0.1:5555"。

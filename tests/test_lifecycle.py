@@ -98,7 +98,7 @@ import _runner as R
 from _runner import case
 
 PLUGIN_ROOT = _bootstrap.PLUGIN_ROOT
-PKG = "arknights_neko_plugin"
+PKG = "arknights_plugin"
 
 _GATE_SECONDS = 15.0
 """门控等待上限。远大于任何用例的合理耗时，只用于"线程永远不卡死"。"""
@@ -182,7 +182,7 @@ def _P() -> Any:
 
 
 def _M() -> Any:
-    """`arknights_neko_plugin.maa.runtime`（**必须**与被测代码同一个模块实例）。"""
+    """`arknights_plugin.maa.runtime`（**必须**与被测代码同一个模块实例）。"""
     return _load_plugin_modules()["runtime"]
 
 
@@ -2206,7 +2206,7 @@ def test_l17_load_timeout_is_not_failure_and_never_double_loads():
     `cancel_download()`（那是 repair 的真实语义），它会改写 `last_error`；两件事混在
     一条断言里，"状态不对"到底是装载的问题还是取消的问题就说不清了。
     """
-    _P()      # 先跑一遍插件根加载：`arknights_neko_plugin.maa.errors` 要靠它注册包
+    _P()      # 先跑一遍插件根加载：`arknights_plugin.maa.errors` 要靠它注册包
               # （否则单跑 `--id L17` 会 `ModuleNotFoundError`；全量跑时被前面的用例挡住）
     E = importlib.import_module(f"{PKG}.maa.errors")
 

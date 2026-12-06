@@ -51,7 +51,7 @@ from .maa.provision import KNOWN_RELEASES, platform_key
 from .maa.runtime import MaaRuntime
 
 logger = logging.getLogger(__name__)
-trace_logger = logging.getLogger("arknights_neko_plugin.trace")
+trace_logger = logging.getLogger("arknights_plugin.trace")
 # 宿主默认插件文件 handler 只收 INFO+；发 DEBUG 会让开关打开后仍看不到日志。
 trace_logger.setLevel(logging.INFO)
 _KNOWLEDGE: Final = KnowledgeBase.load_default()
@@ -158,7 +158,7 @@ class _StoreBridge:
 
 @neko_plugin
 class ArknightsNekoCompanion(NekoPluginBase):
-    """明日方舟陪玩插件（plugin_id = ``arknights_neko_plugin``）。"""
+    """明日方舟陪玩插件（plugin_id = ``arknights_plugin``）。"""
 
     def __init__(self, ctx: Any) -> None:
         super().__init__(ctx)

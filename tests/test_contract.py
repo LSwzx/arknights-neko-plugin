@@ -4834,7 +4834,7 @@ async def test_c1_capture_trace_has_dimensions_and_parse_failure_is_nonfatal():
                 })
                 return await asyncio.wait_for(task, 5.0)
 
-            with _grab_logs("arknights_neko_plugin.trace") as records:
+            with _grab_logs("arknights_plugin.trace") as records:
                 captured = await capture_once(rt, fake)
 
             assert captured == fake.payload, "capture 没有原样返回 FakeMaaCore 的 PNG"
@@ -4867,7 +4867,7 @@ async def test_c1_capture_trace_has_dimensions_and_parse_failure_is_nonfatal():
 
             runtime_mod._png_dimensions = _broken_parser
             try:
-                with _grab_logs("arknights_neko_plugin.trace") as degraded_records:
+                with _grab_logs("arknights_plugin.trace") as degraded_records:
                     degraded = await capture_once(rt, fake)
             finally:
                 runtime_mod._png_dimensions = original_parser
@@ -4887,7 +4887,7 @@ async def test_c1_capture_trace_has_dimensions_and_parse_failure_is_nonfatal():
                 quiet_rt, quiet_fake = await _fresh_loaded(quiet_tmp, **gate)
                 try:
                     await _rt_connect(quiet_rt, quiet_fake)
-                    with _grab_logs("arknights_neko_plugin.trace") as quiet_records:
+                    with _grab_logs("arknights_plugin.trace") as quiet_records:
                         quiet_data = await capture_once(quiet_rt, quiet_fake)
                 finally:
                     await quiet_rt.destroy()
@@ -7491,7 +7491,7 @@ def test_s30_debug_trace_defaults_off_and_hot_updates_all_entries():
     plugin._service = _TraceService()
     methods = [row[0] for row in _ENTRY_TABLE]
 
-    with _grab_logs("arknights_neko_plugin.trace") as records:
+    with _grab_logs("arknights_plugin.trace") as records:
         for method in methods:
             _call_entry_without_args(plugin, method)
         assert records == [], (
@@ -7578,7 +7578,7 @@ def test_s31_trace_never_logs_images_paths_or_raw_boot_error():
     text_secret = "NEKO_PART_TEXT_SECRET"
     url_secret = "https://example.invalid/NEKO_URL_SECRET?sig=NEKO_SIG_SECRET"
 
-    with _grab_logs("arknights_neko_plugin.trace") as records:
+    with _grab_logs("arknights_plugin.trace") as records:
         replied = plugin._reply(_TraceOutcome({
             "image": image,
             "path": leaked_path,
@@ -7888,7 +7888,7 @@ def test_x04_adapter_state_literals_are_real_engine_states():
 _PLUGIN_CLASS: Any = None
 _PLUGIN_LOAD_ERROR: str | None = None
 
-_PLUGIN_PKG = "arknights_neko_plugin"
+_PLUGIN_PKG = "arknights_plugin"
 
 _ENTRY_TABLE: tuple[tuple[str, str, int | None, bool], ...] = (
     # (方法名, 入口 id, 声明的入口超时（None = 不声明，走宿主默认）, 必须同时注册为 llm_tool)

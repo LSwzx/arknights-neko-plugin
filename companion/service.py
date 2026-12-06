@@ -128,7 +128,7 @@ _trace_safe = trace_safe
 _trace_value_meta = trace_value_meta
 
 logger = logging.getLogger(__name__)
-trace_logger = logging.getLogger("arknights_neko_plugin.trace")
+trace_logger = logging.getLogger("arknights_plugin.trace")
 # 宿主默认插件文件 handler 只收 INFO+；发 DEBUG 会让开关打开后仍看不到日志。
 trace_logger.setLevel(logging.INFO)
 

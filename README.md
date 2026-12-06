@@ -19,19 +19,19 @@
 
 | 项 | 值 |
 |---|---|
-| plugin_id | `arknights_neko_plugin` |
+| plugin_id | `arknights_plugin` |
 | 名称 | 明日方舟陪玩插件 |
 | version | `0.2.0` |
 | SDK recommended | `>=0.1.0,<0.2.0` |
 | SDK supported | `>=0.1.0,<0.3.0` |
-| 入口 | `plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion` |
+| 入口 | `plugin.plugins.arknights_plugin:ArknightsNekoCompanion` |
 
 三个身份串必须完全一致，任一处不一致宿主就会拒载：
 
 ```
-目录名                            = arknights_neko_plugin
-[plugin].id                       = arknights_neko_plugin
-[plugin].entry 的模块路径          = plugin.plugins.arknights_neko_plugin
+目录名                            = arknights_plugin
+[plugin].id                       = arknights_plugin
+[plugin].entry 的模块路径          = plugin.plugins.arknights_plugin
 ```
 
 `id` 必须匹配 `^[a-z][a-z0-9_]*$`——不能用连字符。
@@ -46,7 +46,7 @@
 | 2 | **配置键变了** | `adb_path` / `adb_address` / `resource_dir` / `maa_log_dir` | `adb_address` / `adb_path` / `verbose_diagnostics` / `max_inline_image_mb` | 删掉旧配置里的 `resource_dir`、`maa_log_dir`（现在不生效）；引擎路径不再可配置 |
 | 3 | **入口 ID 全换，且没有 `sync_*` 了** | `arknights_engine_status` / `arknights_sync_operators` / `arknights_sync_depot` / … | `arknights_status` / `arknights_memory` / … 共 7 个（见下文「7 个入口」） | 引用旧入口 ID 的提示词、快捷指令、Agent 配置都要改；**干员/仓库同步这一轮没有实现**，别指望它们还能调 |
 | 4 | **`auto_start` 必须为 `true`** | 旧清单是 `false`，需手动启动 | 新清单是 `true`，且这是**功能正确性要求** | 不要改回 `false`：宿主不会给"未启动"的插件跑命令循环，也就不会调 `_on_command_loop_start`、不会派发入口，改回 `false` 会让每个入口恒回"引擎还没准备好"。另外**首次安装**即使写了 `true` 也要在插件中心手动打开一次自动启动（宿主安装安全闸，见下文「首次安装请手动打开自动启动」） |
-| 5 | **目录结构回到扁平** | 插件目录 = 仓库根 | 插件**就在仓库根**（`plugin.toml`、`__init__.py`、`maa/`、`companion/` 全部在根，`docs/`、`tests/` 同层） | 「加载源码目录」要选**目录名等于 `arknights_neko_plugin` 的目录**；默认 clone 出来的 `neko-plugin` 会被宿主拒绝（见下文「源码目录加载的两个限制」）。仓库里没有 `plugin/plugins/arknights_neko_plugin/` 这一层了 |
+| 5 | **目录结构回到扁平** | 插件目录 = 仓库根 | 插件**就在仓库根**（`plugin.toml`、`__init__.py`、`maa/`、`companion/` 全部在根，`docs/`、`tests/` 同层） | 「加载源码目录」要选**目录名等于 `arknights_plugin` 的目录**；默认 clone 出来的 `neko-plugin` 会被宿主拒绝（见下文「源码目录加载的两个限制」）。仓库里没有 `plugin/plugins/arknights_plugin/` 这一层了 |
 
 一处**没变**：`store` 的三个键名仍然是 `operators_cache` / `depot_cache` / `last_stage`，
 所以升级后老用户的干员/仓库记忆不会被清空。
@@ -54,7 +54,7 @@
 ## 仓库结构
 
 **仓库根的内容就是插件内容**：`plugin.toml`、`__init__.py`、`maa/`、`companion/` 都在根，没有中间层。
-但**宿主要求的目录名**是 `arknights_neko_plugin`（= `plugin_id`），而仓库默认 clone 下来叫 `neko-plugin`
+但**宿主要求的目录名**是 `arknights_plugin`（= `plugin_id`），而仓库默认 clone 下来叫 `neko-plugin`
 ——名字不等就会被拒，处理方式见下文「源码目录加载的两个限制」：
 
 ```
@@ -87,15 +87,15 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 
 安装方式三选一：
 
-1. N.E.K.O「插件开发」里**加载源码目录**：必须选择**目录名等于 `arknights_neko_plugin`** 的目录，
+1. N.E.K.O「插件开发」里**加载源码目录**：必须选择**目录名等于 `arknights_plugin`** 的目录，
    仓库默认的 `neko-plugin` 会被宿主直接拒绝，报
-   `Project directory must be named after its plugin ID 'arknights_neko_plugin'`。
+   `Project directory must be named after its plugin ID 'arknights_plugin'`。
    做法：**把仓库目录改名**，或按正确名字 clone：
    ```powershell
-   Rename-Item -LiteralPath 'D:\Copilot_work\neko-plugin' -NewName 'arknights_neko_plugin'
+   Rename-Item -LiteralPath 'D:\Copilot_work\neko-plugin' -NewName 'arknights_plugin'
    ```
    ```bash
-   git clone <远程地址> arknights_neko_plugin
+   git clone <远程地址> arknights_plugin
    ```
    想先确认当前目录到底能不能装，跑一次**只读预检**（不改名、不删任何东西）：
    ```powershell
@@ -105,11 +105,11 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
    确认要它代为改名时加 `-Rename`；
 2. 「打包」成 `.neko-plugin` 后导入；
 3. `git clone` 后把仓库根直接指向宿主（克隆出来的目录名如果是 `neko-plugin`
-   之类，重命名成 `arknights_neko_plugin` —— 宿主按目录名判包名，
-   **本机宿主是严格字符串相等，不认连字符**：`arknights-neko-plugin` 一样会被拒）。
+   之类，重命名成 `arknights_plugin` —— 宿主按目录名判包名，
+   **本机宿主是严格字符串相等，不认连字符**：`n.e.k.o_plugin_arknights_plugin` 一样会被拒）。
 
 > 宿主会把 `plugin.toml` 的 `entry` 归一化成 `plugins.<插件目录名>` 再加载，
-> 所以 `entry = "plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion"`
+> 所以 `entry = "plugin.plugins.arknights_plugin:ArknightsNekoCompanion"`
 > **不用改**；仓库根的内容就是插件内容（不是"仓库里再套一层"），
 > 只是那个目录名必须等于插件 id。
 
@@ -130,8 +130,8 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 
 1. **目录名必须等于插件 id。** 宿主的判据是严格字符串相等
    （`project_sources.py:78`：`if source_dir.name != source.plugin_id`），
-   本机宿主**没有**把 `-` 归一化成 `_` 的逻辑，所以 `neko-plugin`、`arknights-neko-plugin`
-   都会被拒，只有 `arknights_neko_plugin` 通过。
+   本机宿主**没有**把 `-` 归一化成 `_` 的逻辑，所以 `neko-plugin`、`n.e.k.o_plugin_arknights_plugin`
+   都会被拒，只有 `arknights_plugin` 通过。
    用 junction 绕过命名检查**不行**：宿主添加入口先做 `Path.resolve(strict=True)`
    （`plugin_projects.py:153`），Windows 上 resolve 会穿透 junction，名字又变回真实目录名
    （本机实测：名字正确的 junction 被拒，真实同名目录直接通过）。
@@ -259,7 +259,7 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
   （`data` 是模型读得到的地方，路径会带出用户名与目录结构）：插件启动时会把它记进日志
   （`arknights engine root: …`），而"包该放哪"这句话由引擎报错时的文案说出来
   （`engine.layout_invalid` / `engine.load_failed` 那两条会直接给出位置）。
-- **`debug_trace` 只用于排查。** 它通过独立 logger `arknights_neko_plugin.trace` 记录入口入参/返回、
+- **`debug_trace` 只用于排查。** 它通过独立 logger `arknights_plugin.trace` 记录入口入参/返回、
   图片路由（只记长度）、存储与推送结果，设置页热更新后立即生效；默认 `false` 时不产生这些 trace。
   **隐私提醒：日志可能含对话与账号信息，默认关闭，排查完就关。** 图片字节永不写入日志，路径按既有口径脱敏。
 

@@ -15,8 +15,8 @@ def test_plugin_manifest_exists() -> None:
     manifest = PLUGIN_ROOT / "plugin.toml"
     assert manifest.is_file(), f"plugin.toml 不在插件根：{manifest}"
     text = manifest.read_text(encoding="utf-8")
-    assert 'id = "arknights_neko_plugin"' in text, "plugin.toml 的 id 与目录/市场登记不一致"
-    assert "entry = \"plugin.plugins.arknights_neko_plugin:ArknightsNekoCompanion\"" in text, (
+    assert 'id = "arknights_plugin"' in text, "plugin.toml 的 id 与目录/市场登记不一致"
+    assert "entry = \"plugin.plugins.arknights_plugin:ArknightsNekoCompanion\"" in text, (
         "plugin.toml 的 entry 指向变了：宿主按这个字符串找入口，写错就是启动即失败"
     )
 
