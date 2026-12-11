@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "arknights": {
+      "type": "object",
+      "title": "明日方舟陪玩设置",
+      "description": "配置模拟器 ADB 连接、下载代理、内联图片上限与诊断日志（只读陪玩，不执行代打）。",
+      "x-title-i18n": {
+        "zh-CN": "明日方舟陪玩设置",
+        "en": "Arknights Companion Settings"
+      },
+      "x-description-i18n": {
+        "zh-CN": "配置模拟器 ADB 连接、下载代理、内联图片上限与诊断日志（只读陪玩，不执行代打）。",
+        "en": "Configure emulator ADB connection, download proxy, inline image limit, and diagnostic logging (read-only companion)."
+      },
+      "properties": {
+        "adb_address": {
+          "type": "string",
+          "title": "ADB 地址",
+          "description": "模拟器或设备的 ADB 地址（例如 127.0.0.1:5555）。留空则不自动连接，绝不默认回落 5555。",
+          "x-title-i18n": {
+            "zh-CN": "ADB 地址",
+            "en": "ADB Address"
+          },
+          "x-description-i18n": {
+            "zh-CN": "模拟器或设备的 ADB 地址（例如 127.0.0.1:5555）。留空则不自动连接，绝不默认回落 5555。",
+            "en": "ADB address of your emulator or device (e.g. 127.0.0.1:5555). Leave empty to skip auto-connect."
+          },
+          "default": "",
+          "maxLength": 256
+        },
+        "adb_path": {
+          "type": "string",
+          "title": "ADB 可执行文件路径",
+          "description": "自定义 adb 可执行文件的绝对路径；留空则使用 MAA 内置的 adb。",
+          "x-title-i18n": {
+            "zh-CN": "ADB 可执行文件路径",
+            "en": "ADB Executable Path"
+          },
+          "x-description-i18n": {
+            "zh-CN": "自定义 adb 可执行文件的绝对路径；留空则使用 MAA 内置的 adb。",
+            "en": "Absolute path to a custom adb executable; leave empty to use the bundled MAA adb."
+          },
+          "default": "",
+          "maxLength": 512
+        },
+        "adb_connect_config": {
+          "type": "string",
+          "title": "模拟器连接配置",
+          "description": "传给 MAA 的连接配置名（留空等效 General）。常见值：General、MuMuEmulator12、LDPlayer、BlueStacks、Nox、MEmu、Waydroid。",
+          "x-title-i18n": {
+            "zh-CN": "模拟器连接配置",
+            "en": "Connection Config"
+          },
+          "x-description-i18n": {
+            "zh-CN": "传给 MAA 的连接配置名（留空等效 General）。常见值：General、MuMuEmulator12、LDPlayer、BlueStacks、Nox、MEmu、Waydroid。",
+            "en": "MAA connection profile name (defaults to General). Common values: General, MuMuEmulator12, LDPlayer, BlueStacks, Nox, MEmu, Waydroid."
+          },
+          "default": "General",
+          "maxLength": 64
+        },
+        "adb_connect_extras": {
+          "type": "string",
+          "title": "连接额外参数",
+          "description": "模拟器连接需要的额外参数：可填纯路径字符串（如 MuMu12 安装目录）或 JSON 对象字符串；留空表示不下发。",
+          "x-title-i18n": {
+            "zh-CN": "连接额外参数",
+            "en": "Connection Extras"
+          },
+          "x-description-i18n": {
+            "zh-CN": "模拟器连接需要的额外参数：可填纯路径字符串（如 MuMu12 安装目录）或 JSON 对象字符串；留空表示不下发。",
+            "en": "Extra parameters for the connection profile: plain path string (e.g. MuMu12 install directory) or JSON object string; leave empty to omit."
+          },
+          "default": "",
+          "maxLength": 1024
+        },
+        "use_env_proxy": {
+          "type": "boolean",
+          "title": "沿用系统代理",
+          "description": "首次从 GitHub Release 下载 MAA 引擎时是否沿用 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 环境变量；不影响 ADB 连接。",
+          "x-title-i18n": {
+            "zh-CN": "沿用系统代理",
+            "en": "Use System Proxy"
+          },
+          "x-description-i18n": {
+            "zh-CN": "首次从 GitHub Release 下载 MAA 引擎时是否沿用 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 环境变量；不影响 ADB 连接。",
+            "en": "Respect HTTP_PROXY / HTTPS_PROXY / ALL_PROXY when downloading the MAA engine from GitHub Releases; does not affect ADB."
+          },
+          "default": true
+        },
+        "max_inline_image_mb": {
+          "type": "number",
+          "title": "内联图片上限（MB）",
+          "description": "截图超过此大小（同时受宿主消息上限约束）时优先走媒体上传，上传不可用时降级落盘。",
+          "x-title-i18n": {
+            "zh-CN": "内联图片上限（MB）",
+            "en": "Max Inline Image Size (MB)"
+          },
+          "x-description-i18n": {
+            "zh-CN": "截图超过此大小（同时受宿主消息上限约束）时优先走媒体上传，上传不可用时降级落盘。",
+            "en": "Images larger than this limit (also bounded by host message cap) use media upload first, falling back to cache disk."
+          },
+          "default": 2,
+          "minimum": 0.1,
+          "maximum": 64
+        },
+        "verbose_diagnostics": {
+          "type": "boolean",
+          "title": "详细诊断输出",
+          "description": "开启后在状态返回数据中附带实例选项键名等结构化诊断字段（不含绝对路径，不进聊天窗）。",
+          "x-title-i18n": {
+            "zh-CN": "详细诊断输出",
+            "en": "Verbose Diagnostics"
+          },
+          "x-description-i18n": {
+            "zh-CN": "开启后在状态返回数据中附带实例选项键名等结构化诊断字段（不含绝对路径，不进聊天窗）。",
+            "en": "Include structured diagnostic keys (no absolute paths, never pushed to chat) in status data."
+          },
+          "default": false
+        },
+        "debug_trace": {
+          "type": "boolean",
+          "title": "全链路调试日志",
+          "description": "开启后记录入口入参、图片字节数、存储与推送结果到调试日志（不记录图片内容）；排查完请关闭。",
+          "x-title-i18n": {
+            "zh-CN": "全链路调试日志",
+            "en": "Debug Trace Logging"
+          },
+          "x-description-i18n": {
+            "zh-CN": "开启后记录入口入参、图片字节数、存储与推送结果到调试日志（不记录图片内容）；排查完请关闭。",
+            "en": "Log entry arguments, image byte sizes, store, and push trace events (never image bytes). Turn off after troubleshooting."
+          },
+          "default": false
+        }
+      }
+    }
+  }
+}

@@ -68,6 +68,7 @@ __all__ = [
     "llm_tool",
     "neko_plugin",
     "plugin_entry",
+    "ui",
     "unwrap_or",
 ]
 
@@ -172,6 +173,58 @@ def plugin_entry(**options: Any):
 def llm_tool(**options: Any):
     """``@llm_tool(...)``：返回原函数。"""
     return _mark("llm_tool", options)
+
+
+def _ui_context(*, id: str = "main", title: str | None = None):
+    """对齐真实 SDK ``plugin/sdk/plugin/ui.py::context``（纯关键字，仅 id / title）。"""
+
+    def deco(fn: Any) -> Any:
+        try:
+            setattr(fn, "__neko_ui_context__", {"id": str(id or "main"), "title": title})
+        except (AttributeError, TypeError):
+            pass
+        return fn
+
+    return deco
+
+
+def _ui_action(
+    *,
+    id: str | None = None,
+    label: object | None = None,
+    icon: str | None = None,
+    tone: str = "default",
+    group: str | None = None,
+    order: int = 0,
+    confirm: bool | str | dict[str, object] = False,
+    refresh_context: bool = True,
+):
+    """对齐真实 SDK ``plugin/sdk/plugin/ui.py::action``。"""
+
+    def deco(fn: Any) -> Any:
+        try:
+            setattr(
+                fn,
+                "__neko_ui_action__",
+                {
+                    "id": id,
+                    "label": label,
+                    "icon": icon,
+                    "tone": tone,
+                    "group": group,
+                    "order": int(order),
+                    "confirm": confirm,
+                    "refresh_context": bool(refresh_context),
+                },
+            )
+        except (AttributeError, TypeError):
+            pass
+        return fn
+
+    return deco
+
+
+ui = types.SimpleNamespace(context=_ui_context, action=_ui_action)
 
 
 # --------------------------------------------------------------------------- #
