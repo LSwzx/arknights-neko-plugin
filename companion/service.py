@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import re
 import time
@@ -64,68 +65,26 @@ from ..maa.errors import (
     EngineNotReady,
 )
 from .copy import (
-    _COPY as _COPY,
-)
-from .copy import (
-    _PROGRESS_PHASE_TEXT as _PROGRESS_PHASE_TEXT,
-)
-from .copy import (
-    PROGRESS_PHASES as PROGRESS_PHASES,
-)
-from .copy import (
-    STATE_LABEL as STATE_LABEL,
-)
-from .copy import (
-    STATE_TEXT as STATE_TEXT,
-)
-from .copy import (
-    ErrorCopy as ErrorCopy,
-)
-from .copy import (
-    ImagePart as ImagePart,
-)
-from .copy import (
-    MessagePart as MessagePart,
-)
-from .copy import (
-    TextPart as TextPart,
-)
-from .copy import (
-    _copy_for as _copy_for,
-)
-from .copy import (
-    _text as _text,
-)
-from .copy import (
-    _validate_kind_domains as _validate_kind_domains,
-)
-from .copy import (
-    push_meta as push_meta,
-)
-from .copy import (
-    render_error as render_error,
+    _PROGRESS_PHASE_TEXT,
+    DEFAULT_LOAD_TIMEOUT,
+    PROGRESS_PHASES,
+    STATE_LABEL,
+    STATE_TEXT,
+    ErrorCopy,
+    ImagePart,
+    MessagePart,
+    TextPart,
+    _text,
+    push_meta,
+    render_error,
 )
 from .knowledge import looks_like_stage_code
 from .logic import AdviceBundle, CompanionLogic, PlayerContext
 from .sanitize import (
-    PATH_PLACEHOLDER as PATH_PLACEHOLDER,
+    sanitize_maa_text,
+    trace_safe,
+    trace_value_meta,
 )
-from .sanitize import (
-    _fold_paths as _fold_paths,
-)
-from .sanitize import (
-    sanitize_maa_text as sanitize_maa_text,
-)
-from .sanitize import (
-    trace_safe as trace_safe,
-)
-from .sanitize import (
-    trace_value_meta as trace_value_meta,
-)
-
-_PATH_PLACEHOLDER = PATH_PLACEHOLDER
-_trace_safe = trace_safe
-_trace_value_meta = trace_value_meta
 
 logger = logging.getLogger(__name__)
 trace_logger = logging.getLogger("arknights_plugin.trace")
@@ -150,6 +109,8 @@ __all__ = [
     "DEFAULT_CONNECT_CONFIG",
     "resolve_connect_params",
     "normalize_operator_names",
+    "parse_inline_limit_bytes",
+    "PROGRESS_PHASES",
     "STATE_TEXT",
     "STATE_LABEL",
 ]
@@ -713,6 +674,34 @@ def normalize_operator_names(raw: Sequence[str] | str | None) -> tuple[str, ...]
     return tuple(str(name).strip() for name in items if str(name).strip())
 
 
+_DEFAULT_INLINE_LIMIT_BYTES: Final[int] = 2 * 1024 * 1024
+
+
+def parse_inline_limit_bytes(raw: Any, *, default: int = _DEFAULT_INLINE_LIMIT_BYTES) -> int:
+    """把 ``max_inline_image_mb`` 解析成字节数；非法 / 非正 / 非有限（``inf`` / ``nan``）一律回落 ``default``。
+
+    ``__init__.py``（启动构造）与 :meth:`CompanionService._configured_inline_bytes`（热更新现读）
+    共用这一份实现，避免两份口径分叉。TOML 合法支持 ``inf`` / ``nan``，不判 ``math.isfinite``
+    会在 ``int(megabytes * 1024 * 1024)`` 处抛出 ``OverflowError`` / ``ValueError``。
+    """
+    if isinstance(raw, bool):
+        logger.warning("max_inline_image_mb=%r 是布尔值而非数字，回落默认值", raw)
+        return default
+    try:
+        megabytes = float(raw)
+    except (TypeError, ValueError):
+        logger.warning("max_inline_image_mb=%r 不是数字，回落默认值", raw)
+        return default
+    if not math.isfinite(megabytes) or megabytes <= 0:
+        logger.warning("max_inline_image_mb=%r 非法（须为有限正数），回落默认值", raw)
+        return default
+    raw_bytes = megabytes * 1024 * 1024
+    if not math.isfinite(raw_bytes):
+        logger.warning("max_inline_image_mb=%r 过大溢出，回落默认值", raw)
+        return default
+    return int(raw_bytes)
+
+
 class CompanionService:
     """业务层：**唯一**把 EngineError 变成人话、**唯一**组织 push_message 的地方。"""
 
@@ -728,6 +717,7 @@ class CompanionService:
         "_engine_root",
         "_verbose",
         "_max_inline_image_bytes",
+        "_load_timeout",
         "_last_notice_key",
         "_last_push_key",
         "_store_set",
@@ -748,6 +738,7 @@ class CompanionService:
         config_get: ConfigPort | None = None,
         verbose_diagnostics: bool = False,
         max_inline_image_bytes: int = 2 * 1024 * 1024,
+        load_timeout: float = DEFAULT_LOAD_TIMEOUT,
     ) -> None:
         """路径全部**构造注入**（与 runtime 同一条纪律：本层不知道宿主存在）。
 
@@ -774,6 +765,14 @@ class CompanionService:
         self._engine_root = Path(engine_root) if engine_root is not None else self._data_dir / "maa"
         self._verbose = bool(verbose_diagnostics)
         self._max_inline_image_bytes = max(int(max_inline_image_bytes), 0)
+        self._load_timeout = (
+            float(load_timeout)
+            if isinstance(load_timeout, (int, float))
+            and not isinstance(load_timeout, bool)
+            and math.isfinite(float(load_timeout))
+            and float(load_timeout) > 0
+            else DEFAULT_LOAD_TIMEOUT
+        )
 
         self._last_notice_key: str | None = None
         self._last_push_key: str | None = None
@@ -1090,7 +1089,7 @@ class CompanionService:
         if self._trace_now():
             trace_logger.info(
                 "B3 handle_analyze_stage stage_text=%s resolved_stage=%s write_last_stage=%s",
-                _trace_safe(stage_text), _trace_safe(resolved_stage), write_last_stage,
+                trace_safe(stage_text), trace_safe(resolved_stage), write_last_stage,
             )
 
         lines = [advice.summary, *advice.tips]
@@ -1284,6 +1283,19 @@ class CompanionService:
                 diagnostics=diagnostics,
                 steps=tuple(steps),
             )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("engine repair raised a non-EngineError")
+            steps.append("failed")
+            diagnostics["unexpected"] = type(exc).__name__
+            parts = [_text("修复引擎这一下出了问题喵，我先记下来了；再点一次试试。")]
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=tuple(steps),
+            )
 
         snapshot = self._snapshot()
         state = str(snapshot.get("state") or self._state_value())
@@ -1336,11 +1348,14 @@ class CompanionService:
         不 push 是刻意的：这是"用户问了我才答"的纯文本，主动推一条建议
         只会在聊天窗里制造噪声（与"状态播报"不同，后者有时效性）。
         """
+        safe_theme = sanitize_maa_text(
+            str(theme) if theme is not None else "", limit=20
+        )
         roster = normalize_operator_names(current_operators)
         normalized_hope = hope if isinstance(hope, int) and not isinstance(hope, bool) else None
         normalized_layer = layer if isinstance(layer, int) and not isinstance(layer, bool) else None
         advice = self._logic.knowledge.roguelike_advice(
-            theme=theme or "",
+            theme=safe_theme,
             roster=roster,
             hope=normalized_hope,
             layer=normalized_layer,
@@ -1358,7 +1373,7 @@ class CompanionService:
             )
         return AdviceOutcome(
             ok=True,
-            theme=(theme or "").strip(),
+            theme=safe_theme,
             advice=tuple(advice),
             parts=(),
             user_text="；".join(advice),
@@ -1376,9 +1391,9 @@ class CompanionService:
         depot = await self._store_value("depot_cache")
         last_stage = await self._store_value("last_stage")
         if self._trace_now():
-            op_hit, op_type, op_len = _trace_value_meta(operators)
-            dep_hit, dep_type, dep_len = _trace_value_meta(depot)
-            st_hit, st_type, st_len = _trace_value_meta(last_stage)
+            op_hit, op_type, op_len = trace_value_meta(operators)
+            dep_hit, dep_type, dep_len = trace_value_meta(depot)
+            st_hit, st_type, st_len = trace_value_meta(last_stage)
             trace_logger.info(
                 "B5 handle_memory operators_hit=%s operators_type=%s operators_len=%s "
                 "depot_hit=%s depot_type=%s depot_len=%s "
@@ -1405,6 +1420,7 @@ class CompanionService:
                 exc,
                 engine_root=str(self._engine_root),
                 saved_path=str(saved_path) if saved_path is not None else "",
+                load_timeout=self._load_timeout,
             )
         except Exception:  # noqa: BLE001 - 渲染失败也不能让入口炸
             logger.exception("render_error failed for code=%s", getattr(exc, "code", None))
@@ -1424,11 +1440,11 @@ class CompanionService:
         """B7 的统一出口；开关关闭时不遍历 parts、不拼任何摘要。"""
         if not self._trace_now():
             return
-        part_types = [_trace_safe(part.get("type") or type(part).__name__) for part in parts]
+        part_types = [trace_safe(part.get("type") or type(part).__name__) for part in parts]
         trace_logger.info(
             "B7 push source=%s ai_behavior=%s priority=%d dedupe_key=%s "
             "part_count=%d part_types=%s submitted=%s reason=%s",
-            source, ai_behavior, int(priority), _trace_safe(dedupe_key),
+            source, ai_behavior, int(priority), trace_safe(dedupe_key),
             len(parts), part_types, submitted, reason,
         )
 
@@ -1442,58 +1458,15 @@ class CompanionService:
         priority: int = 3,
         dedupe_key: str | None = None,
     ) -> tuple[bool, str | None]:
-        """包一层 ``push``：**同步调用**、读 ``submitted``、把 ``reason`` 规范化。
-
-        * ``submitted=False`` 时**不重试**（同轮重试只放大 backpressure），
-          只记日志 + 把原因回传给 Outcome；
-        * ``push`` 自己抛异常也在这里吞掉——"消息没发出去"绝不能变成"入口失败"；
-        * ``dedupe_key`` 相同则直接跳过（进度播报/重复状态靠它节流）。
-        """
-        if not parts:
-            self._trace_push(
-                parts, source=source, ai_behavior=ai_behavior, priority=priority,
-                dedupe_key=dedupe_key, submitted=False, reason="empty",
-            )
-            return (False, "empty")
-        if dedupe_key is not None and dedupe_key == self._last_push_key:
-            self._trace_push(
-                parts, source=source, ai_behavior=ai_behavior, priority=priority,
-                dedupe_key=dedupe_key, submitted=False, reason="deduped",
-            )
-            return (False, "deduped")
-
-        kwargs: dict[str, Any] = {
-            "source": source,
-            "visibility": list(visibility),
-            "ai_behavior": ai_behavior,
-            "parts": list(parts),
-            "priority": int(priority),
-        }
-        try:
-            result = self._push_fn(**kwargs)      # 同步：绝不 await
-        except Exception:  # noqa: BLE001
-            logger.warning("push_message raised; treating as transport_error", exc_info=True)
-            self._trace_push(
-                parts, source=source, ai_behavior=ai_behavior, priority=priority,
-                dedupe_key=dedupe_key, submitted=False, reason="transport_error",
-            )
-            return (False, "transport_error")
-
-        submitted, reason = self._interpret_push_result(
-            result, trace_enabled=self._trace_now()
+        """``_push_sync`` 的异步入口包装（``push_message`` 本身同步，这里保留 async 签名）。"""
+        return self._push_sync(
+            parts,
+            source=source,
+            visibility=visibility,
+            ai_behavior=ai_behavior,
+            priority=priority,
+            dedupe_key=dedupe_key,
         )
-        self._trace_push(
-            parts, source=source, ai_behavior=ai_behavior, priority=priority,
-            dedupe_key=dedupe_key, submitted=submitted, reason=reason,
-        )
-        if submitted:
-            self._last_push_key = dedupe_key
-            return (True, None)
-        logger.info(
-            "push_message rejected: source=%s reason=%s hint=%s",
-            source, reason, _PUSH_REJECT_HINT.get(reason, "未归类（按 transport_error 处置）"),
-        )
-        return (False, reason)
 
     @staticmethod
     def _interpret_push_result(
@@ -1535,7 +1508,7 @@ class CompanionService:
         *,
         saved_path: Path | None = None,
     ) -> CaptureOutcome:
-        """截图失败的统一出口（同步：push 由调用方 await 不了，所以这里直接 push）。"""
+        """截图失败的统一出口（同步：``push_message`` 本身同步，直接调 :meth:`_push_sync`）。"""
         if exc is None:
             parts: list[MessagePart] = [
                 _text("截图这一步出了点我自己也没算到的问题喵，先记下来了；再试一次看看。")
@@ -1547,7 +1520,7 @@ class CompanionService:
             error_code = exc.code.value if exc.code is not None else None
             diagnostics["error_context"] = _jsonable_context(exc.context)
 
-        # 这里只能同步 push：本方法不是 async，而 _push 里也**没有 await**（push_message 同步）。
+        # ``push_message`` 是同步调用，直接走 :meth:`_push_sync`。
         # 节流（S07）：同一个故障码在同一个消息窗里只推一次 —— 连拍三张都失败时，
         # 用户看到的应该是"还是不行"，不是同一句话刷三屏。
         # 注意：**成功路径不去重**（用户就是要连拍），只有这里带 dedupe_key。
@@ -1586,23 +1559,20 @@ class CompanionService:
         parts: Sequence[MessagePart],
         *,
         source: str,
-        visibility: Sequence[str],
-        ai_behavior: str,
-        priority: int,
+        visibility: Sequence[str] = ("chat",),
+        ai_behavior: str = "read",
+        priority: int = 3,
         dedupe_key: str | None = None,
     ) -> tuple[bool, str | None]:
-        """``_push`` 的同步孪生体。
+        """包一层 ``push``：**同步调用**、读 ``submitted``、把 ``reason`` 规范化。
 
-        ``push_message`` 本身是同步的，所以"同步路径"不需要 await；
-        但两处共用同一套判据（``_interpret_push_result``）——
-        否则"成功/失败怎么判"就会有两个真相。
-
-        ``dedupe_key`` 与 :meth:`_push` **共用同一个** ``_last_push_key``：
-        "最近推过什么"只有一个真相，否则状态播报与截图失败会各刷一遍。
-
-        去重语义与 :meth:`_push` **逐条一致**：命中就跳过并返回 ``(False, "deduped")``；
-        **只有 ``submitted=True`` 才更新** ``_last_push_key`` ——
-        一次失败若也写入 key，会把后续同类消息**永久**节流掉（用户再也收不到）。
+        * ``submitted=False`` 时**不重试**（同轮重试只放大 backpressure），
+          只记日志 + 把原因回传给 Outcome；
+        * ``push`` 自己抛异常也在这里吞掉——"消息没发出去"绝不能变成"入口失败"；
+        * ``dedupe_key`` 相同则直接跳过（进度播报/重复状态靠它节流）；
+        * **只有 ``submitted=True`` 才更新** ``_last_push_key`` ——
+          一次失败若也写入 key，会把后续同类消息**永久**节流掉（用户再也收不到）；
+          成功且 ``dedupe_key=None`` 时写回 ``None`` 重置节流，故障恢复后再出错能重新告知用户。
         """
         if not parts:
             self._trace_push(
@@ -1617,7 +1587,7 @@ class CompanionService:
             )
             return (False, "deduped")
         try:
-            result = self._push_fn(
+            result = self._push_fn(               # 同步：绝不 await
                 source=source,
                 visibility=list(visibility),
                 ai_behavior=ai_behavior,
@@ -1639,10 +1609,13 @@ class CompanionService:
             dedupe_key=dedupe_key, submitted=submitted, reason=reason,
         )
         if submitted:
-            # 与 :meth:`_push` 逐条一致：**成功就写回** ``dedupe_key``（可能是 None，
-            # 那等于"重置节流"—— 故障恢复后再出错应当重新告知用户，不该被旧 key 吞掉）。
             self._last_push_key = dedupe_key
-        return (submitted, reason)
+            return (True, None)
+        logger.info(
+            "push_message rejected: source=%s reason=%s hint=%s",
+            source, reason, _PUSH_REJECT_HINT.get(reason, "未归类（按 transport_error 处置）"),
+        )
+        return (False, reason)
 
     # ------------------------------------------------------------------
     # 内部：状态/快照
@@ -1909,15 +1882,7 @@ class CompanionService:
         raw = self._config().get("max_inline_image_mb")
         if raw is None:
             return self._max_inline_image_bytes
-        try:
-            megabytes = float(raw)
-        except (TypeError, ValueError):
-            logger.warning("max_inline_image_mb=%r 不是数字，回落构造期值", raw)
-            return self._max_inline_image_bytes
-        if megabytes <= 0:
-            logger.warning("max_inline_image_mb=%r 非正，回落构造期值", raw)
-            return self._max_inline_image_bytes
-        return int(megabytes * 1024 * 1024)
+        return parse_inline_limit_bytes(raw, default=self._max_inline_image_bytes)
 
     @staticmethod
     def _connect_kwargs(
@@ -1984,7 +1949,7 @@ class CompanionService:
             if trace_enabled:
                 trace_logger.info(
                     "B2 upload before_bytes=%d after_bytes=None ok=False part_type=%s",
-                    len(png), _trace_safe(part.get("type")),
+                    len(png), trace_safe(part.get("type")),
                 )
             return None
         if trace_enabled:
@@ -1998,8 +1963,8 @@ class CompanionService:
             trace_logger.info(
                 "B2 upload before_bytes=%d after_bytes=%s ok=True part_type=%s mime=%s "
                 "has_dimensions=%s",
-                len(png), after_bytes, _trace_safe(part.get("type")),
-                _trace_safe(part.get("mime")),
+                len(png), after_bytes, trace_safe(part.get("type")),
+                trace_safe(part.get("mime")),
                 "width" in part and "height" in part,
             )
         return dict(part)  # type: ignore[return-value]
@@ -2081,7 +2046,7 @@ class CompanionService:
                 )
             return None
         if trace_enabled:
-            hit, value_type, length = _trace_value_meta(value)
+            hit, value_type, length = trace_value_meta(value)
             trace_logger.info(
                 "B6 store_get key=%s hit=%s value_type=%s value_len=%s ok=True",
                 key, hit, value_type, length,
@@ -2108,14 +2073,14 @@ class CompanionService:
         except Exception as exc:  # noqa: BLE001 - 记忆写失败不该连坐这次的关卡分析
             logger.warning("store_set(%s) failed", key, exc_info=True)
             if trace_enabled:
-                hit, value_type, length = _trace_value_meta(value)
+                hit, value_type, length = trace_value_meta(value)
                 trace_logger.info(
                     "B6 store_set key=%s hit=%s value_type=%s value_len=%s ok=False error=%s",
                     key, hit, value_type, length, type(exc).__name__,
                 )
             return
         if trace_enabled:
-            hit, value_type, length = _trace_value_meta(value)
+            hit, value_type, length = trace_value_meta(value)
             trace_logger.info(
                 "B6 store_set key=%s hit=%s value_type=%s value_len=%s ok=True",
                 key, hit, value_type, length,

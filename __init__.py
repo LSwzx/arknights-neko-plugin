@@ -45,7 +45,11 @@ from .companion import CompanionService
 from .companion.knowledge import KnowledgeBase, looks_like_stage_code
 from .companion.logic import CompanionLogic
 from .companion.sanitize import PATH_PLACEHOLDER, sanitize_maa_text, trace_safe
-from .companion.service import normalize_operator_names, resolve_connect_params
+from .companion.service import (
+    normalize_operator_names,
+    parse_inline_limit_bytes,
+    resolve_connect_params,
+)
 from .maa.errors import EngineError
 from .maa.provision import KNOWN_RELEASES, platform_key
 from .maa.runtime import MaaRuntime
@@ -101,11 +105,11 @@ LOAD_SETTLE_BUDGET: Final = 120.0
 
 # --- 生命周期预算（秒）---
 # 宿主 per-plugin 优雅关停预算 1.5s（host.py:2410-2423），而**钩子内部没有任何超时**
-# —— 也就是说"钩子跑了多久"直接吃宿主预算。0.9 = cancel_download(0.3) + destroy(0.4)
-# + 余量 0.2。超闸只记 warning 并返回 Ok（钩子永不抛错）。
-SHUTDOWN_BUDGET: Final = 0.9
+# —— 也就是说"钩子跑了多久"直接吃宿主预算。总预算由 cancel_download + destroy + 0.2s 余量派生。
+# 超闸只记 warning 并返回 Ok（钩子永不抛错）。
 CANCEL_GRACE: Final = 0.3
 DESTROY_TIMEOUT: Final = 0.4
+SHUTDOWN_BUDGET: Final = round(CANCEL_GRACE + DESTROY_TIMEOUT + 0.2, 6)
 # 配置 IPC 的读超时。startup 钩子里只剩这一件 I/O，冷盘时它决定钩子墙钟。
 CONFIG_DUMP_TIMEOUT: Final = 3.0
 # ``ctx.images.upload`` 的超时（秒）。宿主默认 3s **含解码**，大图（1~2 MiB 的 PNG）
@@ -414,11 +418,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
         },
     )
     async def arknights_capture(self, save: bool = False, **_: Any) -> Any:
-        args = {"save": bool(save)}
+        save_flag = _as_bool(save, False)
+        args = {"save": save_flag}
         service = await self._ready_service()
         if service is None:
             return self._no_service(tool_name="arknights_capture", args=args)
-        outcome = await service.handle_capture(save=bool(save))
+        outcome = await service.handle_capture(save=save_flag)
         return self._trace_call("arknights_capture", args, outcome)
 
     # ------------------------------------------------------------------
@@ -622,11 +627,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
         "只 kick 一次并回报快照，进度由后台任务上报。",
     )
     async def arknights_engine_repair(self, clean: bool = False, **_: Any) -> Any:
-        args = {"clean": bool(clean)}
+        clean_flag = _as_bool(clean, False)
+        args = {"clean": clean_flag}
         service = await self._ready_service()
         if service is None:
             return self._no_service(tool_name="arknights_engine_repair", args=args)
-        outcome = await service.handle_engine_repair(clean=bool(clean))
+        outcome = await service.handle_engine_repair(clean=clean_flag)
         return self._trace_call("arknights_engine_repair", args, outcome)
 
     # ------------------------------------------------------------------
@@ -807,6 +813,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
             config_get=lambda: self._config,
             verbose_diagnostics=bool(self._config.get("verbose_diagnostics", False)),
             max_inline_image_bytes=_inline_limit_bytes(self._config),
+            load_timeout=LOAD_TIMEOUT,
         )
         # 只起不 await：``bootstrap()`` 起完后台下载任务就返回，但**下载完成之后**
         # 还要 auto-connect，那是另一个可能要跑几分钟的等待，同样不能压在这里。
@@ -1155,13 +1162,7 @@ def _describe_boot_failure(exc: BaseException) -> str:
 def _inline_limit_bytes(config: Mapping[str, Any]) -> int:
     """``max_inline_image_mb`` → 字节。缺省/非法一律回落 2 MB（**不放大也不缩小**）。"""
     default = 2 * 1024 * 1024
-    raw = config.get("max_inline_image_mb", 2)
-    try:
-        megabytes = float(raw)
-    except (TypeError, ValueError):
-        logger.warning("max_inline_image_mb=%r 不是数字，回落 2 MB", raw)
+    raw = config.get("max_inline_image_mb")
+    if raw is None:
         return default
-    if megabytes <= 0:
-        logger.warning("max_inline_image_mb=%r 非正，回落 2 MB", raw)
-        return default
-    return int(megabytes * 1024 * 1024)
+    return parse_inline_limit_bytes(raw, default=default)

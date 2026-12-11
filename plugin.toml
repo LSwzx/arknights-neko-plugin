@@ -20,7 +20,7 @@ keywords = ["明日方舟", "Arknights", "MAA", "陪玩", "截图", "肉鸽", "r
 entry = "plugin.plugins.arknights_plugin:ArknightsNekoCompanion"
 
 [plugin.author]
-name = "N.E.K.O 猫娘计划"
+name = "LSwzx"
 
 [plugin.sdk]
 recommended = ">=0.1.0,<0.2.0"

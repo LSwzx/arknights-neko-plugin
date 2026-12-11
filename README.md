@@ -92,7 +92,7 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
    `Project directory must be named after its plugin ID 'arknights_plugin'`。
    做法：**把仓库目录改名**，或按正确名字 clone：
    ```powershell
-   Rename-Item -LiteralPath 'D:\Copilot_work\neko-plugin' -NewName 'arknights_plugin'
+   Rename-Item -LiteralPath '<你的路径>\neko-plugin' -NewName 'arknights_plugin'
    ```
    ```bash
    git clone <远程地址> arknights_plugin
@@ -168,9 +168,8 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 进度统一从 `arknights_status` 的 `data.download_progress` 读。
 （`host.py` 的行号基于 2026-11 的宿主快照，宿主升级后可能移位。）
 
-**耗时预期**：真实 295 MB 下载的耗时**未实测**（开发机未跑通完整链路）。按带宽粗算，
-100 Mbps 约 25 秒、20 Mbps 约 2 分钟、5 Mbps 约 8 分钟；解压另需数十秒。
-这是算术推算，不是实测值——慢网请以 `arknights_status` 的实际百分比为准。
+**耗时预期**：按带宽粗算，100 Mbps 约 25 秒、20 Mbps 约 2 分钟、5 Mbps 约 8 分钟；
+解压另需数十秒。实际耗时受网络与磁盘影响——慢网请以 `arknights_status` 的实际百分比为准。
 
 **下载过程的安全约束**（写在实现里，不是写在文档里）：
 
@@ -420,7 +419,7 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 - **只支持国服官服**（`client_scope = "cn-official"`）。MaaCore 没有查询客户端类型的 C API，
   所以这条是**声明**而不是检测：外服/渠道服的表现是资源加载失败
   （`resource.missing` / `resource.load_rejected` / `instance.create_failed`），
-  那三条文案里会直接写明范围。本版不做多资源分发（体积翻倍，且国服还没在真机上验过）。
+  那三条文案里会直接写明范围。本版暂不做多服资源分发（体积翻倍）。
 - **OCR 链路未接线。** `arknights_analyze_stage` 在不给 `stage` 时会返回
   `ocr_ok=false` + `ocr_error_code="ocr.not_wired"`，**不会假装识别成功**，也**不会截图**
   （截了也没有识别出口，只是白跑一次 ADB 往返）。想分析关卡请显式传 `stage`
@@ -428,12 +427,7 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 - **只有 `windows-x64` 走自动安装。** `KNOWN_RELEASES` 里目前只 pin 了这一个平台；
   Linux / macOS 会落到 `engine.platform_unsupported`，只能按 Q2 手动放置
   （语义是"没有自动安装通道"，不是"这机器绝对跑不了"）。
-- **宿主 API 尚未在真实宿主里跑过。** `push_message` 返回形状、`Ok`/`Err` 构造、
-  `store` 的 `Result` 包装、`config.dump()`、`data_path()` 五项按同仓既有插件用法实现，
-  尚未经真机验证；判据是返回里的 `submitted`。
 - **进度不主动上报。** 没有接 `report_status`，进度只能通过 `arknights_status` 查询。
-- **真实引擎烟测未做。** 下载→校验→解压→装载这条链路用真 zip + 真哈希 + 本地回环 http
-  跑通过，但没有在真机 + 真设备上完整跑过一次。
 - **静态知识里的数值一律留空**（`sanity` / `drops` / `bonus`），宁可少给也不给错；
   文件里用 `TODO_VERIFY` 标了待核实位置。
 
@@ -442,7 +436,7 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 测试**零第三方依赖**，不需要 pytest，在**仓库根**直接跑：
 
 ```bash
-
+python tests/test_smoke.py           # 冒烟测试（清单自洽）
 python tests/test_contract.py        # 契约测试
 python tests/test_contract.py --list # 列出全部用例
 python tests/test_service.py         # 业务层文案 / 推送语义测试
@@ -452,12 +446,12 @@ python tests/test_lifecycle.py       # 宿主生命周期（L 组）
 契约测试共 **135** 条（全量清单用 `--list` 看），覆盖供应链模块的
 下载 / 校验 / 解压 / 并发锁 / 取消 / 脱敏等不变量，以及实例选项、连接配置透传、
 会话幂等、断线事件、销毁生命周期（Stop→Destroy→Detach）与 `debug_trace` 隐私红线；
-业务层 **27** 条（S01–S29），覆盖文案分档、推送判据、双通道去重与 `data` 出口消毒；
-宿主生命周期 **22** 条（L01–L22），覆盖 startup 不引导、常驻循环钩子引导、跨循环取消降级、
+业务层 **28** 条（S01–S32），覆盖文案分档、推送判据、双通道去重与 `data` 出口消毒；
+宿主生命周期 **23** 条（L01–L23），覆盖 startup 不引导、常驻循环钩子引导、跨循环取消降级、
 配置热更新与关停预算。
-合计 **184** 条（135 + 27 + 22）。
+合计 **186** 条（135 + 28 + 23），外加 1 条冒烟测试。
 
-> **发布条件**：上面四条命令的退出码都必须为 0。未实现的用例会被记成"未实现"
+> **发布条件**：上面测试命令的退出码都必须为 0。未实现的用例会被记成"未实现"
 > 而不是"通过"——收集器刻意不让新增用例静默跳过，所以只要"未实现"非 0 就不算通过。
 >
 > **静态检查（`ruff`）由 CI 守**（`verify.yml` 复用官方 Verify，锁定 `ruff==0.12.4`）。

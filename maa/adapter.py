@@ -757,7 +757,7 @@ class MaaAdapter:
                 late = True
                 with self._lock:
                     self._dropped_late += 1
-            elif not slot.future.done():
+            else:
                 slot.future.set_result(event.details)
 
         self._observe(event)

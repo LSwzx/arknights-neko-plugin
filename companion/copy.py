@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, TypedDict
@@ -20,11 +21,12 @@ from ..maa.errors import (
     ErrorCode,
     UnpackFailure,
 )
-from .sanitize import _fold_paths, sanitize_maa_text
+from .sanitize import fold_paths, sanitize_maa_text
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "DEFAULT_LOAD_TIMEOUT",
     "TextPart",
     "ImagePart",
     "MessagePart",
@@ -35,6 +37,8 @@ __all__ = [
     "push_meta",
     "render_error",
 ]
+
+DEFAULT_LOAD_TIMEOUT: Final[float] = 60.0
 
 
 class TextPart(TypedDict):
@@ -353,17 +357,28 @@ def render_error(
     *,
     engine_root: str = "",
     saved_path: str = "",
+    load_timeout: float = DEFAULT_LOAD_TIMEOUT,
 ) -> list[MessagePart]:
     """把异常渲染成 ``parts``。**纯函数**：同样入参永远同样出参，无 I/O、无 push。"""
     if not isinstance(exc, EngineError):
         logger.warning("render_error got non-EngineError: %s", type(exc).__name__)
         return [_text("引擎那边出了点状况喵，我先记下来了；再试一次看看。")]
 
+    timeout_value = (
+        float(load_timeout)
+        if isinstance(load_timeout, (int, float))
+        and not isinstance(load_timeout, bool)
+        and math.isfinite(float(load_timeout))
+        and float(load_timeout) > 0
+        else DEFAULT_LOAD_TIMEOUT
+    )
+
     fields = _SafeDict(
         engine_root=engine_root or "（插件数据目录下的 maa 目录）",
         saved_path=saved_path or "（保存失败，拿不到路径）",
         address=str(getattr(exc, "address", "") or "（未配置）"),
         timeout_s=str(getattr(exc, "timeout_s", "") or "…"),
+        load_timeout=f"{timeout_value:g}",
         state=STATE_LABEL.get(str(getattr(exc, "state", "") or ""), "未知"),
     )
 
@@ -380,7 +395,7 @@ def render_error(
             ))
         else:
             missing = ", ".join(
-                _fold_paths(str(item)) or str(item) for item in getattr(exc, "missing", ())
+                fold_paths(str(item)) or str(item) for item in getattr(exc, "missing", ())
             ) or "关键文件"
             parts.append(_text(f"解开了，但里面缺东西喵（缺：{missing}）。"))
             parts.append(_text(
@@ -392,7 +407,9 @@ def render_error(
 
     if isinstance(exc, EngineLoadFailed):
         if "still running" in str(getattr(exc, "reason", "") or ""):
-            parts.append(_text("引擎还在装喵（60 秒没装完，杀软首扫或慢盘上很常见）。"))
+            parts.append(_text(
+                "引擎还在装喵（{load_timeout} 秒没装完，杀软首扫或慢盘上很常见）。".format_map(fields)
+            ))
             parts.append(_text("再等一会儿；等不下去就点 arknights_engine_repair 推它一把。"))
             return parts
         if getattr(exc, "symbol", None):

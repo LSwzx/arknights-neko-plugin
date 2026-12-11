@@ -2,8 +2,8 @@
 
 从 ``companion/service.py`` 拆出，作为本插件唯一的文本脱敏与 trace 折叠出口：
 ``__init__.py``、``companion/copy.py``、``companion/service.py`` 统一从这里导入公开符号
-（``PATH_PLACEHOLDER`` / ``sanitize_maa_text`` / ``trace_safe`` / ``trace_value_meta``），
-不再跨模块导入下划线私有名。
+（``PATH_PLACEHOLDER`` / ``fold_paths`` / ``sanitize_maa_text`` / ``trace_safe`` /
+``trace_value_meta``），不再跨模块导入下划线私有名。
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from typing import Any, Final
 
 __all__ = [
     "PATH_PLACEHOLDER",
+    "fold_paths",
     "sanitize_maa_text",
     "trace_safe",
     "trace_value_meta",
@@ -55,7 +56,6 @@ PATH_PLACEHOLDER: Final[str] = "<路径>"
 ``<`` ``>`` 都在 ASCII 可见区（``0x20–0x7E``），所以占位符本身不会被打回空白 ——
 但更关键的是：**折叠发生在字符白名单之后**，占位符是后插进去的，压根不经过白名单。
 """
-_PATH_PLACEHOLDER: Final[str] = PATH_PLACEHOLDER
 
 _ZERO_WIDTH_DROP: Final[Mapping[int, None]] = dict.fromkeys(
     (
@@ -109,7 +109,7 @@ def _diag_keywords(token: str) -> tuple[str, ...]:
     return tuple(seen)
 
 
-def _fold_paths(text: str) -> str:
+def fold_paths(text: str) -> str:
     """把每个空白分隔的 token 里的路径**整段**换成 :data:`PATH_PLACEHOLDER`。"""
     if not text:
         return ""
@@ -165,7 +165,7 @@ def sanitize_maa_text(text: str, *, limit: int = 120) -> str:
     for char in raw:
         kept.append(char if _is_kept_char(char) else " ")
     collapsed = " ".join("".join(kept).split())
-    folded = _fold_paths(collapsed)
+    folded = fold_paths(collapsed)
     return _truncate(folded, limit)
 
 

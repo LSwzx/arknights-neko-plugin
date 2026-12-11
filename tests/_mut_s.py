@@ -33,8 +33,9 @@ elif variant == "M-S2":
     # push 变成"用 await 调"：同步 push_message 会 TypeError → transport_error
     patch(
         "companion/service.py",
-        "            result = self._push_fn(**kwargs)      # 同步：绝不 await",
-        "            result = await self._push_fn(**kwargs)  # 变异：按旧稿 await",
+        "        return self._push_sync(\n",
+        "        await self._push_fn(source=source, visibility=list(visibility), ai_behavior=ai_behavior, parts=list(parts), priority=int(priority))  # 变异：按旧稿 await\n"
+        "        return self._push_sync(\n",
     )
 elif variant == "M-S3":
     # 构造期就推一条"引擎准备好了"：把"钩子不 push"变成可能
@@ -87,7 +88,7 @@ elif variant == "M-S7":
     # 任何正向样本都必须因此变红；它同时防"实现退化成什么都不折"）
     patch(
         "companion/sanitize.py",
-        "    folded = _fold_paths(collapsed)\n",
+        "    folded = fold_paths(collapsed)\n",
         "    folded = collapsed\n",
     )
 elif variant == "M-S8b":

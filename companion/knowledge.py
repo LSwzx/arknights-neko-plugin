@@ -75,7 +75,7 @@ class StageAdvice:
     """``analyze_text()`` 的返回值：**只含结论与提示**，不含设备动作。"""
 
     stage: str
-    ocr_ok: bool
+    stage_resolved: bool
     highlights: tuple[str, ...] = ()
     concern_reply: str = ""
 
@@ -530,7 +530,7 @@ class KnowledgeBase:
 
         return StageAdvice(
             stage=resolved,
-            ocr_ok=bool(resolved),
+            stage_resolved=bool(resolved),
             highlights=tuple(highlights),
             concern_reply=concern_reply,
         )

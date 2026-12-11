@@ -54,9 +54,10 @@ AUTOMATION_READONLY_KINDS: Final[frozenset[str]] = frozenset({
 
 WRITE_TASK_KINDS: Final[frozenset[str]] = frozenset({
     # 显式列出，只为让拒绝日志能说清"你点的是写任务"，不用来判白名单。
+    # 统一存小写，与白名单比较口径（normalized = kind.lower()）保持一致。
     # 注意：Depot / OperBox **不在**这里 —— 它们是只读识别（见上面的白名单）。
-    "Fight", "Infrast", "Recruit", "Mall", "Award", "Roguelike", "Copilot",
-    "StartUp", "CloseDown",
+    "fight", "infrast", "recruit", "mall", "award", "roguelike", "copilot",
+    "startup", "closedown",
 })
 """写任务的**示例清单**（MAA 的 task type 词表）。
 
@@ -186,7 +187,7 @@ class CompanionLogic:
 
         stage = advice.stage
         if stage:
-            summary = f"看的是 {stage} 这一关喵。" if advice.ocr_ok else f"暂且按 {stage} 来说喵。"
+            summary = f"看的是 {stage} 这一关喵。"
             suggested = "arknights_analyze_stage"
         else:
             summary = "还没确定是哪一关喵，先说说你卡在什么地方。"
@@ -241,7 +242,7 @@ async def execute_automation(req: AutomationRequest) -> AutomationOutcome:
             error_code="guard.task_not_allowed",
             detail=(
                 f"write/unknown task kind rejected before adapter: kind={kind!r} "
-                f"known_write={kind in WRITE_TASK_KINDS}"
+                f"known_write={normalized in WRITE_TASK_KINDS}"
             ),
         )
 

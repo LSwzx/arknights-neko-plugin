@@ -3299,6 +3299,59 @@ def test_l22_config_change_with_mapping_but_no_whitelisted_keys_keeps_current():
             )
 
 
+@case("L23", "lifecycle", "config", "hardening")
+def test_l23_string_bool_args_and_nonfinite_inline_limit():
+    """L23 · 入口字符串布尔容错（save/clean="false"）、inf/nan 上限回落与关停预算派生。"""
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_instant_fetcher(), home="home-l23") as (plugin, _factory):
+            mod = sys.modules[plugin.__class__.__module__]
+
+            # 1) SHUTDOWN_BUDGET 由 CANCEL_GRACE + DESTROY_TIMEOUT + 0.2 派生
+            assert mod.SHUTDOWN_BUDGET == round(mod.CANCEL_GRACE + mod.DESTROY_TIMEOUT + 0.2, 6)
+
+            # 2) _inline_limit_bytes 对 nan / inf / -inf 不抛异常，回落 2 MiB
+            default_bytes = 2 * 1024 * 1024
+            for bad in (float("nan"), float("inf"), float("-inf"), "nan", "inf"):
+                assert mod._inline_limit_bytes({"max_inline_image_mb": bad}) == default_bytes
+
+            # 3) arknights_capture / arknights_engine_repair 对字符串 "false"/"true" 容错
+            recorded: dict[str, list[bool]] = {"capture": [], "repair": []}
+
+            class _SpyOutcome:
+                def __init__(self, payload: dict[str, Any]) -> None:
+                    self.ok = True
+                    self.user_text = "ok"
+                    self._payload = payload
+
+                def to_entry_dict(self) -> dict[str, Any]:
+                    return dict(self._payload)
+
+            class _SpyService:
+                async def handle_capture(self, *, save: bool = False):
+                    recorded["capture"].append(save)
+                    return _SpyOutcome({"save": save})
+
+                async def handle_engine_repair(self, *, clean: bool = False):
+                    recorded["repair"].append(clean)
+                    return _SpyOutcome({"clean": clean})
+
+            async def phase() -> None:
+                plugin._service = _SpyService()
+                await plugin.arknights_capture(save="false")  # type: ignore[arg-type]
+                await plugin.arknights_capture(save="true")   # type: ignore[arg-type]
+                await plugin.arknights_engine_repair(clean="false")  # type: ignore[arg-type]
+                await plugin.arknights_engine_repair(clean="true")   # type: ignore[arg-type]
+
+            exc = _run_phase(lambda: asyncio.run(phase()))
+            assert exc is None, f"L23 抛异常：{_fail_text(exc)}"
+            assert recorded["capture"] == [False, True], (
+                f"save='false'/'true' 解析错误：{recorded['capture']!r}"
+            )
+            assert recorded["repair"] == [False, True], (
+                f"clean='false'/'true' 解析错误：{recorded['repair']!r}"
+            )
+
+
 if __name__ == "__main__":
     # `_runner.main()` 只认 --list/--id/--only，别把 --selftest 当成"跑全部"。
     if "--selftest" in sys.argv[1:]:

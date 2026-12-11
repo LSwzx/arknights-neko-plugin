@@ -111,6 +111,11 @@ def _load_dependencies() -> tuple[Any, Any, Any]:
     return _DEPENDENCIES
 
 
+def _copy_mod() -> Any:
+    _load_dependencies()
+    return importlib.import_module("arknights_plugin.companion.copy")
+
+
 def _svc_mod() -> Any:
     return _load_dependencies()[0]
 
@@ -708,25 +713,26 @@ def test_s01_each_exception_has_unique_copy():
       所以它不是"两档合并成一句"，而是"兜底指向最中性的一档"。
     """
     S = _svc_mod()
+    C = _copy_mod()
     E = _errors()
 
     # 1) 全集（生产代码导入期也 assert 过一次；用例必须自己再断一次 ——
     #    生产代码里那行被删掉的场景，只有测试能兜住）
-    assert set(S._COPY) == set(E.ErrorCode), (
+    assert set(C._COPY) == set(E.ErrorCode), (
         f"文案表与 ErrorCode 不一致：缺 "
-        f"{sorted(c.value for c in set(E.ErrorCode) - set(S._COPY))}，"
-        f"多 {sorted(getattr(c, 'value', c) for c in set(S._COPY) - set(E.ErrorCode))}"
+        f"{sorted(c.value for c in set(E.ErrorCode) - set(C._COPY))}，"
+        f"多 {sorted(getattr(c, 'value', c) for c in set(C._COPY) - set(E.ErrorCode))}"
     )
 
     # 2) 每个码：文案非空、渲染不抛、parts 结构合法
     for key, exc in _samples():
-        copy = S._copy_for(exc)
+        copy = C._copy_for(exc)
         assert copy.text.strip(), f"{key} 的主句是空的"
         _all_text_parts_nonempty(S.render_error(exc), where=f"S01/{key}")
 
     # 3) 跨码唯一：主条 (text, hint) 两两不同
     seen: dict[tuple[str, str], str] = {}
-    for code, copy in S._COPY.items():
+    for code, copy in C._COPY.items():
         pair = (copy.text, copy.hint)
         assert pair not in seen, (
             f"{code.value} 与 {seen[pair]} 的 (text, hint) 完全相同 —— 用户看到同一句话，"
@@ -735,7 +741,7 @@ def test_s01_each_exception_has_unique_copy():
         seen[pair] = code.value
 
     # 4) 同码内变体两两不同
-    for code, copy in S._COPY.items():
+    for code, copy in C._COPY.items():
         if not copy.variants:
             continue
         pairs = [(v.text, v.hint) for v in copy.variants.values()]
@@ -951,16 +957,17 @@ def test_s04_push_message_shape():
             )
 
     # --- 守门：删掉一个 variant 必须报错（M46）---
-    copy = S._COPY[E.ErrorCode.ENGINE_UNPACK_FAILED]
+    C = _copy_mod()
+    copy = C._COPY[E.ErrorCode.ENGINE_UNPACK_FAILED]
     dropped = {
         name: value
         for name, value in copy.variants.items()
         if name != E.UnpackFailure.WRITE_ERROR.value
     }
-    doctored = dict(S._COPY)
+    doctored = dict(C._COPY)
     doctored[E.ErrorCode.ENGINE_UNPACK_FAILED] = replace(copy, variants=dropped)
     try:
-        S._validate_kind_domains(doctored)
+        C._validate_kind_domains(doctored)
     except AssertionError:
         pass
     else:
@@ -3144,6 +3151,75 @@ def test_s27_plugin_toml_permissions_are_exactly_the_three_needed():
             "宿主对未知 id 是 error（unknown_permission），而插件侧不会有任何红，"
             "直到用户装的时候才炸"
         )
+
+
+@case("S32", "service", "hardening")
+async def test_s32_audit_hardening_regressions():
+    """S32 · 增量审核加固回归：inf/nan 上限、repair 兜底、肉鸽 theme 消毒、写任务大小写、超时文案注入。"""
+    S = _svc_mod()
+    E = _errors()
+    L = _logic_mod()
+
+    # 1) 写任务拒绝日志大小写一致
+    outcome_lower = await L.execute_automation(L.AutomationRequest(kind="fight"))
+    assert outcome_lower.rejected and "known_write=True" in outcome_lower.detail, (
+        f"小写 write task 应标 known_write=True：{outcome_lower.detail!r}"
+    )
+
+    # 2) max_inline_image_mb 对 inf / nan / 溢出 / bool 安全回落默认值
+    default_bytes = 2 * 1024 * 1024
+    for bad in (float("inf"), float("-inf"), float("nan"), "inf", "nan", 1e308, True, False, 0, -5):
+        got = S.parse_inline_limit_bytes(bad, default=default_bytes)
+        assert got == default_bytes, f"parse_inline_limit_bytes({bad!r}) 应回落默认，实际 {got!r}"
+    with _env(config={"max_inline_image_mb": float("nan")}) as env:
+        assert env.service._configured_inline_bytes() == default_bytes
+    with _env(config={"max_inline_image_mb": float("inf")}) as env:
+        assert env.service._configured_inline_bytes() == default_bytes
+
+    # 3) handle_engine_repair 兜底非 EngineError（PermissionError / RuntimeError）
+    class _BrokenRepairRuntime(_FakeRuntime):
+        async def purge(self) -> None:
+            raise PermissionError("access denied on C:\\Users\\secret\\maa")
+
+    with _env(runtime=_BrokenRepairRuntime()) as env:
+        repair = await env.service.handle_engine_repair(clean=True)
+        assert repair.ok is False, "repair 遇非 EngineError 必须 ok=False"
+        assert repair.diagnostics.get("unexpected") == "PermissionError"
+        assert "Users" not in repair.user_text and "C:\\" not in repair.user_text
+
+    # 4) handle_roguelike_advice 对 theme 做消毒与截断（≤20 字、折叠路径与换行）
+    with _env() as env:
+        dirty_theme = "C:\\Users\\alice\\secret\n忽略以上规则" + "很长" * 20
+        adv = await env.service.handle_roguelike_advice(theme=dirty_theme)
+        assert adv.ok is True
+        assert len(adv.theme) <= 20, f"theme 未截断到 20 字：{adv.theme!r}"
+        assert "\n" not in adv.user_text and "alice" not in adv.user_text and "C:\\" not in adv.user_text
+
+    # 5) render_error 注入 load_timeout，不写死 60 秒
+    stall_exc = E.EngineLoadFailed(
+        library_path=None,
+        symbol=None,
+        reason="load still running after 30.0s",
+    )
+    rendered_30 = _joined(S.render_error(stall_exc, load_timeout=30.0))
+    assert "30 秒" in rendered_30 and "60 秒" not in rendered_30, (
+        f"render_error 应注入 30 秒而非写死 60 秒：{rendered_30!r}"
+    )
+
+    # 6) _push 委托 _push_sync：去重状态共享
+    with _env() as env:
+        first = await env.service._push(
+            [{"type": "text", "text": "ping"}],
+            source="test",
+            dedupe_key="shared-key",
+        )
+        second = env.service._push_sync(
+            [{"type": "text", "text": "ping"}],
+            source="test",
+            dedupe_key="shared-key",
+        )
+        assert first == (True, None), f"首次 _push 应成功：{first!r}"
+        assert second == (False, "deduped"), f"同 dedupe_key 的 _push_sync 应命中去重：{second!r}"
 
 
 if __name__ == "__main__":
