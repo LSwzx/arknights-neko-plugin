@@ -26,6 +26,22 @@ name = "LSwzx"
 recommended = ">=0.1.0,<0.2.0"
 supported = ">=0.1.0,<0.3.0"
 
+[plugin.i18n]
+default_locale = "zh-CN"
+locales_dir = "i18n"
+
+# Hosted UI 只读陪玩面板（本次只展示现有只读产物：截图、关卡分析、肉鸽建议、陪玩记忆）。
+# 权限按最小声明：仅 state:read + config:read，不声明 action:call。
+[plugin.ui]
+enabled = true
+
+[[plugin.ui.panel]]
+id = "companion"
+title = "yui 陪玩"
+entry = "ui/panel.tsx"
+context = "dashboard"
+permissions = ["state:read", "config:read"]
+
 # 键值存储（self.store）：**只写 `last_stage`**（最近一次分析过的关卡）。
 # 干员 / 仓库识别本轮没接，那两个键恒为空——清单与 README 都按这个口径写，不承诺没有的东西。
 # 读写失败一律回落 None，不影响入口成败。

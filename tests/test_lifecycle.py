@@ -3352,6 +3352,42 @@ def test_l23_string_bool_args_and_nonfinite_inline_limit():
             )
 
 
+@case("L24", "lifecycle", "ui")
+def test_l24_dashboard_ui_context_decorator_and_fallback():
+    """L24 · `@ui.context(id='dashboard')` 注册元数据与未就绪/已就绪两种状态的只读快照。"""
+    with _tmpdir() as tmp:
+        with _under_test(tmp, fetcher=_instant_fetcher(), home="home-l24") as (plugin, _factory):
+            fn = getattr(plugin.__class__, "dashboard_context", None)
+            assert callable(fn), "缺少 dashboard_context 方法"
+            ui_meta = getattr(fn, "__neko_ui_context__", None)
+            assert isinstance(ui_meta, dict) and ui_meta.get("id") == "dashboard", (
+                f"dashboard_context 缺少 @ui.context(id='dashboard') 元数据：{ui_meta!r}"
+            )
+            assert getattr(fn, "__neko_ui_action__", None) is None, (
+                "本次只读面板不应把 dashboard_context 标为 @ui.action"
+            )
+
+            seen: dict[str, Any] = {}
+
+            async def phase() -> None:
+                # 1) service 未就绪时调用：纯只读兜底，不抛错、不触发启动
+                seen["before"] = await plugin.dashboard_context()
+                # 2) service 就绪后委托 build_dashboard_context
+                class _StubSvc:
+                    async def build_dashboard_context(self) -> dict[str, Any]:
+                        return {"service_ready": True, "memory": {"last_stage": "CE-5"}}
+
+                plugin._service = _StubSvc()
+                seen["after"] = await plugin.dashboard_context()
+
+            exc = _run_phase(lambda: asyncio.run(phase()))
+            assert exc is None, f"L24 抛异常：{_fail_text(exc)}"
+            assert seen["before"]["service_ready"] is False
+            assert seen["before"]["last_screenshot"] is None
+            assert seen["after"]["service_ready"] is True
+            assert seen["after"]["memory"]["last_stage"] == "CE-5"
+
+
 if __name__ == "__main__":
     # `_runner.main()` 只认 --list/--id/--only，别把 --selftest 当成"跑全部"。
     if "--selftest" in sys.argv[1:]:

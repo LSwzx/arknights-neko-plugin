@@ -720,6 +720,9 @@ class CompanionService:
         "_load_timeout",
         "_last_notice_key",
         "_last_push_key",
+        "_last_capture_view",
+        "_last_stage_view",
+        "_last_roguelike_view",
         "_store_set",
     )
 
@@ -776,6 +779,9 @@ class CompanionService:
 
         self._last_notice_key: str | None = None
         self._last_push_key: str | None = None
+        self._last_capture_view: dict[str, Any] | None = None
+        self._last_stage_view: dict[str, Any] | None = None
+        self._last_roguelike_view: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------
     # 业务入口（7 个，与 __init__.py 的 entry 一一对应）
@@ -968,6 +974,27 @@ class CompanionService:
                 path_visible=bool(save),
             )
 
+        uploaded_url: str | None = None
+        uploaded_mime: str | None = None
+        for part in image_parts:
+            candidate_url = part.get("url")
+            if isinstance(candidate_url, str) and candidate_url.startswith(("http://", "https://")):
+                uploaded_url = candidate_url
+                candidate_mime = part.get("mime")
+                uploaded_mime = candidate_mime if isinstance(candidate_mime, str) else None
+                break
+        self._last_capture_view = {
+            "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "width": width,
+            "height": height,
+            "format": "png",
+            "bytes": len(data),
+            "delivery": "saved" if delivery_route == "disk" else delivery_route,
+            "url": uploaded_url,
+            "mime": uploaded_mime,
+            "pushed": pushed,
+            "summary": head,
+        }
         diagnostics.update(
             {"width": width, "height": height, "bytes": len(data),
              "pushed": True, "reason": None, "delivered": True}
@@ -1102,6 +1129,15 @@ class CompanionService:
             priority=3,
         )
         diagnostics.update({"pushed": pushed, "reason": reason, "ocr_ok": ocr_ok})
+        self._last_stage_view = {
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "stage": resolved_stage,
+            "summary": advice.summary,
+            "tips": list(advice.tips),
+            "suggested_entry": advice.suggested_entry,
+            "ocr_ok": ocr_ok,
+            "ocr_error_code": ocr_error,
+        }
         return StageOutcome(
             ok=True,
             stage=resolved_stage,
@@ -1371,6 +1407,15 @@ class CompanionService:
                 len(roster), known_count, unknown_count,
                 normalized_hope, normalized_layer, len(advice),
             )
+        self._last_roguelike_view = {
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "theme": safe_theme,
+            "operators_count": len(roster),
+            "hope": normalized_hope,
+            "layer": normalized_layer,
+            "advice": list(advice),
+            "summary": "；".join(advice),
+        }
         return AdviceOutcome(
             ok=True,
             theme=safe_theme,
@@ -1409,6 +1454,55 @@ class CompanionService:
             last_stage=last_stage,
             state=self._state_value(),
         )
+
+    async def build_dashboard_context(self) -> dict[str, Any]:
+        """构造 Hosted UI 只读面板的 ``props.state`` 快照（纯只读、无副作用、不含路径与原始图片字节）。"""
+        snapshot = self._snapshot()
+        state = str(snapshot.get("state") or self._state_value())
+        progress = snapshot.get("download_progress", self._download_progress())
+        progress_int = progress if isinstance(progress, int) and not isinstance(progress, bool) else None
+        phase = snapshot.get("progress_phase") or self._progress_phase()
+
+        device = snapshot.get("device")
+        device_connected = bool(device.get("connected")) if isinstance(device, Mapping) else False
+        device_resolution = ""
+        if isinstance(device, Mapping) and device.get("resolution_known"):
+            width = device.get("resolution_width")
+            height = device.get("resolution_height")
+            if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+                device_resolution = f"{width}×{height}"
+
+        error = snapshot.get("error")
+        error_code = (
+            str(error.get("code"))
+            if isinstance(error, Mapping) and isinstance(error.get("code"), str) and error.get("code")
+            else None
+        )
+
+        memory = await self.handle_memory()
+        return {
+            "service_ready": True,
+            "engine": {
+                "state": state,
+                "state_label": STATE_LABEL.get(state, state),
+                "state_text": self._state_line(state, progress_int, phase),
+                "download_progress": progress_int,
+                "progress_phase": phase,
+                "device_connected": device_connected,
+                "device_resolution": device_resolution,
+                "error_code": error_code,
+                "boot_error": None,
+            },
+            "last_screenshot": dict(self._last_capture_view) if self._last_capture_view is not None else None,
+            "stage_analysis": dict(self._last_stage_view) if self._last_stage_view is not None else None,
+            "roguelike_advice": dict(self._last_roguelike_view) if self._last_roguelike_view is not None else None,
+            "memory": {
+                "last_stage": memory.last_stage,
+                "operators_ready": memory.operators_cache is not None,
+                "depot_ready": memory.depot_cache is not None,
+                "state": memory.state,
+            },
+        }
 
     # ------------------------------------------------------------------
     # 内部：渲染 / 推送
