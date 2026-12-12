@@ -473,6 +473,12 @@ python -m ruff check .
 - 本仓库采用 MIT 许可证（详见根目录 `LICENSE`）。
 - 引擎来自 [MaaAssistantArknights](https://github.com/MaaAssistantArknights/MaaAssistantArknights)，
   版权归 MAA 项目及其贡献者所有，具体条款以其仓库内的 `LICENSE` 为准。
-- 本仓库**不分发** `MaaCore` 二进制或 `resource/`（见 `.gitignore`）：运行时从官方 Release
-  下载并按 pin 住的 SHA256 校验，所以你能复核的永远是官方发布的那一份。
+- 本仓库**不分发** `MaaCore` 二进制、`resource/`、原始 GameData JSON 或游戏图片（见 `.gitignore`）：
+  引擎与知识库数据均在运行期按需下载并缓存在插件数据目录中。
+- **知识库数据来源与合规声明（仅供非商业、内部学习交流）**：
+  - 干员/技能/关卡/材料/敌人结构化数据来自 `Kengxxiao/ArknightsGameData`（热备 `ArknightsAssets/ArknightsGamedata`），
+    底层游戏数据与文本版权归**上海鹰角网络科技有限公司**所有；
+  - 干员档案、语音、世界观与术语设定文本来自 [PRTS Wiki](https://prts.wiki)，
+    遵循 **CC BY-NC-SA 4.0** 协议（非商业、署名、同协议共享；「泰拉大典」「黑话」「衍生作品」等特殊版块以页面创作者单独授权为准）；
+  - 关卡自动作战打法参考来自 [MAA 作业站](https://prts.maa.plus) 社区上传作业，回答中标注作者与出处，仅作社区参考、不代表官方最优配队。
 - 感谢 N.E.K.O 猫娘计划提供的插件运行时与 Marketplace 工作流。

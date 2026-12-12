@@ -52,6 +52,10 @@ use_env_proxy = true
 # 所以原图超过 320 KiB 一律走上传（这个键调大也突破不了宿主上限）。
 max_inline_image_mb = 2
 
+# 知识库 GameData 可选 HTTPS 镜像前缀列表（逗号分隔，如 "https://ghfast.top/"）。
+# 镜像寿命较短，故不写死；留空则直连 GitHub raw（主源 Kengxxiao 失败时自动切热备 ArknightsAssets）。
+kb_mirror_urls = ""
+
 # --- 以下键**故意不存在**，不要加（加了也不会生效，且会让人以为能改） ---
 # resource_dir / maa_log_dir / maa_root：引擎路径只有 data_path("maa") 一个权威位置，
 #   运行时不会探测 winget / 注册表 / 环境变量 / 本机已装的 MAA。

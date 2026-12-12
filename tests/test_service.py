@@ -3075,6 +3075,8 @@ def test_s27_plugin_toml_permissions_are_exactly_the_three_needed():
     # 而"单条能跑"是用例的基本要求（runner 支持 --id）。
     _svc_mod()
     provision = importlib.import_module("arknights_plugin.maa.provision")
+    kb_sync = importlib.import_module("arknights_plugin.companion.kb.sync")
+    expected_hosts = set(provision.ALLOWED_HOSTS) | set(kb_sync.KB_ALLOWED_HOSTS)
     manifest_path = PLUGIN_ROOT / "plugin.toml"
     assert manifest_path.is_file(), f"找不到插件清单：{manifest_path}"
     manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
@@ -3108,21 +3110,21 @@ def test_s27_plugin_toml_permissions_are_exactly_the_three_needed():
             "`declarations.py` 里缺 reason 是 **error**，而且隐私面板上会显示空白"
         )
 
-    # ③ hosts 只挂在网络项上，且与 ALLOWED_HOSTS 同源
+    # ③ hosts 只挂在网络项上，且与 ALLOWED_HOSTS | KB_ALLOWED_HOSTS 同源
     hosts_specs = {pid: spec.get("hosts") for pid, spec in require.items() if "hosts" in spec}
     assert set(hosts_specs) == {"system.network:connect"}, (
         f"`hosts` 出现在 {sorted(hosts_specs)} 上（应当只出现在 system.network:connect）—— "
         "别处给 hosts 只会让声明与代码不一致（代码里根本没有第二处出站白名单）"
     )
     hosts = hosts_specs["system.network:connect"]
-    assert isinstance(hosts, list) and len(hosts) == 3, (
-        f"`hosts` 不是三个元素的列表：{hosts!r}"
+    assert isinstance(hosts, list) and len(hosts) == len(expected_hosts), (
+        f"`hosts` 数量与白名单不一致：{hosts!r} vs {sorted(expected_hosts)}"
     )
     for host in hosts:
         assert isinstance(host, str) and host.strip(), f"`hosts` 里有空值/非字符串：{hosts!r}"
-    assert set(hosts) == set(provision.ALLOWED_HOSTS), (
-        f"清单里声明的 hosts {sorted(hosts)} 与 `maa/provision.ALLOWED_HOSTS` "
-        f"{sorted(provision.ALLOWED_HOSTS)} 不一致 —— 两处各写一份就一定会漂，"
+    assert set(hosts) == expected_hosts, (
+        f"清单里声明的 hosts {sorted(hosts)} 与代码白名单 "
+        f"{sorted(expected_hosts)} 不一致 —— 两处各写一份就一定会漂，"
         "声明的那份是给宿主/隐私面板看的，代码那份才是真正生效的"
     )
 

@@ -132,6 +132,21 @@
             "en": "Log entry arguments, image byte sizes, store, and push trace events (never image bytes). Turn off after troubleshooting."
           },
           "default": false
+        },
+        "kb_mirror_urls": {
+          "type": "string",
+          "title": "知识库镜像回退前缀",
+          "description": "可选的 HTTPS 镜像前缀列表（逗号分隔，例如 https://ghfast.top/）；留空则直连 GitHub raw（主源失败自动切热备）。",
+          "x-title-i18n": {
+            "zh-CN": "知识库镜像回退前缀",
+            "en": "KB Mirror Fallback Prefixes"
+          },
+          "x-description-i18n": {
+            "zh-CN": "可选的 HTTPS 镜像前缀列表（逗号分隔，例如 https://ghfast.top/）；留空则直连 GitHub raw（主源失败自动切热备）。",
+            "en": "Optional comma-separated HTTPS mirror prefixes (e.g. https://ghfast.top/); leave empty for direct GitHub raw with automatic standby failover."
+          },
+          "default": "",
+          "maxLength": 1024
         }
       }
     }
