@@ -129,6 +129,7 @@ _CONFIG_KEYS: Final = (
     "debug_trace",
     "max_inline_image_mb",
     "use_env_proxy",
+    "kb_mirror_urls",
 )
 
 # ``boot_error`` 的**总**长度预算（含 ``"<类名>: "`` 前缀，不是只算摘要）。
@@ -634,6 +635,220 @@ class ArknightsNekoCompanion(NekoPluginBase):
             return self._no_service(tool_name="arknights_engine_repair", args=args)
         outcome = await service.handle_engine_repair(clean=clean_flag)
         return self._trace_call("arknights_engine_repair", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 知识库查询与同步入口（第一层 GameData 确定性查询，禁止凭记忆报数）
+    # ------------------------------------------------------------------
+    @plugin_entry(
+        id="arknights_find_operator",
+        timeout=15,
+        name="查找干员",
+        description="按中文名、外号、外文名或干员 ID 查找匹配干员（阿米娅会返回全部形态）。",
+    )
+    @llm_tool(
+        name="arknights_find_operator",
+        description=_MUST_CALL_FIRST
+        + "在本地明日方舟结构化知识库中按名字/外号/外文名查找干员 ID 与职业（同名异形态如阿米娅会全部列出）。",
+        timeout=15,
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "干员中文名、外号、外文名或 char_id。"},
+            },
+            "required": ["name"],
+        },
+    )
+    async def arknights_find_operator(self, name: str = "", **_: Any) -> Any:
+        args = {"name_len": len(str(name or ""))}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_find_operator", args=args)
+        outcome = await service.handle_find_operator(name=name)
+        return self._trace_call("arknights_find_operator", args, outcome)
+
+    @plugin_entry(
+        id="arknights_get_operator",
+        timeout=15,
+        name="查询干员详情",
+        description="按干员 ID 或名字查询精确数值、技能、模组、养成材料与 Markdown 干员卡片。",
+    )
+    @llm_tool(
+        name="arknights_get_operator",
+        description=_MUST_CALL_FIRST
+        + "从本地结构化知识库查询干员精确面板（支持按精英阶段与等级线性插值）、天赋、技能、模组与材料；"
+        "回答干员数值时只能引用本工具返回的数据，不得凭记忆报数。",
+        timeout=15,
+        parameters={
+            "type": "object",
+            "properties": {
+                "operator": {"type": "string", "description": "干员 char_id 或中文名/外号。"},
+                "elite": {"type": "integer", "description": "可选，精英阶段（0/1/2）；默认最高阶段。"},
+                "level": {"type": "integer", "description": "可选，该精英阶段内等级；默认满级。"},
+            },
+            "required": ["operator"],
+        },
+    )
+    async def arknights_get_operator(
+        self,
+        operator: str = "",
+        elite: int | None = None,
+        level: int | None = None,
+        **_: Any,
+    ) -> Any:
+        args = {"operator_len": len(str(operator or "")), "elite": elite, "level": level}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_get_operator", args=args)
+        outcome = await service.handle_get_operator(operator=operator, elite=elite, level=level)
+        return self._trace_call("arknights_get_operator", args, outcome)
+
+    @plugin_entry(
+        id="arknights_stage_enemies",
+        timeout=30,
+        name="查询关卡敌人",
+        description="按关卡代号（如 1-7）或关卡 ID（如 main_01-07）查询关卡消耗、掉落与敌人战斗数值。",
+    )
+    @llm_tool(
+        name="arknights_stage_enemies",
+        description=_MUST_CALL_FIRST
+        + "从本地结构化知识库查询指定关卡的理智消耗、掉落物与敌人图鉴/战斗数值（按需单拉单关 JSON）；"
+        "不得凭记忆编造敌人血量/防御/法抗。",
+        timeout=30,
+        parameters={
+            "type": "object",
+            "properties": {
+                "stage": {"type": "string", "description": "关卡代号（如 1-7 / CE-5）或 stageId（如 main_01-07）。"},
+            },
+            "required": ["stage"],
+        },
+    )
+    async def arknights_stage_enemies(self, stage: str = "", **_: Any) -> Any:
+        args = {"stage_len": len(str(stage or ""))}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_stage_enemies", args=args)
+        outcome = await service.handle_stage_enemies(stage=stage)
+        return self._trace_call("arknights_stage_enemies", args, outcome)
+
+    @plugin_entry(
+        id="arknights_material_stages",
+        timeout=15,
+        name="查询材料刷取关卡",
+        description="按材料名或材料 ID 查询可掉落该材料的关卡及理智消耗（不含实测掉率统计）。",
+    )
+    @llm_tool(
+        name="arknights_material_stages",
+        description=_MUST_CALL_FIRST
+        + "从本地结构化知识库查询养成材料的掉落关卡与理智消耗；游戏原始数据不含实测掉率与期望理智，不得编造。",
+        timeout=15,
+        parameters={
+            "type": "object",
+            "properties": {
+                "material": {"type": "string", "description": "材料中文名（如 固源岩）或 item_id（如 30012）。"},
+            },
+            "required": ["material"],
+        },
+    )
+    async def arknights_material_stages(self, material: str = "", **_: Any) -> Any:
+        args = {"material_len": len(str(material or ""))}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_material_stages", args=args)
+        outcome = await service.handle_material_stages(material=material)
+        return self._trace_call("arknights_material_stages", args, outcome)
+
+    @plugin_entry(
+        id="arknights_kb_sync",
+        timeout=TIMEOUT_REPAIR,
+        name="同步明日方舟知识库",
+        description="检查官方版本并从 GameData 主源/热备源增量拉取数据，重建本地 SQLite 知识库与干员卡片。",
+    )
+    async def arknights_kb_sync(self, force: bool = False, **_: Any) -> Any:
+        force_flag = _as_bool(force, False)
+        args = {"force": force_flag}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_kb_sync", args=args)
+        outcome = await service.handle_kb_sync(force=force_flag)
+        return self._trace_call("arknights_kb_sync", args, outcome)
+
+    @plugin_entry(
+        id="arknights_search_lore",
+        timeout=15,
+        name="检索设定与档案",
+        description="检索本地缓存的 PRTS 干员档案、语音、泰拉大典与黑话词条（带页面链接、oldid 与 CC BY-NC-SA 4.0 署名）。",
+    )
+    @llm_tool(
+        name="arknights_search_lore",
+        description=_MUST_CALL_FIRST
+        + "在本地 PRTS 设定/档案/语音/黑话分块库中检索背景设定与玩家术语（非数值查询）；"
+        "引用时请保留来源页与 CC BY-NC-SA 4.0 署名说明。",
+        timeout=15,
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "设定关键词、干员名、泰拉大典词条或黑话。"},
+                "limit": {"type": "integer", "description": "返回条数上限（1–10，默认 5）。"},
+            },
+            "required": ["query"],
+        },
+    )
+    async def arknights_search_lore(self, query: str = "", limit: int = 5, **_: Any) -> Any:
+        args = {"query_len": len(str(query or "")), "limit": limit}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_search_lore", args=args)
+        outcome = await service.handle_search_lore(query=query, limit=limit)
+        return self._trace_call("arknights_search_lore", args, outcome)
+
+    @plugin_entry(
+        id="arknights_stage_copilots",
+        timeout=20,
+        name="查询社区参考作业",
+        description="按关卡代号或 stageId 低频按需查询 MAA 作业站前 3 条热度社区作业（标明作者与出处，非最优配队）。",
+    )
+    @llm_tool(
+        name="arknights_stage_copilots",
+        description=_MUST_CALL_FIRST
+        + "低频按需查询 MAA 作业站的热门社区自动作战作业（干员阵容与打法说明）；"
+        "回答时必须注明作者与来源，并说明这是社区自动作业参考、非官方最优配队。",
+        timeout=20,
+        parameters={
+            "type": "object",
+            "properties": {
+                "stage": {"type": "string", "description": "关卡代号（如 1-7）或关卡 ID（如 main_01-07）。"},
+                "limit": {"type": "integer", "description": "返回作业条数（1–5，默认 3）。"},
+            },
+            "required": ["stage"],
+        },
+    )
+    async def arknights_stage_copilots(self, stage: str = "", limit: int = 3, **_: Any) -> Any:
+        args = {"stage_len": len(str(stage or "")), "limit": limit}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_stage_copilots", args=args)
+        outcome = await service.handle_stage_copilots(stage=stage, limit=limit)
+        return self._trace_call("arknights_stage_copilots", args, outcome)
+
+    @plugin_entry(
+        id="arknights_prts_sync",
+        timeout=TIMEOUT_REPAIR,
+        name="同步 PRTS 设定缓存",
+        description="礼貌串行拉取 PRTS 干员档案/语音或指定词条到本地 RAG 缓存（≥1.5s 限速、maxlag=5、遇 403 即停）。",
+    )
+    async def arknights_prts_sync(
+        self,
+        titles: list[str] | str | None = None,
+        category: str = "Category:干员",
+        limit: int = 10,
+        **_: Any,
+    ) -> Any:
+        args = {"has_titles": bool(titles), "category": str(category or ""), "limit": limit}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_prts_sync", args=args)
+        outcome = await service.handle_prts_sync(titles=titles, category=category, limit=limit)
+        return self._trace_call("arknights_prts_sync", args, outcome)
 
     # ------------------------------------------------------------------
     # 接线辅助（**不含业务判断**：只做 Ok/Err 映射与兜底）
