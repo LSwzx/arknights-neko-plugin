@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -71,6 +72,29 @@ GAMEDATA_FILES: Final[tuple[str, ...]] = (
 """核心只读拉取清单（总量约 100 MB；单关 JSON 走按需单拉）。"""
 
 _DATA_DATE_RE: Final[re.Pattern[str]] = re.compile(r"on\s+(\d{4}/\d{2}/\d{2})")
+_HTML_ERROR_MARKERS: Final[tuple[str, ...]] = ("<!doctype", "<html", "<head", "<body")
+
+
+def _validate_downloaded_file(rel_path: str, data: bytes) -> None:
+    """落盘前校验下载字节：拦截镜像返回的 200 HTML 错误页或损坏 JSON。"""
+    if not data:
+        raise ValueError(f"下载内容为空: {rel_path}")
+    lowered_path = rel_path.lower()
+    if lowered_path.endswith(".json"):
+        text = data.decode("utf-8")
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"JSON 顶层不是对象: {rel_path} ({type(parsed).__name__})")
+        return
+    if lowered_path.endswith("data_version.txt"):
+        if len(data) > 4096:
+            raise ValueError(f"data_version.txt 体积异常: {len(data)} bytes")
+        text = data.decode("utf-8").strip()
+        low = text.lower()
+        if any(marker in low for marker in _HTML_ERROR_MARKERS):
+            raise ValueError("data_version.txt 疑似 HTML 错误页")
+        if "change:" not in low and "versioncontrol:" not in low:
+            raise ValueError("data_version.txt 缺少版本标记")
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,10 +313,11 @@ class GameDataSyncer:
             for url in self._candidate_urls(src, rel_path):
                 try:
                     data = self._fetch_bytes(url)
+                    _validate_downloaded_file(rel_path, data)
                     return data, src
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
-                    logger.debug("kb fetch failed (%s): %s", src.name, type(exc).__name__)
+                    logger.debug("kb fetch/validate failed (%s): %s", src.name, type(exc).__name__)
         raise RuntimeError(f"拉取 {rel_path} 失败：{type(last_exc).__name__ if last_exc else 'unknown'}")
 
     def read_local_data_version(self) -> str:
@@ -376,27 +401,39 @@ class GameDataSyncer:
 
         used_source = check.remote_source or self._sources[0].name
         total = len(files)
+        staging_dir = self._kb_dir / "raw.staging"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staged_rels: list[str] = []
         try:
+            # 1) 全部先下载并校验到独立暂存目录；任一文件失败不碰 live raw_dir 与 data_version.txt
             for idx, rel in enumerate(files, start=1):
                 data, src = self._fetch_from_sources(rel, preferred_source=preferred)
                 preferred = src
                 used_source = src.name
-                dest = self._raw_dir / Path(rel)
+                dest = staging_dir / Path(rel)
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                part = dest.with_name(f"{dest.name}.part")
-                part.write_bytes(data)
-                os.replace(part, dest)
+                dest.write_bytes(data)
+                staged_rels.append(rel)
                 if on_progress is not None:
                     on_progress(idx, total, rel)
 
-            data_version = self.read_local_data_version() or check.remote_data_version
+            ver_staged = staging_dir / "excel" / "data_version.txt"
+            data_version = (
+                ver_staged.read_text(encoding="utf-8", errors="replace").strip()
+                if ver_staged.is_file()
+                else check.remote_data_version
+            )
             is_stale, stale_notice = _compute_stale_notice(
                 data_version=data_version,
                 official_res_version=check.official_res_version,
                 official_client_version=check.official_client_version,
             )
+
+            # 2) 从已校验的 staging_dir 原子构建 SQLite（失败时不触碰 live raw_dir）
             counts = build_knowledge_db(
-                raw_dir=self._raw_dir,
+                raw_dir=staging_dir,
                 db_path=self._db_path,
                 cards_dir=self._cards_dir,
                 battle_data_path=self._battle_data_path,
@@ -410,6 +447,16 @@ class GameDataSyncer:
                     "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 },
             )
+
+            # 3) 建库成功后再整体落盘到 raw_dir，且 excel/data_version.txt 排在最后写入
+            ordered_promote = [r for r in staged_rels if not r.lower().endswith("data_version.txt")]
+            ordered_promote.extend(r for r in staged_rels if r.lower().endswith("data_version.txt"))
+            for rel in ordered_promote:
+                src_file = staging_dir / Path(rel)
+                dst_file = self._raw_dir / Path(rel)
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src_file, dst_file)
+
             return SyncResult(
                 ok=True,
                 updated=True,
@@ -435,6 +482,9 @@ class GameDataSyncer:
                 counts={},
                 error=type(exc).__name__,
             )
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
     def fetch_stage_enemy_refs(self, stage_id: str, level_id: str = "") -> list[dict[str, Any]]:
         """按需单拉单关 JSON（先 ``levels/<levelId>.json``，回退 ``levels/obt/main/level_<stageId>.json``）。"""
@@ -459,6 +509,8 @@ class GameDataSyncer:
             try:
                 raw, _src = self._fetch_from_sources(rel)
                 payload = json.loads(raw.decode("utf-8"))
+                if not isinstance(payload, Mapping):
+                    continue
                 local_path.parent.mkdir(parents=True, exist_ok=True)
                 part = local_path.with_name(f"{local_path.name}.part")
                 part.write_bytes(raw)

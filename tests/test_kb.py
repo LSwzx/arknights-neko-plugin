@@ -791,6 +791,149 @@ def test_k08_maa_copilot_stage_id_resolution_and_cache():
         server.server_close()
 
 
+@case("K09", "kb", "sync")
+def test_k09_partial_sync_failure_does_not_poison_version_or_raw():
+    """K09 · 中途下载失败不得提前写 data_version.txt 或混入新旧 raw，下次普通 sync 必须自动恢复。"""
+    kb = _kb_mod()
+    sample_v1 = _sample_gamedata()
+    sample_v2 = dict(sample_v1)
+    sample_v2["excel/data_version.txt"] = "VersionControl:80.3.0\nChange:130999 on 2026/12/12\n"
+    state = {"version": 1, "fail_skill": False}
+
+    class _FlakyHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/ak-conf/version":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"resVersion":"26-12-12-00-00-00-00000000","clientVersion":"2.8.01"}')
+                return
+            rel = self.path.lstrip("/")
+            if state["fail_skill"] and rel == "excel/skill_table.json":
+                self.send_response(503)
+                self.end_headers()
+                return
+            source = sample_v1 if state["version"] == 1 else sample_v2
+            if rel in source:
+                body = (
+                    source[rel].encode("utf-8")
+                    if isinstance(source[rel], str)
+                    else json.dumps(source[rel], ensure_ascii=False).encode("utf-8")
+                )
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FlakyHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="neko-kb-atomic-") as td:
+            kb_dir = Path(td) / "kb"
+            src = kb.GameDataSource(name="FlakyMock", raw_base_url=f"http://127.0.0.1:{port}")
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            syncer = kb.GameDataSyncer(
+                kb_dir,
+                sources=(src,),
+                official_version_url=f"http://127.0.0.1:{port}/ak-conf/version",
+                opener=opener,
+            )
+
+            # 1) 首次同步 v1 成功
+            r1 = syncer.sync()
+            assert r1.ok is True and r1.updated is True
+            assert "130334" in syncer.read_local_data_version()
+
+            # 2) 切到 v2 且 skill_table.json 中途 503：同步必须失败，且本地 data_version.txt 仍为 v1
+            state["version"] = 2
+            state["fail_skill"] = True
+            r2 = syncer.sync()
+            assert r2.ok is False and r2.updated is False
+            assert "130334" in syncer.read_local_data_version(), (
+                "中途失败后 data_version.txt 被提前覆盖，会导致后续同步永远跳过！"
+            )
+            assert syncer.check_version().needs_update is True
+            assert not (kb_dir / "raw.staging").exists(), "失败后暂存目录应清理干净"
+
+            # 3) 恢复网络，不传 force=True，普通 sync() 应自动完成 v2 升级
+            state["fail_skill"] = False
+            r3 = syncer.sync()
+            assert r3.ok is True and r3.updated is True
+            assert "130999" in syncer.read_local_data_version()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@case("K10", "kb", "sync")
+def test_k10_html_200_error_page_rejected_and_falls_back():
+    """K10 · 源/镜像返回 HTTP 200 的 HTML 错误页必须在落盘前被校验拒绝，并自动回退到热备源。"""
+    kb = _kb_mod()
+    sample = _sample_gamedata()
+
+    class _PoisonedHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/ak-conf/version":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"resVersion":"26-12-04-09-48-45-58069949","clientVersion":"2.8.01"}')
+                return
+            if self.path.startswith("/poisoned/"):
+                # 模拟坏镜像返回 HTTP 200 + HTML 错误页
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>")
+                return
+            if self.path.startswith("/good/"):
+                rel = self.path[len("/good/"):]
+                if rel in sample:
+                    body = (
+                        sample[rel].encode("utf-8")
+                        if isinstance(sample[rel], str)
+                        else json.dumps(sample[rel], ensure_ascii=False).encode("utf-8")
+                    )
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PoisonedHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="neko-kb-html-") as td:
+            kb_dir = Path(td) / "kb"
+            poisoned = kb.GameDataSource(name="PoisonedMirror", raw_base_url=f"http://127.0.0.1:{port}/poisoned")
+            good = kb.GameDataSource(name="GoodBackup", raw_base_url=f"http://127.0.0.1:{port}/good")
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            syncer = kb.GameDataSyncer(
+                kb_dir,
+                sources=(poisoned, good),
+                official_version_url=f"http://127.0.0.1:{port}/ak-conf/version",
+                opener=opener,
+            )
+
+            res = syncer.sync()
+            assert res.ok is True and res.updated is True
+            assert res.source == "GoodBackup", f"200 HTML 假页应被校验拦截并回退热备，实际 {res.source!r}"
+            assert res.counts["operators"] == 4
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv[1:]:
         raise SystemExit(R.selftest())

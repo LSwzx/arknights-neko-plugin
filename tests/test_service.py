@@ -3224,6 +3224,109 @@ async def test_s32_audit_hardening_regressions():
         assert second == (False, "deduped"), f"同 dedupe_key 的 _push_sync 应命中去重：{second!r}"
 
 
+@case("S33", "service", "ui")
+async def test_s33_config_schema_and_readonly_hosted_ui_panel():
+    """S33 · 配置端 config.schema.json + Hosted UI 只读面板与 dashboard context 契约。"""
+    import tomllib
+
+    # 1) config.schema.json 合法、只用宿主支持关键字，且覆盖 [arknights] 全部 8 个配置键
+    schema_path = PLUGIN_ROOT / "config.schema.json"
+    assert schema_path.is_file(), f"缺少 config.schema.json：{schema_path}"
+    raw_bytes = schema_path.read_bytes()
+    assert len(raw_bytes) < 256 * 1024, "config.schema.json 超过 256 KiB 限制"
+    schema = json.loads(raw_bytes.decode("utf-8"))
+    assert schema.get("type") == "object"
+    arknights_schema = schema.get("properties", {}).get("arknights", {})
+    assert arknights_schema.get("type") == "object"
+    props = arknights_schema.get("properties", {})
+
+    manifest = tomllib.loads((PLUGIN_ROOT / "plugin.toml").read_text(encoding="utf-8"))
+    manifest_arknights = manifest.get("arknights", {})
+    assert set(props) == set(manifest_arknights), (
+        f"config.schema.json 与 plugin.toml [arknights] 键集不一致：{sorted(props)} vs {sorted(manifest_arknights)}"
+    )
+    forbidden_keywords = {"required", "pattern", "$ref", "oneOf", "anyOf", "allOf"}
+    for key, field_schema in props.items():
+        assert not (set(field_schema) & forbidden_keywords), (
+            f"config.schema.json 字段 {key} 使用了宿主表单不支持的关键字：{set(field_schema) & forbidden_keywords}"
+        )
+        for i18n_field in ("x-title-i18n", "x-description-i18n"):
+            mapping = field_schema.get(i18n_field)
+            assert isinstance(mapping, dict) and mapping.get("zh-CN") and mapping.get("en"), (
+                f"字段 {key} 缺少 {i18n_field} 中英文文案"
+            )
+
+    # 2) plugin.toml Hosted UI 声明：最小只读权限，无 action:call
+    ui_cfg = manifest.get("plugin", {}).get("ui", {})
+    assert ui_cfg.get("enabled") is True
+    panels = ui_cfg.get("panel", [])
+    assert isinstance(panels, list) and len(panels) == 1
+    panel = panels[0]
+    assert panel.get("id") == "companion"
+    assert panel.get("entry") == "ui/panel.tsx"
+    assert panel.get("context") == "dashboard"
+    assert panel.get("permissions") == ["state:read", "config:read"]
+
+    # 3) ui/panel.tsx 仅从 @neko/plugin-ui 导入，且全部 t(...) key 在 zh-CN / en 中存在
+    tsx_path = PLUGIN_ROOT / "ui" / "panel.tsx"
+    assert tsx_path.is_file(), f"缺少 Hosted UI 面板文件：{tsx_path}"
+    tsx = tsx_path.read_text(encoding="utf-8")
+    imports = re.findall(r'from\s+["\']([^"\']+)["\']', tsx)
+    assert imports and all(src == "@neko/plugin-ui" for src in imports), (
+        f"ui/panel.tsx 只能从 @neko/plugin-ui 导入，发现：{imports!r}"
+    )
+    assert "export default function" in tsx
+    assert "dangerouslySetInnerHTML" not in tsx
+
+    zh_msgs = json.loads((PLUGIN_ROOT / "i18n" / "zh-CN.json").read_text(encoding="utf-8"))
+    en_msgs = json.loads((PLUGIN_ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
+    used_keys = set(re.findall(r'\bt\(\s*"([^"]+)"', tsx))
+    assert used_keys, "ui/panel.tsx 未通过 t(...) 使用 i18n 文案"
+    assert not (used_keys - set(zh_msgs)), f"zh-CN.json 缺少 key：{sorted(used_keys - set(zh_msgs))}"
+    assert not (used_keys - set(en_msgs)), f"en.json 缺少 key：{sorted(used_keys - set(en_msgs))}"
+
+    # 4) CompanionService.build_dashboard_context() 汇总只读产物且不泄漏路径/原始字节
+    memory_store: dict[str, Any] = {}
+
+    async def _store_get(key: str) -> Any:
+        return memory_store.get(key)
+
+    async def _store_set(key: str, value: Any) -> None:
+        memory_store[key] = value
+
+    uploader = _Uploader()
+    rt = _FakeRuntime(state="ready", capture=_png() + b"\x00" * 2048)
+    with _env(
+        runtime=rt,
+        upload=uploader,
+        max_inline=1024,
+        store_get=_store_get,
+        store_set=_store_set,
+    ) as env:
+        initial = await env.service.build_dashboard_context()
+        assert initial["service_ready"] is True
+        assert initial["last_screenshot"] is None
+        assert initial["stage_analysis"] is None
+        assert initial["roguelike_advice"] is None
+
+        cap = await env.service.handle_capture(save=True)
+        assert cap.ok is True
+        await env.service.handle_analyze_stage(stage="1-7", concern="打不过")
+        await env.service.handle_roguelike_advice(theme="水月与深蓝之树", current_operators=["银灰"], hope=2, layer=4)
+
+        dash = await env.service.build_dashboard_context()
+        serialized = json.dumps(dash, ensure_ascii=False)
+        assert str(env.cache_dir) not in serialized and str(env.engine_root) not in serialized, (
+            "dashboard context 泄漏了本地路径"
+        )
+        shot = dash["last_screenshot"]
+        assert shot is not None and shot["url"] == uploader.part["url"]
+        assert "data" not in shot and "saved_path" not in shot
+        assert dash["stage_analysis"]["stage"] == "1-7"
+        assert dash["roguelike_advice"]["theme"] == "水月与深蓝之树"
+        assert dash["memory"]["last_stage"] == "1-7"
+
+
 if __name__ == "__main__":
     # `_runner.main()` 只认 --list/--id/--only，别把 --selftest 当成"跑全部"：
     # 那会让"自检通过"与"用例通过"混成一个退出码。

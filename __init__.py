@@ -38,6 +38,7 @@ from plugin.sdk.plugin import (
     llm_tool,
     neko_plugin,
     plugin_entry,
+    ui,
     unwrap_or,
 )
 
@@ -46,6 +47,7 @@ from .companion.knowledge import KnowledgeBase, looks_like_stage_code
 from .companion.logic import CompanionLogic
 from .companion.sanitize import PATH_PLACEHOLDER, sanitize_maa_text, trace_safe
 from .companion.service import (
+    STATE_LABEL,
     normalize_operator_names,
     parse_inline_limit_bytes,
     resolve_connect_params,
@@ -635,6 +637,40 @@ class ArknightsNekoCompanion(NekoPluginBase):
             return self._no_service(tool_name="arknights_engine_repair", args=args)
         outcome = await service.handle_engine_repair(clean=clean_flag)
         return self._trace_call("arknights_engine_repair", args, outcome)
+
+    # ------------------------------------------------------------------
+    # Hosted UI 只读面板上下文（与 plugin.toml [[plugin.ui.panel]] context="dashboard" 对应）
+    # ------------------------------------------------------------------
+    @ui.context(id="dashboard", title="yui 陪玩")
+    async def dashboard_context(self) -> dict[str, Any]:
+        """向 Hosted UI 面板提供只读陪玩快照（纯只读、不触发引导或设备动作）。"""
+        service = self._service
+        if service is not None:
+            return await service.build_dashboard_context()
+        state = _state_value(self._runtime)
+        return {
+            "service_ready": False,
+            "engine": {
+                "state": state,
+                "state_label": STATE_LABEL.get(state, state),
+                "state_text": "",
+                "download_progress": None,
+                "progress_phase": None,
+                "device_connected": False,
+                "device_resolution": "",
+                "error_code": None,
+                "boot_error": self._boot_error,
+            },
+            "last_screenshot": None,
+            "stage_analysis": None,
+            "roguelike_advice": None,
+            "memory": {
+                "last_stage": None,
+                "operators_ready": False,
+                "depot_ready": False,
+                "state": state,
+            },
+        }
 
     # ------------------------------------------------------------------
     # 知识库查询与同步入口（第一层 GameData 确定性查询，禁止凭记忆报数）
